@@ -436,3 +436,136 @@ class Router {
     handle_approve(dir, None).unwrap();
     assert!(!staging_path.exists(), "Staging file should be removed after approve");
 }
+
+#[test]
+fn test_end_to_end_advanced_language_agnostic_inference_and_verify() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    fs::write(dir.join("package.json"), r#"{"name": "advanced-demo"}"#).unwrap();
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("Scheduler.ts"),
+        r#"
+export enum Mode { Fast = 'fast', Strict = 'strict' }
+export type Direction = 'asc' | 'desc';
+
+export class Scheduler {
+    constructor(private readonly client: HttpClient, private readonly mode: Mode = Mode.Fast) {}
+
+    public schedule(start: number, end: number, dir: Direction, items: string[]): number {
+        if (start > 0 && end > 0) {
+            if (start >= end) {
+                throw new Error("bad range");
+            }
+        }
+        let total = 0;
+        try {
+            for (const it of items) {
+                total += this.client.send(it, dir);
+            }
+            const ts = Date.now();
+            this.client.emit('window.scheduled');
+        } catch (err) {
+            return 0;
+        }
+        if (this.mode === 'strict') {
+            return total + 1;
+        }
+        return total;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    handle_init(dir, false).unwrap();
+    handle_generate(dir, false, false, false, true).unwrap();
+
+    let scenario_path = dir.join("tests/scenarios/Scheduler.autotest.json");
+    assert!(scenario_path.exists());
+    let doc: ScenarioDocument = serde_json::from_str(&fs::read_to_string(&scenario_path).unwrap()).unwrap();
+    let t = &doc.targets[0];
+    assert!(t.has_catch_block);
+    assert!(t.emitted_events.contains(&"window.scheduled".to_string()));
+    assert!(t.sequential_mock_targets.contains(&"client.send".to_string()));
+    assert!(t.scenarios.iter().any(|s| s.name.contains("_rel_start") && s.name.ends_with("_true")));
+    assert!(t.scenarios.iter().any(|s| s.name.contains("_enum_dir_desc")));
+    assert!(t.scenarios.iter().any(|s| s.name.contains("_ctor_mode_strict")));
+    assert!(t.scenarios.iter().any(|s| s.name.ends_with("_mock_throws_send")));
+    assert!(t.scenarios.iter().any(|s| s.name.ends_with("_with_seams") && s.seams.clock_iso.is_some()));
+    assert!(t.scenarios.iter().any(|s| s.name.ends_with("_emits_events") && !s.expected.expected_events.is_empty()));
+
+    handle_verify(dir).expect("handle_verify should pass cleanly on generated advanced scenarios");
+}
+
+#[test]
+fn test_external_jsonrpc_extractors_and_cli_wiring() {
+    use autotest_cli::external_extractor::ExternalExtractorClient;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    // 1. Direct JSON-RPC ping + extract_file via ts-extractor
+    let mut ts_client = ExternalExtractorClient::spawn("rpc:ts-extractor", dir)
+        .expect("rpc:ts-extractor should spawn and respond to ping");
+    let ts_doc = ts_client
+        .extract_file(
+            "src/Calc.ts",
+            "export class Calc { public add(a: number, b: number): number { return a + b; } }",
+        )
+        .expect("ts-extractor extract_file should succeed");
+    assert_eq!(ts_doc.targets.len(), 1);
+    assert_eq!(ts_doc.targets[0].id, "Calc.add");
+
+    // 2. Direct JSON-RPC ping + extract_file via phpstan-extractor
+    let mut php_client = ExternalExtractorClient::spawn("rpc:phpstan-extractor", dir)
+        .expect("rpc:phpstan-extractor should spawn and respond to ping");
+    let php_doc = php_client
+        .extract_file(
+            "src/Math.php",
+            "<?php\nnamespace Demo;\nclass Math { public function mul(int $a, int $b): int { return $a * $b; } }\n",
+        )
+        .expect("phpstan-extractor extract_file should succeed");
+    assert_eq!(php_doc.targets.len(), 1);
+    assert_eq!(php_doc.targets[0].id, "Demo\\Math::mul");
+
+    // 3. End-to-end `autotest generate` with rpc extractors configured in autotest.toml
+    fs::write(dir.join("package.json"), r#"{"name": "rpc-demo"}"#).unwrap();
+    fs::write(dir.join("composer.json"), r#"{"name": "demo/rpc-demo"}"#).unwrap();
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("Widget.ts"),
+        "export class Widget { public ping(name: string): string { return name; } }",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("Gadget.php"),
+        "<?php\nclass Gadget { public function run(int $x): int { return $x + 1; } }\n",
+    )
+    .unwrap();
+
+    handle_init(dir, false).unwrap();
+    let mut cfg = AutotestConfig::load_from_dir(dir).unwrap();
+    cfg.languages.get_mut("typescript").unwrap().extractor = "rpc:ts-extractor".to_string();
+    cfg.languages.get_mut("php").unwrap().extractor = "rpc:phpstan-extractor".to_string();
+    cfg.save_to_dir(dir).unwrap();
+
+    handle_generate(dir, false, false, false, true).expect("generate via rpc extractors should succeed");
+
+    let ts_sc: ScenarioDocument = serde_json::from_str(
+        &fs::read_to_string(dir.join("tests/scenarios/Widget.autotest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(ts_sc.source.analyzer.starts_with("rpc:"));
+    assert_eq!(ts_sc.targets[0].id, "Widget.ping");
+
+    let php_sc: ScenarioDocument = serde_json::from_str(
+        &fs::read_to_string(dir.join("tests/scenarios/Gadget.autotest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(php_sc.source.analyzer.starts_with("rpc:"));
+    assert_eq!(php_sc.targets[0].id, "Gadget::run");
+}

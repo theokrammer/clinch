@@ -1,5 +1,6 @@
 pub mod config;
 pub mod coverage_feedback;
+pub mod external_extractor;
 
 use std::collections::HashSet;
 use std::fs;
@@ -538,6 +539,21 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
         let mut effective_excludes = lang_cfg.exclude_paths.clone();
         effective_excludes.extend(opts.exclude.iter().cloned());
 
+        let use_primary_rpc = lang_cfg.extractor.starts_with("rpc:")
+            || lang_cfg.extractor.starts_with("external:");
+        let mut primary_rpc_client: Option<external_extractor::ExternalExtractorClient> = if use_primary_rpc {
+            match external_extractor::ExternalExtractorClient::spawn(&lang_cfg.extractor, dir) {
+                Ok(client) => Some(client),
+                Err(e) => {
+                    tracing::warn!("External primary extractor '{}' unavailable ({}); falling back to built-in.", lang_cfg.extractor, e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut fallback_rpc_client: Option<Option<external_extractor::ExternalExtractorClient>> = None;
+
         for root in &roots_to_scan {
             let root_path = dir.join(root);
             if !root_path.exists() {
@@ -651,13 +667,45 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                     continue;
                 }
 
-                let extraction_result = if is_ts {
+                let mut extraction_result = if let Some(ref mut client) = primary_rpc_client {
+                    client.extract_file(&rel_path_str, &content)
+                } else if is_ts {
                     autotest_ts_precheck::TsPrecheckExtractor::extract_source(&rel_path_str, &content)
                         .map_err(|e| anyhow::anyhow!("{}", e))
                 } else {
                     autotest_php_extractor::PhpExtractor::extract_source(&rel_path_str, &content)
                         .map_err(|e| anyhow::anyhow!("{}", e))
                 };
+
+                let needs_fallback = if is_php && (content.contains("@template") || content.contains("@psalm-") || content.contains("array{")) {
+                    true
+                } else {
+                    match &extraction_result {
+                        Err(_) => true,
+                        Ok(doc) => doc.targets.is_empty() && (content.contains("class ") || content.contains("function ")),
+                    }
+                };
+                if primary_rpc_client.is_none() && needs_fallback {
+                    if let Some(ref fb_spec) = lang_cfg.fallback_extractor {
+                        let client_slot = fallback_rpc_client.get_or_insert_with(|| {
+                            external_extractor::ExternalExtractorClient::spawn(fb_spec, dir).ok()
+                        });
+                        if let Some(ref mut fb_client) = client_slot {
+                            if let Ok(fb_doc) = fb_client.extract_file(&rel_path_str, &content) {
+                                match &mut extraction_result {
+                                    Err(_) => extraction_result = Ok(fb_doc),
+                                    Ok(builtin_doc) => {
+                                        for fb_target in fb_doc.targets {
+                                            if !builtin_doc.targets.iter().any(|t| t.id == fb_target.id) {
+                                                builtin_doc.targets.push(fb_target);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let extracted_doc = match extraction_result {
                     Ok(doc) => doc,
@@ -842,6 +890,7 @@ fn prepare_standalone_php_runner() -> anyhow::Result<PathBuf> {
         ("TargetInvoker.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/TargetInvoker.php")),
         ("OutcomeAsserter.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/OutcomeAsserter.php")),
         ("RecorderHook.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/RecorderHook.php")),
+        ("SeamController.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/SeamController.php")),
         ("AutotestHydrator.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/AutotestHydrator.php")),
     ];
 
@@ -865,6 +914,7 @@ require_once __DIR__ . '/MockBinder.php';
 require_once __DIR__ . '/TargetInvoker.php';
 require_once __DIR__ . '/OutcomeAsserter.php';
 require_once __DIR__ . '/RecorderHook.php';
+require_once __DIR__ . '/SeamController.php';
 require_once __DIR__ . '/AutotestHydrator.php';
 
 $hydrator = new \Autotest\Hydrator\AutotestHydrator();
@@ -966,6 +1016,7 @@ fn prepare_embedded_js_hydrator() -> anyhow::Result<PathBuf> {
         ("TargetInvoker.js", include_str!("../../../adapters/hydrators/jest-autotest/src/TargetInvoker.js")),
         ("OutcomeAsserter.js", include_str!("../../../adapters/hydrators/jest-autotest/src/OutcomeAsserter.js")),
         ("RecorderHook.js", include_str!("../../../adapters/hydrators/jest-autotest/src/RecorderHook.js")),
+        ("SeamController.js", include_str!("../../../adapters/hydrators/jest-autotest/src/SeamController.js")),
         ("index.js", include_str!("../../../adapters/hydrators/jest-autotest/src/index.js")),
     ];
 
