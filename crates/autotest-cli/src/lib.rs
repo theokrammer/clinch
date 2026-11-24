@@ -1263,7 +1263,7 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
     println!("\nRecording execution outcomes in OS sandbox...");
     let sandbox_runner = autotest_sandbox::SandboxRunner::new(autotest_sandbox::SandboxConfig {
         mode: config.sandbox.mode.clone(),
-        timeout_ms: config.sandbox.timeout_ms.max(60_000),
+        timeout_ms: config.sandbox.timeout_ms.max(180_000),
         block_network: config.sandbox.block_network,
         allow_temp_fs_only: config.sandbox.allow_temp_fs_only,
     });

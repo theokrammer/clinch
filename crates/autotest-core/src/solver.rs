@@ -947,6 +947,38 @@ impl SymbolicSolver {
                     candidates.push(("true".to_string(), json!(true)));
                     candidates.push(("false".to_string(), json!(false)));
                 }
+                let cp_t = cp.param_type.trim();
+                let cp_tl = cp_t.to_lowercase();
+                if cp_t.starts_with('?')
+                    || cp_tl.contains("| null")
+                    || cp_tl.contains("|null")
+                    || cp_tl.contains("| undefined")
+                    || cp.default_value.is_some()
+                    || cs.iter().any(|c| c == "nullable_guard")
+                {
+                    let present_val = synthesize_present_value_for_optional(cp, &cs, index, source_file, is_php, max_depth);
+                    candidates.push(("present".to_string(), present_val));
+                    if cp_t.starts_with('?')
+                        || cp_tl.contains("| null")
+                        || cp_tl.contains("|null")
+                        || cp_tl.contains("| undefined")
+                        || cs.iter().any(|c| c == "nullable_guard")
+                        || matches!(cp.default_value, None | Some(Value::Null))
+                    {
+                        candidates.push(("null".to_string(), Value::Null));
+                    }
+                }
+                if cp_tl == "string" {
+                    candidates.push(("empty".to_string(), json!("")));
+                    candidates.push(("words".to_string(), json!("foo bar")));
+                } else if cp_tl == "array"
+                    || cp_tl == "iterable"
+                    || cp_tl.ends_with("[]")
+                    || cp_tl.starts_with("array<")
+                {
+                    candidates.push(("empty_arr".to_string(), json!([])));
+                    candidates.push(("populated_arr".to_string(), json!(["test"])));
+                }
                 for (et, ev) in enumerate_param_variants(&cp.param_type, index).into_iter().take(2) {
                     candidates.push((et, ev));
                 }
@@ -1028,16 +1060,21 @@ impl SymbolicSolver {
             }
         }
 
-        // 1d-props. Object-shape scenario when parameters have `prop:*` constraints
+        // 1d-props. Object-shape scenario when non-class parameters have `prop:*` constraints
         let has_prop_constraints = target
             .signature
             .parameters
             .iter()
-            .any(|p| p.constraints.iter().any(|c| c.starts_with("prop:") || c.starts_with("prop_bool:") || c.starts_with("prop_arr:")));
+            .any(|p| {
+                has_prop_constraint(&p.constraints)
+                    && index.resolve_class(strip_nullable_type(&p.param_type)).is_none()
+            });
         if has_prop_constraints {
             let mut prop_inputs = Map::new();
             for p in &target.signature.parameters {
-                if p.constraints.iter().any(|c| c.starts_with("prop:") || c.starts_with("prop_bool:") || c.starts_with("prop_arr:")) {
+                if has_prop_constraint(&p.constraints)
+                    && index.resolve_class(strip_nullable_type(&p.param_type)).is_none()
+                {
                     prop_inputs.insert(p.name.clone(), synthesize_object_from_prop_constraints(&p.constraints));
                 } else {
                     prop_inputs.insert(
@@ -1060,6 +1097,20 @@ impl SymbolicSolver {
                 MAX_SCENARIOS_PER_TARGET,
             );
         }
+
+        // 1d-polarity. Isolated per-param union, bool, nullable/optional, options-object, type-guard, and NaN/Date variants
+        synthesize_branch_polarity_scenarios(
+            target,
+            &target_prefix,
+            &default_factory,
+            &boundary_inputs,
+            index,
+            source_file,
+            is_php,
+            max_depth,
+            &mut scenarios,
+            &mut seen_fps,
+        );
 
         // 1e. Type-aware mock returns, boolean flips, multi-factory variants, sequential mocks, & proactive error mocks
         if !target.signature.constructor_args.is_empty() {
@@ -2554,7 +2605,467 @@ fn synthesize_object_from_prop_constraints(constraints: &[String]) -> Value {
     for field in arr_hints {
         obj.entry(field).or_insert_with(|| json!(["test"]));
     }
+    for c in constraints {
+        if let Some(field) = c.strip_prefix("prop_nullish:") {
+            obj.entry(field.to_string()).or_insert_with(|| json!("test"));
+        }
+    }
     Value::Object(obj)
+}
+
+fn has_prop_constraint(constraints: &[String]) -> bool {
+    constraints.iter().any(|c| {
+        c.starts_with("prop:")
+            || c.starts_with("prop_bool:")
+            || c.starts_with("prop_arr:")
+            || c.starts_with("prop_nullish:")
+    })
+}
+
+fn split_top_level_union(raw_type: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth_angle = 0usize;
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut depth_brace = 0usize;
+    let mut start = 0usize;
+
+    let bytes = raw_type.as_bytes();
+    for (i, ch) in raw_type.char_indices() {
+        match ch {
+            '<' => depth_angle += 1,
+            '>' => {
+                if i > 0 && bytes[i - 1] != b'=' {
+                    depth_angle = depth_angle.saturating_sub(1);
+                }
+            }
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '{' => depth_brace += 1,
+            '}' => depth_brace = depth_brace.saturating_sub(1),
+            '|' if depth_angle == 0 && depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 => {
+                let slice = raw_type[start..i].trim();
+                if !slice.is_empty() {
+                    parts.push(slice);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw_type[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn strip_nullable_type(raw_type: &str) -> &str {
+    let trimmed = raw_type.trim().trim_start_matches('?');
+    let arms = split_top_level_union(trimmed);
+    arms.into_iter()
+        .find(|p| !matches!(p.to_ascii_lowercase().as_str(), "null" | "undefined" | "void"))
+        .unwrap_or(trimmed)
+}
+
+fn push_param_override_scenario(
+    scenarios: &mut Vec<ScenarioDefinition>,
+    seen_fps: &mut HashSet<String>,
+    boundary_inputs: &Map<String, Value>,
+    param_name: &str,
+    val: Value,
+    name: String,
+    tags: &[&str],
+    default_factory: &Option<SetupCall>,
+    return_type: Option<&str>,
+) {
+    let mut inputs = boundary_inputs.clone();
+    inputs.insert(param_name.to_string(), val);
+    push_unique_scenario(
+        scenarios,
+        seen_fps,
+        make_simple_scenario(
+            name,
+            tags.iter().map(|s| (*s).to_string()).collect(),
+            default_factory.clone(),
+            BTreeMap::new(),
+            Value::Object(inputs),
+            return_type,
+        ),
+        MAX_SCENARIOS_PER_TARGET,
+    );
+}
+
+fn contrasting_value_for_default(def: &Value) -> Option<Value> {
+    match def {
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(json!(if i == 0 { 1 } else { 0 }))
+            } else if let Some(f) = n.as_f64() {
+                Some(json!(if f == 0.0 { 1.0 } else { 0.0 }))
+            } else {
+                None
+            }
+        }
+        Value::Bool(b) => Some(json!(!b)),
+        Value::String(s) => Some(json!(if s.is_empty() { "test" } else { "" })),
+        Value::Array(a) => Some(if a.is_empty() { json!(["test"]) } else { json!([]) }),
+        _ => None,
+    }
+}
+
+fn synthesize_present_value_for_optional(
+    param: &ParameterDefinition,
+    resolved_cs: &[String],
+    index: &ProjectIndex,
+    source_file: &str,
+    is_php: bool,
+    max_depth: usize,
+) -> Value {
+    let t = param.param_type.trim();
+    let inner = strip_nullable_type(t);
+    if has_prop_constraint(resolved_cs) && index.resolve_class(inner).is_none() {
+        return synthesize_object_from_prop_constraints(resolved_cs);
+    }
+    let inner_tl = inner.to_ascii_lowercase();
+    if matches!(inner_tl.as_str(), "any" | "unknown" | "mixed") {
+        if let Some(ref def) = param.default_value {
+            if let Some(contrast) = contrasting_value_for_default(def) {
+                return contrast;
+            }
+        }
+    }
+    let v = synthesize_value_for_type(inner, &param.name, index, source_file, false, is_php, 0, max_depth);
+    if v.is_null() { json!("test") } else { v }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_branch_polarity_scenarios(
+    target: &TargetDefinition,
+    target_prefix: &str,
+    default_factory: &Option<SetupCall>,
+    boundary_inputs: &Map<String, Value>,
+    index: &ProjectIndex,
+    source_file: &str,
+    is_php: bool,
+    max_depth: usize,
+    scenarios: &mut Vec<ScenarioDefinition>,
+    seen_fps: &mut HashSet<String>,
+) {
+    let return_type = target.signature.return_type.as_deref();
+    let mut bool_flipped = 0usize;
+    let mut opt_toggled = 0usize;
+
+    for param in &target.signature.parameters {
+        if scenarios.len() >= MAX_SCENARIOS_PER_TARGET {
+            break;
+        }
+        let resolved_cs = index.resolve_dynamic_constraints_for_file(source_file, &param.constraints, 0);
+        let t = param.param_type.trim();
+        let tl = t.to_lowercase();
+        let nominal = boundary_inputs.get(&param.name).cloned().unwrap_or(Value::Null);
+
+        // Pass 1: Non-literal union arm enumeration (e.g. `string|iterable`, `Function | ValidationOptions`)
+        if enumerate_param_variants(t, index).len() < 2 {
+            let arms: Vec<&str> = split_top_level_union(t)
+                .into_iter()
+                .filter(|p| !matches!(p.to_ascii_lowercase().as_str(), "null" | "undefined" | "void" | "never"))
+                .collect();
+            if arms.len() >= 2 {
+                for (arm_idx, arm) in arms.iter().take(3).enumerate() {
+                    let v_nom = synthesize_value_for_type(
+                        arm,
+                        &param.name,
+                        index,
+                        source_file,
+                        false,
+                        is_php,
+                        0,
+                        max_depth,
+                    );
+                    let val = if v_nom.as_array().is_some_and(|a| a.is_empty()) || v_nom.is_null() {
+                        synthesize_value_for_type(
+                            arm,
+                            &param.name,
+                            index,
+                            source_file,
+                            true,
+                            is_php,
+                            0,
+                            max_depth,
+                        )
+                    } else {
+                        v_nom
+                    };
+                    push_param_override_scenario(
+                        scenarios,
+                        seen_fps,
+                        boundary_inputs,
+                        &param.name,
+                        val,
+                        format!("{}_union_{}_{}", target_prefix, param.name, arm_idx + 1),
+                        &["union_variant", "branch_coverage"],
+                        default_factory,
+                        return_type,
+                    );
+                }
+            }
+        }
+
+        // Pass 2: Isolated per-parameter boolean flip
+        if bool_flipped < 4 && (tl == "bool" || tl == "boolean") {
+            let flipped = !nominal.as_bool().unwrap_or(false);
+            push_param_override_scenario(
+                scenarios,
+                seen_fps,
+                boundary_inputs,
+                &param.name,
+                json!(flipped),
+                format!("{}_bool_{}_{}", target_prefix, param.name, flipped),
+                &["bool_polarity", "branch_coverage"],
+                default_factory,
+                return_type,
+            );
+            bool_flipped += 1;
+        }
+
+        // Pass 3: Isolated optional / nullable / default-value toggle
+        let type_is_nullable = t.starts_with('?') || tl.contains("| null") || tl.contains("|null") || tl.contains("| undefined");
+        let has_nullable_guard = resolved_cs.iter().any(|c| c == "nullable_guard");
+        if opt_toggled < 4 && (type_is_nullable || param.default_value.is_some() || has_nullable_guard) {
+            let is_nominal_default = nominal.is_null() || param.default_value.as_ref() == Some(&nominal);
+            if is_nominal_default {
+                let present = synthesize_present_value_for_optional(param, &resolved_cs, index, source_file, is_php, max_depth);
+                if !present.is_null() {
+                    push_param_override_scenario(
+                        scenarios,
+                        seen_fps,
+                        boundary_inputs,
+                        &param.name,
+                        present,
+                        format!("{}_opt_{}_present", target_prefix, param.name),
+                        &["optional_present", "branch_coverage"],
+                        default_factory,
+                        return_type,
+                    );
+                    opt_toggled += 1;
+                }
+            }
+            let allow_null = type_is_nullable
+                || has_nullable_guard
+                || matches!(param.default_value, None | Some(Value::Null));
+            if allow_null && !nominal.is_null() && (!is_php || type_is_nullable || tl == "mixed" || tl == "any" || param.default_value.is_some()) {
+                push_param_override_scenario(
+                    scenarios,
+                    seen_fps,
+                    boundary_inputs,
+                    &param.name,
+                    Value::Null,
+                    format!("{}_opt_{}_null", target_prefix, param.name),
+                    &["optional_null", "branch_coverage"],
+                    default_factory,
+                    return_type,
+                );
+                opt_toggled += 1;
+            }
+        }
+
+        // Pass 4: Isolated options-object variants (`empty`, `populated`, and `prop_bool` flips) — skip concrete class parameters
+        if has_prop_constraint(&resolved_cs) && index.resolve_class(strip_nullable_type(t)).is_none() {
+            let populated = synthesize_object_from_prop_constraints(&resolved_cs);
+            let base_type_lower = strip_nullable_type(t).to_ascii_lowercase();
+            let param_name_lower = param.name.to_ascii_lowercase();
+            let is_options_bag = param_name_lower.contains("opt")
+                || param_name_lower.contains("config")
+                || param_name_lower.contains("cfg")
+                || param_name_lower.contains("setting")
+                || base_type_lower.ends_with("options")
+                || base_type_lower.ends_with("option")
+                || base_type_lower.ends_with("config")
+                || base_type_lower.ends_with("settings")
+                || base_type_lower.ends_with("props");
+            let is_js_automock = !is_php
+                && !is_options_bag
+                && nominal.get("$type").and_then(|v| v.as_str()) == Some("AutoMock");
+            let wrap_opts_value = |val: Value| -> Value {
+                if is_js_automock {
+                    let mut wrapped = nominal.as_object().cloned().unwrap_or_default();
+                    wrapped.insert("props".to_string(), val);
+                    Value::Object(wrapped)
+                } else {
+                    val
+                }
+            };
+            push_param_override_scenario(
+                scenarios,
+                seen_fps,
+                boundary_inputs,
+                &param.name,
+                wrap_opts_value(populated.clone()),
+                format!("{}_opts_{}_populated", target_prefix, param.name),
+                &["options_populated", "branch_coverage"],
+                default_factory,
+                return_type,
+            );
+            let empty_val = if is_js_automock {
+                let mut undefined_props = Map::new();
+                if let Value::Object(ref pop_obj) = populated {
+                    for k in pop_obj.keys() {
+                        undefined_props.insert(k.clone(), json!({ "$type": "Undefined" }));
+                    }
+                }
+                wrap_opts_value(Value::Object(undefined_props))
+            } else {
+                json!({})
+            };
+            push_param_override_scenario(
+                scenarios,
+                seen_fps,
+                boundary_inputs,
+                &param.name,
+                empty_val,
+                format!("{}_opts_{}_empty", target_prefix, param.name),
+                &["options_empty", "branch_coverage"],
+                default_factory,
+                return_type,
+            );
+            if let Value::Object(base_obj) = populated {
+                let mut bool_fields = Vec::new();
+                for c in &resolved_cs {
+                    if let Some(rest) = c.strip_prefix("prop_bool:") {
+                        if let Some((field, _)) = rest.split_once(':') {
+                            if !bool_fields.iter().any(|f| f == field) {
+                                bool_fields.push(field.to_string());
+                            }
+                        }
+                    }
+                }
+                for field in bool_fields.into_iter().take(2) {
+                    for b in [true, false] {
+                        let mut variant = base_obj.clone();
+                        variant.insert(field.clone(), json!(b));
+                        push_param_override_scenario(
+                            scenarios,
+                            seen_fps,
+                            boundary_inputs,
+                            &param.name,
+                            wrap_opts_value(Value::Object(variant)),
+                            format!("{}_opts_{}_{}_{}", target_prefix, param.name, field, b),
+                            &["options_bool_flip", "branch_coverage"],
+                            default_factory,
+                            return_type,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pass 5: Runtime type-guard (`type_guard:`, `instanceof:`) & JS/TS `NaN` / Invalid Date
+        let flexible_type = tl == "any" || tl == "unknown" || tl == "mixed" || tl == "object" || t.contains('|');
+        if flexible_type {
+            for c in &resolved_cs {
+                if let Some(kind) = c.strip_prefix("type_guard:") {
+                    let (matching, contrasting) = match kind {
+                        "function" | "callable" => (json!({ "$type": "Callback", "returns": null }), json!("non_fn")),
+                        "array" => (json!(["test"]), json!("non_arr")),
+                        "string" => (json!("test"), json!(123)),
+                        "number" | "int" => (json!(1), json!("non_num")),
+                        "float" => (json!(1.5), json!("non_float")),
+                        "bool" | "boolean" => (json!(true), json!("non_bool")),
+                        "object" => (json!({}), json!("non_obj")),
+                        _ => continue,
+                    };
+                    push_param_override_scenario(
+                        scenarios,
+                        seen_fps,
+                        boundary_inputs,
+                        &param.name,
+                        matching,
+                        format!("{}_guard_{}_{}_match", target_prefix, param.name, kind),
+                        &["type_guard", "branch_coverage"],
+                        default_factory,
+                        return_type,
+                    );
+                    push_param_override_scenario(
+                        scenarios,
+                        seen_fps,
+                        boundary_inputs,
+                        &param.name,
+                        contrasting,
+                        format!("{}_guard_{}_{}_mismatch", target_prefix, param.name, kind),
+                        &["type_guard", "branch_coverage"],
+                        default_factory,
+                        return_type,
+                    );
+                } else if let Some(cls) = c.strip_prefix("instanceof:") {
+                    let matched = if !is_php && cls.eq_ignore_ascii_case("Date") {
+                        json!({ "$type": "Date", "value": "2025-01-15T12:00:00Z" })
+                    } else if cls.eq_ignore_ascii_case("DateTime") || cls.eq_ignore_ascii_case("DateTimeImmutable") || cls.eq_ignore_ascii_case("DateTimeInterface") {
+                        json!({ "$type": "DateTimeImmutable", "value": "2025-01-15T12:00:00Z" })
+                    } else {
+                        synthesize_value_for_type(cls, &param.name, index, source_file, false, is_php, 0, max_depth)
+                    };
+                    push_param_override_scenario(
+                        scenarios,
+                        seen_fps,
+                        boundary_inputs,
+                        &param.name,
+                        matched,
+                        format!("{}_inst_{}_{}_match", target_prefix, param.name, sanitize_tag(cls)),
+                        &["instanceof_guard", "branch_coverage"],
+                        default_factory,
+                        return_type,
+                    );
+                    push_param_override_scenario(
+                        scenarios,
+                        seen_fps,
+                        boundary_inputs,
+                        &param.name,
+                        json!("non_instance"),
+                        format!("{}_inst_{}_{}_mismatch", target_prefix, param.name, sanitize_tag(cls)),
+                        &["instanceof_guard", "branch_coverage"],
+                        default_factory,
+                        return_type,
+                    );
+                }
+            }
+        }
+
+        if !is_php {
+            if resolved_cs.iter().any(|c| c == "check_nan") {
+                push_param_override_scenario(
+                    scenarios,
+                    seen_fps,
+                    boundary_inputs,
+                    &param.name,
+                    json!({ "$type": "Number", "value": "NaN" }),
+                    format!("{}_nan_{}", target_prefix, param.name),
+                    &["nan_guard", "branch_coverage"],
+                    default_factory,
+                    return_type,
+                );
+            }
+            let has_date_arm = split_top_level_union(t).iter().any(|arm| {
+                let al = arm.trim().to_ascii_lowercase();
+                al == "date" || al.starts_with("datearg") || al == "datetime"
+            });
+            if has_date_arm {
+                push_param_override_scenario(
+                    scenarios,
+                    seen_fps,
+                    boundary_inputs,
+                    &param.name,
+                    json!({ "$type": "Date", "value": "NaN" }),
+                    format!("{}_invalid_date_{}", target_prefix, param.name),
+                    &["invalid_date", "branch_coverage"],
+                    default_factory,
+                    return_type,
+                );
+            }
+        }
+    }
 }
 
 fn synthesize_value_for_param(
@@ -2633,9 +3144,7 @@ fn synthesize_value_for_param(
         || n_lower.contains("host");
     if alt
         && (t_lower != "any" || !has_prim_name_hint)
-        && resolved_constraints
-            .iter()
-            .any(|c| c.starts_with("prop:") || c.starts_with("prop_bool:") || c.starts_with("prop_arr:"))
+        && has_prop_constraint(&resolved_constraints)
     {
         return synthesize_object_from_prop_constraints(&resolved_constraints);
     }
@@ -5145,5 +5654,128 @@ mod tests {
         let tok_scs = solver.solve_target_with_index(&tok_target, "src/parse.ts", &ProjectIndex::new());
         assert_eq!(tok_scs[0].inputs["header"], json!("foo=bar;baz=1"));
         assert!(tok_scs.iter().any(|s| s.name == "parseHeader_struct_header_1" && s.inputs["header"] == json!("a:b") && s.tags.contains(&"struct_token".to_string())));
+
+        // Stage 7: Branch-polarity synthesis (non-literal unions, isolated bools, optionals, options-object empty/populated/bool-flip, guards, NaN/Date, ctor string/array/nullable)
+        let mut pol_target = make_target(
+            "Formatter.format",
+            vec![
+                ParameterDefinition {
+                    name: "input".to_string(),
+                    param_type: "string | number[]".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "strict".to_string(),
+                    param_type: "boolean".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "opts".to_string(),
+                    param_type: "FormatOptions | undefined".to_string(),
+                    constraints: vec!["prop:locale".to_string(), "prop_bool:upper:true".to_string(), "prop_nullish:sep".to_string()],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "when".to_string(),
+                    param_type: "Date | number".to_string(),
+                    constraints: vec!["check_nan".to_string()],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "extra".to_string(),
+                    param_type: "unknown".to_string(),
+                    constraints: vec!["type_guard:function".to_string()],
+                    default_value: None,
+                },
+            ],
+        );
+        pol_target.kind = TargetKind::Method;
+        pol_target.signature.constructor_args = vec![
+            ParameterDefinition {
+                name: "prefix".to_string(),
+                param_type: "string".to_string(),
+                constraints: vec![],
+                default_value: None,
+            },
+            ParameterDefinition {
+                name: "tags".to_string(),
+                param_type: "string[]".to_string(),
+                constraints: vec![],
+                default_value: None,
+            },
+        ];
+        let pol_scs = solver.solve_target_with_index(&pol_target, "src/format.ts", &ProjectIndex::new());
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_union_input_2" && s.inputs["input"] == json!([0])));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_bool_strict_false" && s.inputs["strict"] == json!(false)));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_opts_opts_empty" && s.inputs["opts"] == json!({})));
+        assert!(pol_scs.iter().any(|s| {
+            (s.name == "Formatter_format_with_props" || s.name == "Formatter_format_opts_opts_populated")
+                && s.inputs["opts"]["locale"] == json!("test")
+                && s.inputs["opts"]["sep"] == json!("test")
+        }));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_opts_opts_upper_false" && s.inputs["opts"]["upper"] == json!(false)));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_nan_when" && s.inputs["when"] == json!({ "$type": "Number", "value": "NaN" })));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_invalid_date_when" && s.inputs["when"] == json!({ "$type": "Date", "value": "NaN" })));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_guard_extra_function_match" && s.inputs["extra"]["$type"] == json!("Callback")));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_ctor_prefix_words" && s.constructor_overrides.get("prefix") == Some(&json!("foo bar"))));
+        assert!(pol_scs.iter().any(|s| s.name == "Formatter_format_ctor_tags_populated_arr" && s.constructor_overrides.get("tags") == Some(&json!(["test"]))));
+
+        // Untyped default parameter (`inc: any = 0`) must synthesize contrasting scalar (1), never `{}` or `null`
+        let mut def_target = make_target(
+            "UuidRegistry.get",
+            vec![
+                ParameterDefinition {
+                    name: "str".to_string(),
+                    param_type: "string".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "inc".to_string(),
+                    param_type: "any".to_string(),
+                    constraints: vec![],
+                    default_value: Some(json!(0)),
+                },
+            ],
+        );
+        def_target.kind = TargetKind::Function;
+        let def_scs = solver.solve_target_with_index(&def_target, "src/reg.ts", &ProjectIndex::new());
+        assert!(def_scs.iter().any(|s| s.name == "UuidRegistry_get_opt_inc_present" && s.inputs["inc"] == json!(1)));
+        assert!(!def_scs.iter().any(|s| s.name == "UuidRegistry_get_opt_inc_null"));
+
+        // Pass 4 preserves $type: "AutoMock" with "props" when baseline input is an AutoMock in JS/TS mode
+        let mut sse_target = make_target(
+            "RouterResponseController.sse",
+            vec![
+                ParameterDefinition {
+                    name: "response".to_string(),
+                    param_type: "TResponse".to_string(),
+                    constraints: vec!["prop:statusCode".to_string(), "prop_bool:writableEnded:true".to_string()],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "plainOpts".to_string(),
+                    param_type: "SseOptions".to_string(),
+                    constraints: vec!["prop:maxPendingDataLength".to_string()],
+                    default_value: None,
+                },
+            ],
+        );
+        sse_target.kind = TargetKind::Method;
+        let sse_scs = solver.solve_target_with_index(&sse_target, "src/sse.ts", &ProjectIndex::new());
+        let sse_pop = sse_scs.iter().find(|s| s.name == "RouterResponseController_sse_opts_response_populated").unwrap();
+        assert_eq!(sse_pop.inputs["response"]["$type"], json!("AutoMock"));
+        assert_eq!(sse_pop.inputs["response"]["class"], json!("TResponse"));
+        assert_eq!(sse_pop.inputs["response"]["props"]["writableEnded"], json!(true));
+        let sse_empty = sse_scs.iter().find(|s| s.name == "RouterResponseController_sse_opts_response_empty").unwrap();
+        assert_eq!(sse_empty.inputs["response"]["$type"], json!("AutoMock"));
+        assert_eq!(sse_empty.inputs["response"]["props"]["writableEnded"], json!({ "$type": "Undefined" }));
+        let sse_false = sse_scs.iter().find(|s| s.name == "RouterResponseController_sse_opts_response_writableEnded_false").unwrap();
+        assert_eq!(sse_false.inputs["response"]["$type"], json!("AutoMock"));
+        assert_eq!(sse_false.inputs["response"]["props"]["writableEnded"], json!(false));
+        let sse_plain_opts = sse_scs.iter().find(|s| s.name == "RouterResponseController_sse_opts_plainOpts_empty").unwrap();
+        assert_eq!(sse_plain_opts.inputs["plainOpts"], json!({}));
     }
 }

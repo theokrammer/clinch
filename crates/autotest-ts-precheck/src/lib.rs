@@ -1224,6 +1224,97 @@ impl TsPrecheckExtractor {
                         }
                     }
                 }
+                // Truthy/falsy property checks (`if (param?.field)`, `if (!param?.field)`, `param?.field ?`, `param && param.field`)
+                if let Ok(truth_re) = Regex::new(&format!(
+                    r"(?:if\s*\(\s*(!\s*)?{}\??\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\)|&&|\|\|)|\b{}\??\.([A-Za-z_][A-Za-z0-9_]*)\s*\?)",
+                    escaped, escaped
+                )) {
+                    let mut pb_count = param.constraints.iter().filter(|c| c.starts_with("prop_bool:")).count();
+                    for cap in truth_re.captures_iter(body) {
+                        if pb_count >= 6 {
+                            break;
+                        }
+                        let (neg, field) = if let Some(f) = cap.get(2) {
+                            (cap.get(1).is_some(), f.as_str())
+                        } else if let Some(f) = cap.get(3) {
+                            (false, f.as_str())
+                        } else {
+                            continue;
+                        };
+                        if builtin_props.contains(&field) {
+                            continue;
+                        }
+                        let c = format!("prop_bool:{}:{}", field, if neg { "false" } else { "true" });
+                        if !param.constraints.contains(&c) {
+                            param.constraints.push(c);
+                            pb_count += 1;
+                        }
+                    }
+                }
+                // Nullish / fallback property reads (`param?.field ??`, `param.field ??`, `param.field ||`)
+                if let Ok(nullish_re) = Regex::new(&format!(
+                    r"\b{}\??\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?\?|\|\|)",
+                    escaped
+                )) {
+                    let mut pn_count = 0usize;
+                    for cap in nullish_re.captures_iter(body) {
+                        if pn_count >= 6 {
+                            break;
+                        }
+                        let field = &cap[1];
+                        if builtin_props.contains(&field) {
+                            continue;
+                        }
+                        let c = format!("prop_nullish:{}", field);
+                        if !param.constraints.contains(&c) {
+                            param.constraints.push(c);
+                            pn_count += 1;
+                        }
+                    }
+                }
+            }
+
+            // Runtime type guards (`typeof param ===/!== '...'`, `Array.isArray(param)`, `param instanceof Class`)
+            if let Ok(typeof_re) = Regex::new(&format!(
+                r#"typeof\s+{}\s*[!=]==?\s*['\x22](function|array|string|number|boolean|object)['\x22]"#,
+                escaped
+            )) {
+                for cap in typeof_re.captures_iter(body) {
+                    let c = format!("type_guard:{}", &cap[1]);
+                    if !param.constraints.contains(&c) {
+                        param.constraints.push(c);
+                    }
+                }
+            }
+            if let Ok(is_arr_re) = Regex::new(&format!(r"\bArray\.isArray\s*\(\s*{}\s*\)", escaped)) {
+                if is_arr_re.is_match(body) && !param.constraints.contains(&"type_guard:array".to_string()) {
+                    param.constraints.push("type_guard:array".to_string());
+                }
+            }
+            if let Ok(inst_re) = Regex::new(&format!(r"\b{}\s+instanceof\s+([A-Za-z_][A-Za-z0-9_]*)\b", escaped)) {
+                for cap in inst_re.captures_iter(body) {
+                    let c = format!("instanceof:{}", &cap[1]);
+                    if !param.constraints.contains(&c) {
+                        param.constraints.push(c);
+                    }
+                }
+            }
+
+            // NaN check (`isNaN(param)` / `Number.isNaN(param)` / `isNaN(param ?? ...)`)
+            if let Ok(nan_re) = Regex::new(&format!(r"\b(?:Number\.)?isNaN\s*\(\s*{}(?:\s*\?\?[^)]+)?\s*\)", escaped)) {
+                if nan_re.is_match(body) && !param.constraints.contains(&"check_nan".to_string()) {
+                    param.constraints.push("check_nan".to_string());
+                }
+            }
+
+            // Nullable / falsy guard (`param == null`, `param === undefined`, `param ??`, `if (!param)`)
+            if let Ok(null_re) = Regex::new(&format!(
+                r"(?:\b{}\s*(?:[!=]==?\s*(?:null|undefined)\b|\?\?)|!\s*{}\b)",
+                escaped, escaped
+            )) {
+                if null_re.is_match(body) && !param.constraints.contains(&"nullable_guard".to_string()) {
+                    param.constraints.push("nullable_guard".to_string());
+                }
             }
 
             // Stage 5: Callback invocation return type inference from body usage
@@ -3087,5 +3178,48 @@ export class OrderProcessor {
 
         let ignore_t = doc.targets.iter().find(|t| t.id == "ignoreCustomMethod").unwrap();
         assert!(!ignore_t.signature.parameters[0].constraints.iter().any(|c| c.starts_with("struct_sample:") || c == "prop:foo"));
+    }
+
+    #[test]
+    fn test_branch_coverage_constraints_prop_bool_nullish_guards_and_nan() {
+        let code = r#"
+            export function processItem(
+                val: unknown,
+                opts?: { strict?: boolean; label?: string; count?: number },
+                threshold?: number,
+            ): string {
+                if (typeof val === 'function') {
+                    return 'fn';
+                }
+                if (Array.isArray(val) || val instanceof Date) {
+                    return 'arr_or_date';
+                }
+                if (isNaN(threshold ?? 0)) {
+                    return 'nan';
+                }
+                if (!opts) {
+                    return 'empty_opts';
+                }
+                if (opts?.strict) {
+                    return opts.label ?? 'default';
+                }
+                return opts.label || 'fallback';
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/item.ts", code).unwrap();
+        let t = doc.targets.iter().find(|t| t.id == "processItem").unwrap();
+        let val_cs = &t.signature.parameters[0].constraints;
+        assert!(val_cs.contains(&"type_guard:function".to_string()));
+        assert!(val_cs.contains(&"type_guard:array".to_string()));
+        assert!(val_cs.contains(&"instanceof:Date".to_string()));
+
+        let opts_cs = &t.signature.parameters[1].constraints;
+        assert!(opts_cs.contains(&"nullable_guard".to_string()));
+        assert!(opts_cs.contains(&"prop_bool:strict:true".to_string()));
+        assert!(opts_cs.contains(&"prop_nullish:label".to_string()));
+
+        let thr_cs = &t.signature.parameters[2].constraints;
+        assert!(thr_cs.contains(&"check_nan".to_string()));
+        assert!(thr_cs.contains(&"nullable_guard".to_string()));
     }
 }

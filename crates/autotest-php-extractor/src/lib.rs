@@ -796,6 +796,41 @@ impl PhpExtractor {
                 }
             }
 
+            if !scope.is_empty() {
+                if let Ok(tg_re) = Regex::new(&format!(
+                    r"\b(is_array|is_string|is_int|is_float|is_bool|is_callable|is_object)\s*\(\s*\${}\s*\)",
+                    escaped
+                )) {
+                    for cap in tg_re.captures_iter(scope) {
+                        let kind = &cap[1][3..];
+                        let c = format!("type_guard:{}", kind);
+                        if !constraints.contains(&c) {
+                            constraints.push(c);
+                        }
+                    }
+                }
+                if let Ok(inst_re) = Regex::new(&format!(
+                    r"\${}\s+instanceof\s+([A-Za-z0-9_\\]+)",
+                    escaped
+                )) {
+                    for cap in inst_re.captures_iter(scope) {
+                        let resolved = Self::resolve_php_type(&cap[1], namespace, use_map);
+                        let c = format!("instanceof:{}", resolved.trim_start_matches('\\'));
+                        if !constraints.contains(&c) {
+                            constraints.push(c);
+                        }
+                    }
+                }
+                if let Ok(null_re) = Regex::new(&format!(
+                    r"(?:\${}\s*(?:[!=]==?\s*null\b|\?\?)|\bnull\s*[!=]==?\s*\${}|\b(?:isset|empty)\s*\(\s*\${}\s*\))",
+                    escaped, escaped, escaped
+                )) {
+                    if null_re.is_match(scope) && !constraints.contains(&"nullable_guard".to_string()) {
+                        constraints.push("nullable_guard".to_string());
+                    }
+                }
+            }
+
             params.push(ParameterDefinition {
                 name: pname,
                 param_type: ptype,
@@ -2502,5 +2537,44 @@ class Transformer
         assert!(params[6].constraints.contains(&"struct_sample:{a,b}".to_string()));
         assert!(params[7].constraints.contains(&"struct_sample:a:b".to_string()));
         assert!(params[8].constraints.contains(&"struct_sample:pre_a/b.json".to_string()));
+    }
+
+    #[test]
+    fn test_php_type_guard_and_nullable_guard_constraints() {
+        let code = r#"<?php
+namespace Guards;
+
+use App\Dto\Item;
+
+class Inspector
+{
+    public function inspect(mixed $val, mixed $opt): string
+    {
+        if (is_array($val)) {
+            return 'arr';
+        }
+        if ($val instanceof Item) {
+            return 'item';
+        }
+        if ($val === null || isset($opt)) {
+            return $opt ?? 'none';
+        }
+        if (is_callable($opt)) {
+            return 'cb';
+        }
+        return 'other';
+    }
+}
+"#;
+        let doc = PhpExtractor::extract_source("src/Inspector.php", code).unwrap();
+        let t = doc.targets.iter().find(|t| t.id == "Guards\\Inspector::inspect").unwrap();
+        let val_cs = &t.signature.parameters[0].constraints;
+        assert!(val_cs.contains(&"type_guard:array".to_string()));
+        assert!(val_cs.contains(&"instanceof:App\\Dto\\Item".to_string()));
+        assert!(val_cs.contains(&"nullable_guard".to_string()));
+
+        let opt_cs = &t.signature.parameters[1].constraints;
+        assert!(opt_cs.contains(&"type_guard:callable".to_string()));
+        assert!(opt_cs.contains(&"nullable_guard".to_string()));
     }
 }

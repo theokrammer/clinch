@@ -14,8 +14,59 @@ use crate::{
     should_run_language, AutotestConfig,
 };
 
-const MAX_SCENARIOS_PER_TARGET_PER_ITER: usize = 3;
-const MAX_TOTAL_SCENARIOS_PER_ITER: usize = 150;
+const MAX_SCENARIOS_PER_TARGET_PER_ITER: usize = 5;
+const MAX_TOTAL_SCENARIOS_PER_ITER: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchKind {
+    If,
+    CondExpr,
+    BinaryExpr,
+    DefaultArg,
+    Switch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UncoveredTarget {
+    line: usize,
+    kind: Option<BranchKind>,
+    missed_arm: Option<usize>,
+    is_partial: bool,
+}
+
+impl UncoveredTarget {
+    fn line_only(line: usize) -> Self {
+        Self {
+            line,
+            kind: None,
+            missed_arm: None,
+            is_partial: false,
+        }
+    }
+}
+
+fn merge_uncovered_target(targets: &mut Vec<UncoveredTarget>, cand: UncoveredTarget) {
+    if cand.missed_arm.is_some() {
+        targets.retain(|t| !(t.line == cand.line && t.missed_arm.is_none()));
+        if let Some(existing) = targets
+            .iter_mut()
+            .find(|t| t.line == cand.line && t.missed_arm == cand.missed_arm)
+        {
+            existing.is_partial |= cand.is_partial;
+            if existing.kind.is_none() {
+                existing.kind = cand.kind;
+            }
+            return;
+        }
+        targets.push(cand);
+    } else if !targets.iter().any(|t| t.line == cand.line) {
+        targets.push(cand);
+    }
+}
+
+fn finalize_uncovered_targets(targets: &mut [UncoveredTarget]) {
+    targets.sort_by_key(|t| (!t.is_partial, t.kind.is_none(), t.line, t.missed_arm));
+}
 
 pub fn run_coverage_guided_loop(
     dir: &Path,
@@ -50,7 +101,7 @@ pub fn run_coverage_guided_loop(
         if let Some(prev) = prev_uncovered_total {
             if total_uncovered >= prev {
                 println!(
-                    "[coverage-guided] Coverage plateaued ({} uncovered lines >= {}); stopping.",
+                    "[coverage-guided] Coverage plateaued ({} uncovered targets >= {}); stopping.",
                     total_uncovered, prev
                 );
                 break;
@@ -59,7 +110,7 @@ pub fn run_coverage_guided_loop(
         prev_uncovered_total = Some(total_uncovered);
 
         println!(
-            "[coverage-guided] Found {} uncovered lines across {} files. Synthesizing targeted scenarios...",
+            "[coverage-guided] Found {} uncovered branch/line targets across {} files. Synthesizing targeted scenarios...",
             total_uncovered,
             uncovered_by_file.len()
         );
@@ -81,11 +132,11 @@ pub fn run_coverage_guided_loop(
     Ok(())
 }
 
-fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Result<BTreeMap<String, Vec<usize>>> {
-    let mut uncovered = BTreeMap::new();
+fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Result<BTreeMap<String, Vec<UncoveredTarget>>> {
+    let mut uncovered: BTreeMap<String, Vec<UncoveredTarget>> = BTreeMap::new();
     let sandbox_runner = autotest_sandbox::SandboxRunner::new(autotest_sandbox::SandboxConfig {
         mode: config.sandbox.mode.clone(),
-        timeout_ms: config.sandbox.timeout_ms.max(60_000),
+        timeout_ms: config.sandbox.timeout_ms.max(180_000),
         block_network: config.sandbox.block_network,
         allow_temp_fs_only: config.sandbox.allow_temp_fs_only,
     });
@@ -311,66 +362,128 @@ fn normalize_rel_path(dir: &Path, raw_file: &str) -> String {
     raw_file.trim_start_matches("./").replace('\\', "/")
 }
 
-fn parse_clover_uncovered(dir: &Path, xml: &str, out: &mut BTreeMap<String, Vec<usize>>) {
+fn parse_clover_uncovered(dir: &Path, xml: &str, out: &mut BTreeMap<String, Vec<UncoveredTarget>>) {
     let file_re = Regex::new(r#"<file\s+name="([^"]+)""#).unwrap();
-    let line_re = Regex::new(r#"<line\s+num="(\d+)"[^>]*\bcount="0""#).unwrap();
-    let cond_zero_re = Regex::new(r#"<line\s+num="(\d+)"[^>]*type="cond"[^>]*(?:truecount="0"|falsecount="0")"#).unwrap();
+    let num_re = Regex::new(r#"<line\s+num="(\d+)""#).unwrap();
+    let count_zero_re = Regex::new(r#"\bcount="0""#).unwrap();
+    let true_count_re = Regex::new(r#"\btruecount="(\d+)""#).unwrap();
+    let false_count_re = Regex::new(r#"\bfalsecount="(\d+)""#).unwrap();
 
     let mut current_file: Option<String> = None;
     for raw_line in xml.lines() {
         if let Some(cap) = file_re.captures(raw_line) {
             current_file = Some(normalize_rel_path(dir, &cap[1]));
         } else if raw_line.contains("</file>") {
-            current_file = None;
-        } else if let Some(ref f) = current_file {
-            if let Some(cap) = line_re.captures(raw_line).or_else(|| cond_zero_re.captures(raw_line)) {
-                if let Ok(num) = cap[1].parse::<usize>() {
-                    let list = out.entry(f.clone()).or_default();
-                    if !list.contains(&num) {
-                        list.push(num);
-                    }
+            if let Some(f) = current_file.take() {
+                if let Some(list) = out.get_mut(&f) {
+                    finalize_uncovered_targets(list);
                 }
             }
+        } else if let Some(ref f) = current_file {
+            let Some(ncap) = num_re.captures(raw_line) else {
+                continue;
+            };
+            let Ok(num) = ncap[1].parse::<usize>() else {
+                continue;
+            };
+            let list = out.entry(f.clone()).or_default();
+            if raw_line.contains(r#"type="cond""#) {
+                let tc = true_count_re
+                    .captures(raw_line)
+                    .and_then(|c| c[1].parse::<u64>().ok())
+                    .unwrap_or(1);
+                let fc = false_count_re
+                    .captures(raw_line)
+                    .and_then(|c| c[1].parse::<u64>().ok())
+                    .unwrap_or(1);
+                let any_hit = tc > 0 || fc > 0;
+                if tc == 0 {
+                    merge_uncovered_target(
+                        list,
+                        UncoveredTarget {
+                            line: num,
+                            kind: Some(BranchKind::If),
+                            missed_arm: Some(0),
+                            is_partial: any_hit,
+                        },
+                    );
+                }
+                if fc == 0 {
+                    merge_uncovered_target(
+                        list,
+                        UncoveredTarget {
+                            line: num,
+                            kind: Some(BranchKind::If),
+                            missed_arm: Some(1),
+                            is_partial: any_hit,
+                        },
+                    );
+                }
+            } else if count_zero_re.is_match(raw_line) {
+                merge_uncovered_target(list, UncoveredTarget::line_only(num));
+            }
+        }
+    }
+    if let Some(f) = current_file.take() {
+        if let Some(list) = out.get_mut(&f) {
+            finalize_uncovered_targets(list);
         }
     }
 }
 
-fn parse_lcov_uncovered(dir: &Path, lcov: &str, out: &mut BTreeMap<String, Vec<usize>>) {
+fn parse_lcov_uncovered(dir: &Path, lcov: &str, out: &mut BTreeMap<String, Vec<UncoveredTarget>>) {
     let mut current_file: Option<String> = None;
-    let mut current_lines: HashSet<usize> = HashSet::new();
+    let mut current_da_zeros: HashSet<usize> = HashSet::new();
+    let mut current_brda: BTreeMap<(usize, String), Vec<(usize, bool)>> = BTreeMap::new();
 
-    let flush = |file_opt: &mut Option<String>, lines: &mut HashSet<usize>, out: &mut BTreeMap<String, Vec<usize>>| {
+    let flush = |file_opt: &mut Option<String>,
+                 da_zeros: &mut HashSet<usize>,
+                 brda_map: &mut BTreeMap<(usize, String), Vec<(usize, bool)>>,
+                 out: &mut BTreeMap<String, Vec<UncoveredTarget>>| {
         if let Some(f) = file_opt.take() {
-            if !lines.is_empty() {
-                let mut sorted: Vec<usize> = lines.drain().collect();
-                sorted.sort_unstable();
-                let entry = out.entry(f).or_default();
-                for n in sorted {
-                    if !entry.contains(&n) {
-                        entry.push(n);
+            let entry = out.entry(f).or_default();
+            for ((ln, _blk), arms) in brda_map.iter() {
+                let any_hit = arms.iter().any(|(_, hit)| *hit);
+                for (arm_idx, hit) in arms {
+                    if !*hit {
+                        merge_uncovered_target(
+                            entry,
+                            UncoveredTarget {
+                                line: *ln,
+                                kind: Some(BranchKind::If),
+                                missed_arm: Some(*arm_idx),
+                                is_partial: any_hit,
+                            },
+                        );
                     }
                 }
-                entry.sort_unstable();
             }
-        } else {
-            lines.clear();
+            for ln in da_zeros.iter() {
+                merge_uncovered_target(entry, UncoveredTarget::line_only(*ln));
+            }
+            finalize_uncovered_targets(entry);
+            if entry.is_empty() {
+                // Keep map tidy if nothing uncovered
+            }
         }
+        da_zeros.clear();
+        brda_map.clear();
     };
 
     for line in lcov.lines() {
         let trimmed = line.trim();
         if let Some(sf) = trimmed.strip_prefix("SF:") {
-            flush(&mut current_file, &mut current_lines, out);
+            flush(&mut current_file, &mut current_da_zeros, &mut current_brda, out);
             current_file = Some(normalize_rel_path(dir, sf));
         } else if trimmed == "end_of_record" {
-            flush(&mut current_file, &mut current_lines, out);
+            flush(&mut current_file, &mut current_da_zeros, &mut current_brda, out);
         } else if let Some(da) = trimmed.strip_prefix("DA:") {
             if current_file.is_some() {
                 let mut parts = da.split(',');
                 if let (Some(l_str), Some(c_str)) = (parts.next(), parts.next()) {
                     if c_str.trim() == "0" {
                         if let Ok(num) = l_str.trim().parse::<usize>() {
-                            current_lines.insert(num);
+                            current_da_zeros.insert(num);
                         }
                     }
                 }
@@ -379,26 +492,83 @@ fn parse_lcov_uncovered(dir: &Path, lcov: &str, out: &mut BTreeMap<String, Vec<u
             if current_file.is_some() {
                 let parts: Vec<&str> = brda.split(',').collect();
                 if parts.len() >= 4 {
-                    let taken = parts[3].trim();
-                    if taken == "0" || taken == "-" {
-                        if let Ok(num) = parts[0].trim().parse::<usize>() {
-                            current_lines.insert(num);
-                        }
+                    if let (Ok(ln), Ok(arm_idx)) = (
+                        parts[0].trim().parse::<usize>(),
+                        parts[2].trim().parse::<usize>(),
+                    ) {
+                        let taken = parts[3].trim();
+                        let hit = taken != "0" && taken != "-";
+                        current_brda
+                            .entry((ln, parts[1].trim().to_string()))
+                            .or_default()
+                            .push((arm_idx, hit));
                     }
                 }
             }
         }
     }
-    flush(&mut current_file, &mut current_lines, out);
+    flush(&mut current_file, &mut current_da_zeros, &mut current_brda, out);
+    out.retain(|_, v| !v.is_empty());
 }
 
-fn parse_istanbul_uncovered(dir: &Path, raw_json: &str, out: &mut BTreeMap<String, Vec<usize>>) {
+fn parse_istanbul_uncovered(dir: &Path, raw_json: &str, out: &mut BTreeMap<String, Vec<UncoveredTarget>>) {
     let Ok(Value::Object(files_map)) = serde_json::from_str::<Value>(raw_json) else {
         return;
     };
     for (abs_path, file_cov) in files_map {
         let rel = normalize_rel_path(dir, &abs_path);
-        let mut lines = HashSet::new();
+        let mut targets: Vec<UncoveredTarget> = Vec::new();
+        if let (Some(branch_map), Some(b_counts)) = (
+            file_cov.get("branchMap").and_then(|v| v.as_object()),
+            file_cov.get("b").and_then(|v| v.as_object()),
+        ) {
+            for (id, arms_val) in b_counts {
+                let Some(arm_counts) = arms_val.as_array() else {
+                    continue;
+                };
+                let any_hit = arm_counts.iter().any(|v| v.as_u64().unwrap_or(0) > 0);
+                let meta = branch_map.get(id);
+                let kind = meta
+                    .and_then(|m| m.get("type"))
+                    .and_then(|t| t.as_str())
+                    .map(|t| match t {
+                        "if" => BranchKind::If,
+                        "cond-expr" => BranchKind::CondExpr,
+                        "binary-expr" => BranchKind::BinaryExpr,
+                        "default-arg" => BranchKind::DefaultArg,
+                        "switch" => BranchKind::Switch,
+                        _ => BranchKind::If,
+                    });
+                for (arm_idx, c_val) in arm_counts.iter().enumerate() {
+                    if c_val.as_u64() == Some(0) {
+                        let line_num = meta
+                            .and_then(|b| b.get("locations"))
+                            .and_then(|locs| locs.as_array())
+                            .and_then(|locs| locs.get(arm_idx))
+                            .and_then(|loc| loc.get("start"))
+                            .and_then(|s| s.get("line"))
+                            .and_then(|l| l.as_u64())
+                            .or_else(|| {
+                                meta.and_then(|b| b.get("loc"))
+                                    .and_then(|loc| loc.get("start"))
+                                    .and_then(|s| s.get("line"))
+                                    .and_then(|l| l.as_u64())
+                            });
+                        if let Some(ln) = line_num {
+                            merge_uncovered_target(
+                                &mut targets,
+                                UncoveredTarget {
+                                    line: ln as usize,
+                                    kind: kind.or(Some(BranchKind::If)),
+                                    missed_arm: Some(arm_idx),
+                                    is_partial: any_hit,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let (Some(stmt_map), Some(s_counts)) = (
             file_cov.get("statementMap").and_then(|v| v.as_object()),
             file_cov.get("s").and_then(|v| v.as_object()),
@@ -411,48 +581,14 @@ fn parse_istanbul_uncovered(dir: &Path, raw_json: &str, out: &mut BTreeMap<Strin
                         .and_then(|s| s.get("line"))
                         .and_then(|l| l.as_u64())
                     {
-                        lines.insert(line_num as usize);
+                        merge_uncovered_target(&mut targets, UncoveredTarget::line_only(line_num as usize));
                     }
                 }
             }
         }
-        if let (Some(branch_map), Some(b_counts)) = (
-            file_cov.get("branchMap").and_then(|v| v.as_object()),
-            file_cov.get("b").and_then(|v| v.as_object()),
-        ) {
-            for (id, arms_val) in b_counts {
-                let Some(arm_counts) = arms_val.as_array() else {
-                    continue;
-                };
-                for (arm_idx, c_val) in arm_counts.iter().enumerate() {
-                    if c_val.as_u64() == Some(0) {
-                        let line_num = branch_map
-                            .get(id)
-                            .and_then(|b| b.get("locations"))
-                            .and_then(|locs| locs.as_array())
-                            .and_then(|locs| locs.get(arm_idx))
-                            .and_then(|loc| loc.get("start"))
-                            .and_then(|s| s.get("line"))
-                            .and_then(|l| l.as_u64())
-                            .or_else(|| {
-                                branch_map
-                                    .get(id)
-                                    .and_then(|b| b.get("loc"))
-                                    .and_then(|loc| loc.get("start"))
-                                    .and_then(|s| s.get("line"))
-                                    .and_then(|l| l.as_u64())
-                            });
-                        if let Some(ln) = line_num {
-                            lines.insert(ln as usize);
-                        }
-                    }
-                }
-            }
-        }
-        if !lines.is_empty() {
-            let mut sorted: Vec<usize> = lines.into_iter().collect();
-            sorted.sort_unstable();
-            out.insert(rel, sorted);
+        if !targets.is_empty() {
+            finalize_uncovered_targets(&mut targets);
+            out.insert(rel, targets);
         }
     }
 }
@@ -460,7 +596,7 @@ fn parse_istanbul_uncovered(dir: &Path, raw_json: &str, out: &mut BTreeMap<Strin
 fn synthesize_targeted_scenarios_from_coverage(
     dir: &Path,
     scenario_dir: &Path,
-    uncovered_by_file: &BTreeMap<String, Vec<usize>>,
+    uncovered_by_file: &BTreeMap<String, Vec<UncoveredTarget>>,
     index: &ProjectIndex,
 ) -> anyhow::Result<usize> {
     let mut total_added = 0usize;
@@ -531,10 +667,9 @@ fn synthesize_targeted_scenarios_from_coverage(
                 continue;
             };
 
-            let target_uncovered: Vec<usize> = uncovered_lines
+            let target_uncovered: Vec<&UncoveredTarget> = uncovered_lines
                 .iter()
-                .copied()
-                .filter(|&ln| ln >= start_line && ln <= end_line)
+                .filter(|t| t.line >= start_line && t.line <= end_line)
                 .collect();
             if target_uncovered.is_empty() {
                 continue;
@@ -546,7 +681,8 @@ fn synthesize_targeted_scenarios_from_coverage(
                 .map(coverage_scenario_fingerprint)
                 .collect();
             let mut added_for_target = 0usize;
-            for ln in target_uncovered {
+            for cov_tgt in target_uncovered {
+                let ln = cov_tgt.line;
                 if added_for_target >= MAX_SCENARIOS_PER_TARGET_PER_ITER
                     || total_added >= MAX_TOTAL_SCENARIOS_PER_ITER
                 {
@@ -572,7 +708,7 @@ fn synthesize_targeted_scenarios_from_coverage(
                     &context_snippet,
                     &enclosing,
                     &src_content,
-                    ln,
+                    cov_tgt,
                     index,
                 ) {
                     if !target.scenarios.iter().any(|s| s.name == sc.name)
@@ -807,18 +943,65 @@ fn index_method_line_ranges(lines: &[&str]) -> BTreeMap<String, (usize, usize)> 
     ranges
 }
 
+fn extract_ternary_condition(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut q_idx = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'?' {
+            let next = bytes.get(i + 1).copied();
+            if next == Some(b'.') || next == Some(b'?') {
+                i += 2;
+                continue;
+            }
+            q_idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let qi = q_idx?;
+    let after = &line[qi + 1..];
+    if !after.contains(':') {
+        return None;
+    }
+    let prefix = line[..qi].trim();
+    let cond = prefix
+        .strip_prefix("return ")
+        .unwrap_or(prefix)
+        .rsplit('=')
+        .next()
+        .unwrap_or(prefix)
+        .trim();
+    (!cond.is_empty()).then_some(cond)
+}
+
 fn synthesize_scenario_for_snippet(
     target: &TargetDefinition,
     src_rel: &str,
     snippet: &str,
     enclosing: &EnclosingCondition,
     full_source: &str,
-    line_num: usize,
+    target_cov: &UncoveredTarget,
     index: &ProjectIndex,
 ) -> Option<ScenarioDefinition> {
     let base = target.scenarios.first()?.clone();
     let target_prefix = target.id.replace("::", "_").replace('\\', "_").replace('.', "_");
     let is_php = target.id.contains("::") || src_rel.ends_with(".php");
+    let line_num = target_cov.line;
+    let arm_suffix = target_cov
+        .missed_arm
+        .map(|a| format!("_a{}", a))
+        .unwrap_or_default();
+    let cur_line = full_source
+        .lines()
+        .nth(line_num.saturating_sub(1))
+        .unwrap_or_else(|| snippet.lines().next().unwrap_or(""))
+        .trim();
+    let want_true = match target_cov.missed_arm {
+        Some(1) => false,
+        Some(0) => true,
+        _ => !enclosing.in_else,
+    };
 
     // 1. Uncovered `catch (...)` block -> force a mockable dependency to throw an exception
     if snippet.contains("catch (") || snippet.contains("catch(") {
@@ -872,7 +1055,109 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 1b. Joint multi-parameter / compound / arithmetic / else-branch condition solver
+    // 1b-pre. Inline ternary (`cond ? a : b`), nullish/optional-chain (`param?.prop ?? b`, `param ?? b`), and `isNaN(param)`
+    if let Some(tcond) = extract_ternary_condition(cur_line) {
+        if let Some(assigns) = autotest_core::solve_condition_for_params(
+            tcond,
+            &target.signature.parameters,
+            want_true,
+        ) {
+            if !assigns.is_empty() {
+                if let Value::Object(mut map) = base.inputs.clone() {
+                    for (k, v) in assigns {
+                        map.insert(k, v);
+                    }
+                    let mut sc = base.clone();
+                    sc.name = format!("{}_cov_ternary_L{}{}", target_prefix, line_num, arm_suffix);
+                    sc.locked = false;
+                    sc.stale = false;
+                    sc.tags = vec!["coverage_guided".to_string(), "ternary_branch".to_string()];
+                    sc.inputs = Value::Object(map);
+                    return Some(sc);
+                }
+            }
+        }
+    }
+
+    if !is_php {
+        let nan_re = Regex::new(r"\b(?:Number\.)?isNaN\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        if want_true {
+            if let Some(cap) = nan_re.captures(cur_line).or_else(|| nan_re.captures(snippet)) {
+                let pname = &cap[1];
+                if target.signature.parameters.iter().any(|p| p.name == pname) {
+                    if let Value::Object(mut map) = base.inputs.clone() {
+                        map.insert(pname.to_string(), json!({ "$type": "Number", "value": "NaN" }));
+                        let mut sc = base.clone();
+                        sc.name = format!("{}_cov_nan_{}_L{}{}", target_prefix, pname, line_num, arm_suffix);
+                        sc.locked = false;
+                        sc.stale = false;
+                        sc.tags = vec!["coverage_guided".to_string(), "nan_branch".to_string()];
+                        sc.inputs = Value::Object(map);
+                        return Some(sc);
+                    }
+                }
+            }
+        }
+
+        // Optional chaining / nullish fallback (`opts?.prop ?? fallback` or `opts?.prop`)
+        let opt_prop_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\??\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?\?|\|\|)").unwrap();
+        let opt_chain_only_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\?\.([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        if let Some(cap) = opt_prop_re.captures(cur_line).or_else(|| {
+            matches!(target_cov.kind, Some(BranchKind::CondExpr | BranchKind::BinaryExpr))
+                .then(|| opt_chain_only_re.captures(cur_line))
+                .flatten()
+        }) {
+            let pname = &cap[1];
+            let field = &cap[2];
+            if target.signature.parameters.iter().any(|p| p.name == pname) {
+                if let Value::Object(mut map) = base.inputs.clone() {
+                    let val = if !want_true {
+                        json!({})
+                    } else {
+                        let mut obj = match map.get(pname) {
+                            Some(Value::Object(m)) => m.clone(),
+                            _ => Map::new(),
+                        };
+                        obj.insert(field.to_string(), json!("test"));
+                        Value::Object(obj)
+                    };
+                    map.insert(pname.to_string(), val);
+                    let mut sc = base.clone();
+                    sc.name = format!(
+                        "{}_cov_optprop_{}_{}_L{}{}",
+                        target_prefix, pname, field, line_num, arm_suffix
+                    );
+                    sc.locked = false;
+                    sc.stale = false;
+                    sc.tags = vec!["coverage_guided".to_string(), "nullish_branch".to_string()];
+                    sc.inputs = Value::Object(map);
+                    return Some(sc);
+                }
+            }
+        }
+
+        // Top-level parameter nullish/falsy fallback (`param ?? default` or `param || default`)
+        let top_nullish_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\?\?|\|\|)").unwrap();
+        if !want_true {
+            for cap in top_nullish_re.captures_iter(cur_line) {
+                let pname = &cap[1];
+                if target.signature.parameters.iter().any(|p| p.name == pname) {
+                    if let Value::Object(mut map) = base.inputs.clone() {
+                        map.insert(pname.to_string(), Value::Null);
+                        let mut sc = base.clone();
+                        sc.name = format!("{}_cov_nullish_{}_L{}{}", target_prefix, pname, line_num, arm_suffix);
+                        sc.locked = false;
+                        sc.stale = false;
+                        sc.tags = vec!["coverage_guided".to_string(), "nullish_branch".to_string()];
+                        sc.inputs = Value::Object(map);
+                        return Some(sc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 1b. Joint multi-parameter / compound / arithmetic / else / implicit-else branch condition solver
     if !enclosing.cond_expr.is_empty() {
         let ce = &enclosing.cond_expr;
         let is_multi_param = ce.contains("&&")
@@ -881,6 +1166,7 @@ fn synthesize_scenario_for_snippet(
             || ce.contains('-')
             || ce.contains('*')
             || enclosing.in_else
+            || target_cov.missed_arm == Some(1)
             || target
                 .signature
                 .parameters
@@ -892,7 +1178,7 @@ fn synthesize_scenario_for_snippet(
             if let Some(assigns) = autotest_core::solve_condition_for_params(
                 ce,
                 &target.signature.parameters,
-                !enclosing.in_else,
+                want_true,
             ) {
                 if !assigns.is_empty() {
                     if let Value::Object(mut map) = base.inputs.clone() {
@@ -900,7 +1186,7 @@ fn synthesize_scenario_for_snippet(
                             map.insert(k, v);
                         }
                         let mut sc = base.clone();
-                        sc.name = format!("{}_cov_joint_L{}", target_prefix, line_num);
+                        sc.name = format!("{}_cov_joint_L{}{}", target_prefix, line_num, arm_suffix);
                         sc.locked = false;
                         sc.stale = false;
                         sc.tags = vec!["coverage_guided".to_string(), "joint_branch".to_string()];
@@ -985,7 +1271,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 3. Constructor-state literal / boolean comparison (`$this->prop === 'lit'` or `this.prop === true/false`)
+    // 3. Constructor-state literal / boolean comparison & truthy/falsy guards (`$this->prop === 'lit'` or `if ($this->prop)` / `if (!this.prop)`)
     let ctor_lit_re = Regex::new(
         r#"(?:\$this->|this\.)([A-Za-z_][A-Za-z0-9_]*)\s*(?:===?|!==?)\s*(?:'([A-Za-z0-9_./:-]{1,32})'|"([A-Za-z0-9_./:-]{1,32})"|(true|false)|(-?\d+))"#
     ).unwrap();
@@ -1002,7 +1288,36 @@ fn synthesize_scenario_for_snippet(
                 Value::Null
             };
             let mut sc = base.clone();
-            sc.name = format!("{}_cov_ctor_{}_L{}", target_prefix, prop, line_num);
+            sc.name = format!("{}_cov_ctor_{}_L{}{}", target_prefix, prop, line_num, arm_suffix);
+            sc.locked = false;
+            sc.stale = false;
+            sc.tags = vec!["coverage_guided".to_string(), "ctor_state".to_string()];
+            sc.constructor_overrides.insert(prop.to_string(), val);
+            return Some(sc);
+        }
+    }
+    let ctor_bool_re = Regex::new(r"if\s*\(\s*(!\s*)?(?:\$this->|this\.)([A-Za-z_][A-Za-z0-9_]*)\s*\)").unwrap();
+    if let Some(cap) = ctor_bool_re.captures(cur_line).or_else(|| ctor_bool_re.captures(snippet)) {
+        let negated = cap.get(1).is_some();
+        let prop = &cap[2];
+        if let Some(cp) = target.signature.constructor_args.iter().find(|c| c.name == prop) {
+            let desired_present = if negated { !want_true } else { want_true };
+            let cpl = cp.param_type.to_ascii_lowercase();
+            let val = if !desired_present {
+                if cpl == "bool" || cpl == "boolean" {
+                    json!(false)
+                } else {
+                    Value::Null
+                }
+            } else if cpl == "string" {
+                json!("test")
+            } else if cpl.contains("array") || cpl.ends_with("[]") {
+                json!(["test"])
+            } else {
+                json!(true)
+            };
+            let mut sc = base.clone();
+            sc.name = format!("{}_cov_ctorbool_{}_L{}{}", target_prefix, prop, line_num, arm_suffix);
             sc.locked = false;
             sc.stale = false;
             sc.tags = vec!["coverage_guided".to_string(), "ctor_state".to_string()];
@@ -1072,7 +1387,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 5. Type-guard / instanceof branch
+    // 5. Type-guard / instanceof branch (polarity-aware for missed true or missed false arm)
     let inst_re = Regex::new(r"\$?([A-Za-z_][A-Za-z0-9_]*)\s+instanceof\s+([A-Za-z0-9_\\]+)").unwrap();
     if let Some(cap) = inst_re.captures(snippet) {
         let pname = &cap[1];
@@ -1087,7 +1402,9 @@ fn synthesize_scenario_for_snippet(
         };
         let cls_name = resolved_php_use.as_deref().unwrap_or(raw_cls_name);
         if target.signature.parameters.iter().any(|p| p.name == pname) {
-            let dto = if let Some(cls) = index.resolve_class(cls_name).or_else(|| index.resolve_implementer(cls_name)) {
+            let dto = if !want_true {
+                json!("non_instance")
+            } else if let Some(cls) = index.resolve_class(cls_name).or_else(|| index.resolve_implementer(cls_name)) {
                 let mut obj = if cls.private_constructor && !cls.static_factories.is_empty() {
                     let factory = cls
                         .static_factories
@@ -1113,7 +1430,7 @@ fn synthesize_scenario_for_snippet(
             if let Value::Object(mut map) = base.inputs.clone() {
                 map.insert(pname.to_string(), dto);
                 let mut sc = base.clone();
-                sc.name = format!("{}_cov_inst_{}_L{}", target_prefix, sanitize_tag(cls_name), line_num);
+                sc.name = format!("{}_cov_inst_{}_L{}{}", target_prefix, sanitize_tag(cls_name), line_num, arm_suffix);
                 sc.locked = false;
                 sc.stale = false;
                 sc.tags = vec!["coverage_guided".to_string(), "type_guard".to_string()];
@@ -1123,30 +1440,49 @@ fn synthesize_scenario_for_snippet(
         }
     }
     let type_fn_re = Regex::new(
-        r#"(?:typeof\s+([A-Za-z_][A-Za-z0-9_]*)\s*===?\s*['"]([a-z]+)['"]|(Array\.isArray|is_array|is_string|is_int|is_float|is_bool|is_callable|is_numeric|is_object)\s*\(\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\))"#
+        r#"(?:typeof\s+([A-Za-z_][A-Za-z0-9_]*)\s*(===?|!==?)\s*['"]([a-z]+)['"]|(Array\.isArray|is_array|is_string|is_int|is_float|is_bool|is_callable|is_numeric|is_object)\s*\(\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\))"#
     ).unwrap();
     if let Some(cap) = type_fn_re.captures(snippet) {
-        let (pname, val) = if let (Some(p), Some(t)) = (cap.get(1), cap.get(2)) {
-            let v = match t.as_str() {
-                "string" => json!("test"),
-                "number" => json!(1),
-                "boolean" => json!(true),
-                "object" => json!({}),
-                "function" => json!({ "$type": "Callback", "returns": null }),
-                _ => Value::Null,
+        let (pname, val) = if let (Some(p), Some(op), Some(t)) = (cap.get(1), cap.get(2), cap.get(3)) {
+            let match_desired = if op.as_str().starts_with('!') { !want_true } else { want_true };
+            let v = if !match_desired {
+                match t.as_str() {
+                    "string" => json!(123),
+                    "number" | "boolean" | "object" | "function" => json!("non_matching_type"),
+                    _ => Value::Null,
+                }
+            } else {
+                match t.as_str() {
+                    "string" => json!("test"),
+                    "number" => json!(1),
+                    "boolean" => json!(true),
+                    "object" => json!({}),
+                    "function" => json!({ "$type": "Callback", "returns": null }),
+                    _ => Value::Null,
+                }
             };
             (p.as_str(), v)
-        } else if let (Some(f), Some(p)) = (cap.get(3), cap.get(4)) {
-            let v = match f.as_str() {
-                "Array.isArray" | "is_array" => json!(["test"]),
-                "is_string" => json!("test"),
-                "is_int" => json!(1),
-                "is_float" => json!(1.5),
-                "is_bool" => json!(true),
-                "is_callable" => json!({ "$type": "Callback", "returns": null }),
-                "is_numeric" => json!("42"),
-                "is_object" => json!({}),
-                _ => Value::Null,
+        } else if let (Some(f), Some(p)) = (cap.get(4), cap.get(5)) {
+            let v = if !want_true {
+                match f.as_str() {
+                    "is_string" | "is_numeric" => json!(123),
+                    "Array.isArray" | "is_array" | "is_int" | "is_float" | "is_bool" | "is_callable" | "is_object" => {
+                        json!("non_matching_type")
+                    }
+                    _ => Value::Null,
+                }
+            } else {
+                match f.as_str() {
+                    "Array.isArray" | "is_array" => json!(["test"]),
+                    "is_string" => json!("test"),
+                    "is_int" => json!(1),
+                    "is_float" => json!(1.5),
+                    "is_bool" => json!(true),
+                    "is_callable" => json!({ "$type": "Callback", "returns": null }),
+                    "is_numeric" => json!("42"),
+                    "is_object" => json!({}),
+                    _ => Value::Null,
+                }
             };
             (p.as_str(), v)
         } else {
@@ -1156,7 +1492,7 @@ fn synthesize_scenario_for_snippet(
             if let Value::Object(mut map) = base.inputs.clone() {
                 map.insert(pname.to_string(), val);
                 let mut sc = base.clone();
-                sc.name = format!("{}_cov_type_{}_L{}", target_prefix, pname, line_num);
+                sc.name = format!("{}_cov_type_{}_L{}{}", target_prefix, pname, line_num, arm_suffix);
                 sc.locked = false;
                 sc.stale = false;
                 sc.tags = vec!["coverage_guided".to_string(), "type_guard".to_string()];
@@ -1586,23 +1922,23 @@ export const processVal = (val: number, code: string, flag: boolean, obj: any): 
         );
         let empty_enc = EnclosingCondition::default();
 
-        let num_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (val > 10) {\n  return true;", &empty_enc, src, 7, &idx).unwrap();
+        let num_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (val > 10) {\n  return true;", &empty_enc, src, &UncoveredTarget::line_only(7), &idx).unwrap();
         assert_eq!(num_sc.inputs["val"], 11);
 
-        let bool_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (!flag) {\n  return false;", &empty_enc, src, 10, &idx).unwrap();
+        let bool_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (!flag) {\n  return false;", &empty_enc, src, &UncoveredTarget::line_only(10), &idx).unwrap();
         assert_eq!(bool_sc.inputs["flag"], false);
 
-        let rx_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (CODE_RX.test(code)) {", &empty_enc, src, 13, &idx).unwrap();
+        let rx_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (CODE_RX.test(code)) {", &empty_enc, src, &UncoveredTarget::line_only(13), &idx).unwrap();
         assert_eq!(rx_sc.inputs["code"], "AAA");
 
-        let tbl_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "return LOOKUP[code];", &empty_enc, src, 14, &idx).unwrap();
+        let tbl_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "return LOOKUP[code];", &empty_enc, src, &UncoveredTarget::line_only(14), &idx).unwrap();
         assert_eq!(tbl_sc.inputs["code"], "EU");
 
-        let inst_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (obj instanceof User) {", &empty_enc, src, 15, &idx).unwrap();
+        let inst_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (obj instanceof User) {", &empty_enc, src, &UncoveredTarget::line_only(15), &idx).unwrap();
         assert_eq!(inst_sc.inputs["obj"]["$type"], "User");
         assert_eq!(inst_sc.inputs["obj"]["$source_file"], "src/User.ts");
 
-        let ctor_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (this.mode === 'strict') {", &empty_enc, src, 16, &idx).unwrap();
+        let ctor_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (this.mode === 'strict') {", &empty_enc, src, &UncoveredTarget::line_only(16), &idx).unwrap();
         assert_eq!(ctor_sc.constructor_overrides.get("mode"), Some(&json!("strict")));
 
         // Verify duplicate structural fingerprints are rejected during coverage synthesis
@@ -1631,7 +1967,7 @@ export const processVal = (val: number, code: string, flag: boolean, obj: any): 
         fs::write(sc_dir.join("proc.autotest.json"), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
 
         let mut uncov = BTreeMap::new();
-        uncov.insert("src/proc.ts".to_string(), vec![7usize]);
+        uncov.insert("src/proc.ts".to_string(), vec![UncoveredTarget::line_only(7)]);
         let added = synthesize_targeted_scenarios_from_coverage(tmp.path(), &sc_dir, &uncov, &idx).unwrap();
         assert_eq!(added, 0, "Duplicate structural fingerprint should be skipped");
     }
@@ -1668,7 +2004,15 @@ export function topFn(): number {
         let lcov = "SF:src/foo.js\nDA:1,1\nBRDA:4,0,0,1\nBRDA:4,0,1,0\nend_of_record\n";
         let mut out_lcov = BTreeMap::new();
         parse_lcov_uncovered(tmp.path(), lcov, &mut out_lcov);
-        assert_eq!(out_lcov.get("src/foo.js"), Some(&vec![4]));
+        assert_eq!(
+            out_lcov.get("src/foo.js"),
+            Some(&vec![UncoveredTarget {
+                line: 4,
+                kind: Some(BranchKind::If),
+                missed_arm: Some(1),
+                is_partial: true,
+            }])
+        );
 
         let istanbul = serde_json::json!({
             "src/bar.ts": {
@@ -1676,6 +2020,7 @@ export function topFn(): number {
                 "s": {},
                 "branchMap": {
                     "0": {
+                        "type": "if",
                         "locations": [
                             { "start": { "line": 10 } },
                             { "start": { "line": 12 } }
@@ -1687,7 +2032,15 @@ export function topFn(): number {
         });
         let mut out_ist = BTreeMap::new();
         parse_istanbul_uncovered(tmp.path(), &istanbul.to_string(), &mut out_ist);
-        assert_eq!(out_ist.get("src/bar.ts"), Some(&vec![12]));
+        assert_eq!(
+            out_ist.get("src/bar.ts"),
+            Some(&vec![UncoveredTarget {
+                line: 12,
+                kind: Some(BranchKind::If),
+                missed_arm: Some(1),
+                is_partial: true,
+            }])
+        );
 
         let src = r#"
 export function check(a: number, b: number): number {
@@ -1718,11 +2071,11 @@ export function check(a: number, b: number): number {
             ],
         );
         let joint_true = extract_enclosing_condition(&lines, m_start, 7);
-        let sc_true = synthesize_scenario_for_snippet(&tgt, "src/check.ts", &joint_true.header, &joint_true, src, 7, &ProjectIndex::default()).unwrap();
+        let sc_true = synthesize_scenario_for_snippet(&tgt, "src/check.ts", &joint_true.header, &joint_true, src, &UncoveredTarget::line_only(7), &ProjectIndex::default()).unwrap();
         assert!(sc_true.inputs["a"].as_i64().unwrap() > 0);
         assert!(sc_true.inputs["b"].as_i64().unwrap() < 5);
 
-        let sc_else = synthesize_scenario_for_snippet(&tgt, "src/check.ts", &enc_else.header, &enc_else, src, 9, &ProjectIndex::default()).unwrap();
+        let sc_else = synthesize_scenario_for_snippet(&tgt, "src/check.ts", &enc_else.header, &enc_else, src, &UncoveredTarget::line_only(9), &ProjectIndex::default()).unwrap();
         let a_v = sc_else.inputs["a"].as_i64().unwrap_or(0);
         let b_v = sc_else.inputs["b"].as_i64().unwrap_or(0);
         assert!(!(a_v > 0 && b_v < 5), "Else scenario must falsify (a > 0 && b < 5), got a={}, b={}", a_v, b_v);
@@ -1750,7 +2103,7 @@ export function check(a: number, b: number): number {
             "if (count($arr) > 2) {",
             &empty_enc,
             "",
-            10,
+            &UncoveredTarget::line_only(10),
             &idx,
         )
         .unwrap();
@@ -1764,7 +2117,7 @@ export function check(a: number, b: number): number {
             "if (items.length === 3) {",
             &empty_enc,
             "",
-            12,
+            &UncoveredTarget::line_only(12),
             &idx,
         )
         .unwrap();
@@ -1777,7 +2130,7 @@ export function check(a: number, b: number): number {
             "if (text.length >= 4) {",
             &empty_enc,
             "",
-            14,
+            &UncoveredTarget::line_only(14),
             &idx,
         )
         .unwrap();
@@ -1789,7 +2142,7 @@ export function check(a: number, b: number): number {
             "if (items.length < 1) {",
             &empty_enc,
             "",
-            16,
+            &UncoveredTarget::line_only(16),
             &idx,
         )
         .unwrap();
@@ -1801,7 +2154,7 @@ export function check(a: number, b: number): number {
             "if (text.length > 20) {",
             &empty_enc,
             "",
-            18,
+            &UncoveredTarget::line_only(18),
             &idx,
         )
         .unwrap();
@@ -1823,7 +2176,7 @@ export function check(a: number, b: number): number {
             "if ($a === $b) {",
             &empty_enc,
             "",
-            20,
+            &UncoveredTarget::line_only(20),
             &idx,
         )
         .unwrap();
@@ -1839,7 +2192,7 @@ export function check(a: number, b: number): number {
             "if ($a !== $b) {",
             &empty_enc,
             "",
-            22,
+            &UncoveredTarget::line_only(22),
             &idx,
         )
         .unwrap();
@@ -1853,7 +2206,7 @@ export function check(a: number, b: number): number {
             "if ($a !== $b) {",
             &empty_enc,
             "",
-            24,
+            &UncoveredTarget::line_only(24),
             &idx,
         )
         .unwrap();
@@ -1866,7 +2219,7 @@ export function check(a: number, b: number): number {
             "if ($a !== $b) {",
             &empty_enc,
             "",
-            26,
+            &UncoveredTarget::line_only(26),
             &idx,
         )
         .unwrap();
@@ -1879,7 +2232,7 @@ export function check(a: number, b: number): number {
             "if ($a !== $b) {",
             &empty_enc,
             "",
-            28,
+            &UncoveredTarget::line_only(28),
             &idx,
         )
         .unwrap();
@@ -1902,7 +2255,7 @@ export function check(a: number, b: number): number {
             "if (typeof fn === 'function') {",
             &empty_enc,
             "",
-            30,
+            &UncoveredTarget::line_only(30),
             &idx,
         )
         .unwrap();
@@ -1915,7 +2268,7 @@ export function check(a: number, b: number): number {
             "if (is_callable($cb)) {",
             &empty_enc,
             "",
-            32,
+            &UncoveredTarget::line_only(32),
             &idx,
         )
         .unwrap();
@@ -1927,7 +2280,7 @@ export function check(a: number, b: number): number {
             "if (is_float($x)) {",
             &empty_enc,
             "",
-            34,
+            &UncoveredTarget::line_only(34),
             &idx,
         )
         .unwrap();
@@ -1939,7 +2292,7 @@ export function check(a: number, b: number): number {
             "if (is_numeric($x)) {",
             &empty_enc,
             "",
-            36,
+            &UncoveredTarget::line_only(36),
             &idx,
         )
         .unwrap();
@@ -1951,7 +2304,7 @@ export function check(a: number, b: number): number {
             "if (is_object($x)) {",
             &empty_enc,
             "",
-            38,
+            &UncoveredTarget::line_only(38),
             &idx,
         )
         .unwrap();
@@ -1979,5 +2332,159 @@ export function check(a: number, b: number): number {
             coverage_scenario_fingerprint(&sc_with_concrete),
             "Fingerprint must include concrete_class"
         );
+    }
+
+    #[test]
+    fn test_branch_arm_polarity_ternary_nullish_nan_and_negated_guards() {
+        let empty_enc = EnclosingCondition::default();
+        let idx = ProjectIndex::default();
+
+        // 1. Implicit-else on `if (x > 5)` when `missed_arm == Some(1)`
+        let imp_src = "export function f(x: number): number {\n  if (x > 5) {\n    return 1;\n  }\n  return 0;\n}\n";
+        let imp_tgt = sample_target(
+            "f",
+            vec![ParameterDefinition {
+                name: "x".to_string(),
+                param_type: "number".to_string(),
+                constraints: vec![],
+                default_value: None,
+            }],
+        );
+        let enc_if = extract_enclosing_condition(&imp_src.lines().collect::<Vec<_>>(), 1, 2);
+        let sc_imp_else = synthesize_scenario_for_snippet(
+            &imp_tgt,
+            "src/imp.ts",
+            "if (x > 5) {",
+            &enc_if,
+            imp_src,
+            &UncoveredTarget {
+                line: 2,
+                kind: Some(BranchKind::If),
+                missed_arm: Some(1),
+                is_partial: true,
+            },
+            &idx,
+        )
+        .unwrap();
+        assert!(sc_imp_else.inputs["x"].as_i64().unwrap() <= 5);
+
+        // 2. Inline ternary both arms
+        let ter_src = "export function grade(x: number): string {\n  return x > 10 ? 'high' : 'low';\n}\n";
+        let sc_ter_false = synthesize_scenario_for_snippet(
+            &imp_tgt,
+            "src/ter.ts",
+            "return x > 10 ? 'high' : 'low';",
+            &empty_enc,
+            ter_src,
+            &UncoveredTarget {
+                line: 2,
+                kind: Some(BranchKind::CondExpr),
+                missed_arm: Some(1),
+                is_partial: true,
+            },
+            &idx,
+        )
+        .unwrap();
+        assert!(sc_ter_false.inputs["x"].as_i64().unwrap() <= 10);
+
+        // 3. Nullish / optional-chain property both arms
+        let mut opt_tgt = sample_target(
+            "readOpt",
+            vec![
+                ParameterDefinition {
+                    name: "opts".to_string(),
+                    param_type: "object".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "n".to_string(),
+                    param_type: "number".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+            ],
+        );
+        opt_tgt.scenarios[0].inputs = json!({ "opts": { "locale": "en" }, "n": 1 });
+        let opt_src = "export function readOpt(opts: any, n: number): string {\n  if (isNaN(n)) return 'nan';\n  return opts?.locale ?? 'UTC';\n}\n";
+        let sc_opt_empty = synthesize_scenario_for_snippet(
+            &opt_tgt,
+            "src/opt.ts",
+            "return opts?.locale ?? 'UTC';",
+            &empty_enc,
+            opt_src,
+            &UncoveredTarget {
+                line: 3,
+                kind: Some(BranchKind::BinaryExpr),
+                missed_arm: Some(1),
+                is_partial: true,
+            },
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_opt_empty.inputs["opts"], json!({}));
+
+        let sc_nan = synthesize_scenario_for_snippet(
+            &opt_tgt,
+            "src/opt.ts",
+            "if (isNaN(n)) return 'nan';",
+            &empty_enc,
+            opt_src,
+            &UncoveredTarget {
+                line: 2,
+                kind: Some(BranchKind::If),
+                missed_arm: Some(0),
+                is_partial: true,
+            },
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_nan.inputs["n"], json!({ "$type": "Number", "value": "NaN" }));
+
+        // 4. Negated type guard & constructor property truthy/falsy guard
+        let guard_src = "export function g(x: any): number {\n  if (typeof x === 'string') return 1;\n  return 0;\n}\n";
+        let g_tgt = sample_target(
+            "g",
+            vec![ParameterDefinition {
+                name: "x".to_string(),
+                param_type: "any".to_string(),
+                constraints: vec![],
+                default_value: None,
+            }],
+        );
+        let sc_neg_tg = synthesize_scenario_for_snippet(
+            &g_tgt,
+            "src/g.ts",
+            "if (typeof x === 'string') return 1;",
+            &empty_enc,
+            guard_src,
+            &UncoveredTarget {
+                line: 2,
+                kind: Some(BranchKind::If),
+                missed_arm: Some(1),
+                is_partial: true,
+            },
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_neg_tg.inputs["x"], json!(123));
+
+        let ctor_src = "export function c(): number {\n  if (!this.mode) return 0;\n  return 1;\n}\n";
+        let sc_ctor_neg = synthesize_scenario_for_snippet(
+            &g_tgt,
+            "src/c.ts",
+            "if (!this.mode) return 0;",
+            &empty_enc,
+            ctor_src,
+            &UncoveredTarget {
+                line: 2,
+                kind: Some(BranchKind::If),
+                missed_arm: Some(0),
+                is_partial: true,
+            },
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_ctor_neg.constructor_overrides.get("mode"), Some(&Value::Null));
     }
 }
