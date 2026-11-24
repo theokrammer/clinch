@@ -263,6 +263,10 @@ pub fn handle_init(dir: &Path, vendor: bool) -> anyhow::Result<()> {
     config.save_to_dir(dir)?;
     fs::create_dir_all(dir.join(&config.project.scenario_dir))?;
 
+    if config.project.hydrator_install == "vendor" {
+        scaffold_vendored_hydrators(dir, &config)?;
+    }
+
     println!("Initialized autotest in {}", dir.display());
     if !detected.is_empty() {
         println!("Detected project ecosystems: {}", detected.join(", "));
@@ -311,9 +315,19 @@ pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
     let tests_dir = dir.join("tests");
     fs::create_dir_all(&tests_dir)?;
 
+    if config.project.hydrator_install == "vendor" {
+        scaffold_vendored_hydrators(dir, &config)?;
+    }
+
     if should_run_language(dir, "php") {
         if let Some(php_cfg) = config.languages.get("php") {
-            let bridge_code = bridge_code_for(dir, "php", php_cfg, &config.project.scenario_dir);
+            let bridge_code = bridge_code_for(
+                dir,
+                "php",
+                php_cfg,
+                &config.project.scenario_dir,
+                &config.project.hydrator_install,
+            );
             let bridge_path = dir.join(&php_cfg.bridge_file);
             if let Some(parent) = bridge_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -325,7 +339,13 @@ pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
 
     if should_run_language(dir, "typescript") {
         if let Some(ts_cfg) = config.languages.get("typescript") {
-            let bridge_code = bridge_code_for(dir, "typescript", ts_cfg, &config.project.scenario_dir);
+            let bridge_code = bridge_code_for(
+                dir,
+                "typescript",
+                ts_cfg,
+                &config.project.scenario_dir,
+                &config.project.hydrator_install,
+            );
             let bridge_path = dir.join(&ts_cfg.bridge_file);
             if let Some(parent) = bridge_path.parent() {
                 fs::create_dir_all(parent)?;
@@ -333,6 +353,73 @@ pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
             fs::write(&bridge_path, bridge_code)?;
             println!("Generated TypeScript/JS bridge: {}", bridge_path.display());
         }
+    }
+
+    Ok(())
+}
+
+fn compute_relative_posix_path(from_dir: &Path, to_file: &Path) -> String {
+    let from_comps: Vec<std::path::Component> = from_dir
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    let to_comps: Vec<std::path::Component> = to_file
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+
+    let mut common = 0usize;
+    while common < from_comps.len() && common < to_comps.len() && from_comps[common] == to_comps[common] {
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for _ in common..from_comps.len() {
+        parts.push("..".to_string());
+    }
+    for comp in &to_comps[common..] {
+        parts.push(comp.as_os_str().to_string_lossy().to_string());
+    }
+    parts.join("/")
+}
+
+/// Writes offline self-contained hydrator runtime files into `tests/_autotest/`.
+pub fn scaffold_vendored_hydrators(dir: &Path, config: &AutotestConfig) -> anyhow::Result<()> {
+    if should_run_language(dir, "php") && config.languages.contains_key("php") {
+        let php_dir = dir.join("tests/_autotest/php");
+        fs::create_dir_all(&php_dir)?;
+        for (name, content) in EMBEDDED_PHP_HYDRATOR_FILES {
+            fs::write(php_dir.join(name), content)?;
+        }
+        let autoload = "<?php\ndeclare(strict_types=1);\n\n\
+require_once __DIR__ . '/Loader.php';\n\
+require_once __DIR__ . '/DtoHydrator.php';\n\
+require_once __DIR__ . '/MockBinder.php';\n\
+require_once __DIR__ . '/TargetInvoker.php';\n\
+require_once __DIR__ . '/OutcomeAsserter.php';\n\
+require_once __DIR__ . '/RecorderHook.php';\n\
+require_once __DIR__ . '/SeamController.php';\n\
+require_once __DIR__ . '/AutotestHydrator.php';\n";
+        fs::write(php_dir.join("autoload.php"), autoload)?;
+    }
+
+    if (should_run_language(dir, "typescript") || should_run_language(dir, "javascript"))
+        && config.languages.contains_key("typescript")
+    {
+        let js_dir = dir.join("tests/_autotest/js");
+        fs::create_dir_all(&js_dir)?;
+        for (name, content) in EMBEDDED_JS_HYDRATOR_FILES {
+            fs::write(js_dir.join(name), content)?;
+        }
+        // Explicitly mark vendored JS hydrator directory as CommonJS so root `"type": "module"` projects can `require()` it.
+        let pkg_json = r#"{
+  "name": "@autotest/jest-vendored",
+  "private": true,
+  "type": "commonjs",
+  "main": "index.js"
+}
+"#;
+        fs::write(js_dir.join("package.json"), pkg_json)?;
     }
 
     Ok(())
@@ -353,22 +440,58 @@ fn detect_phpunit_major(dir: &Path) -> Option<u32> {
 }
 
 /// Picks the right bridge template for the language / runner / installed runner version.
-fn bridge_code_for(dir: &Path, lang_name: &str, lang_cfg: &config::LanguageConfig, scenario_dir: &str) -> String {
+fn bridge_code_for(
+    dir: &Path,
+    lang_name: &str,
+    lang_cfg: &config::LanguageConfig,
+    scenario_dir: &str,
+    hydrator_install: &str,
+) -> String {
+    let vendored = hydrator_install == "vendor";
+    let bridge_parent = Path::new(&lang_cfg.bridge_file)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+
     if lang_name == "typescript" || lang_name == "javascript" {
         let fw = lang_cfg.test_framework.to_lowercase();
+        let rel_js = compute_relative_posix_path(bridge_parent, Path::new("tests/_autotest/js/index.js"));
         if fw == "node" {
-            EntrypointScaffolder::generate_node_bridge(scenario_dir)
+            if vendored {
+                EntrypointScaffolder::generate_node_bridge_vendored(scenario_dir, &rel_js)
+            } else {
+                EntrypointScaffolder::generate_node_bridge(scenario_dir)
+            }
         } else if fw == "jest"
             && (lang_cfg.bridge_file.ends_with(".js") || lang_cfg.bridge_file.ends_with(".cjs"))
         {
-            EntrypointScaffolder::generate_jest_js_bridge(scenario_dir)
+            if vendored {
+                EntrypointScaffolder::generate_jest_js_bridge_vendored(scenario_dir, &rel_js)
+            } else {
+                EntrypointScaffolder::generate_jest_js_bridge(scenario_dir)
+            }
+        } else if vendored {
+            EntrypointScaffolder::generate_ts_bridge_vendored(scenario_dir, fw == "vitest", &rel_js)
         } else {
             EntrypointScaffolder::generate_ts_bridge(scenario_dir, fw == "vitest")
         }
-    } else if detect_phpunit_major(dir).map(|m| m < 10).unwrap_or(false) {
-        EntrypointScaffolder::generate_phpunit_bridge_legacy(scenario_dir)
     } else {
-        EntrypointScaffolder::generate_phpunit_bridge(scenario_dir)
+        let rel_php = compute_relative_posix_path(bridge_parent, Path::new("tests/_autotest/php/autoload.php"));
+        let is_legacy = detect_phpunit_major(dir).map(|m| m < 10).unwrap_or(false);
+        if vendored {
+            let code = EntrypointScaffolder::generate_phpunit_bridge_vendored(scenario_dir, &rel_php);
+            if is_legacy {
+                code.replace(
+                    "#[DataProvider('scenarioProvider')]",
+                    "/**\n     * @dataProvider scenarioProvider\n     */",
+                )
+            } else {
+                code
+            }
+        } else if is_legacy {
+            EntrypointScaffolder::generate_phpunit_bridge_legacy(scenario_dir)
+        } else {
+            EntrypointScaffolder::generate_phpunit_bridge(scenario_dir)
+        }
     }
 }
 
@@ -879,22 +1002,33 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
     Ok(())
 }
 
+const EMBEDDED_PHP_HYDRATOR_FILES: &[(&str, &str)] = &[
+    ("Loader.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/Loader.php")),
+    ("DtoHydrator.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/DtoHydrator.php")),
+    ("MockBinder.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/MockBinder.php")),
+    ("TargetInvoker.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/TargetInvoker.php")),
+    ("OutcomeAsserter.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/OutcomeAsserter.php")),
+    ("RecorderHook.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/RecorderHook.php")),
+    ("SeamController.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/SeamController.php")),
+    ("AutotestHydrator.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/AutotestHydrator.php")),
+];
+
+const EMBEDDED_JS_HYDRATOR_FILES: &[(&str, &str)] = &[
+    ("Loader.js", include_str!("../../../adapters/hydrators/jest-autotest/src/Loader.js")),
+    ("DtoHydrator.js", include_str!("../../../adapters/hydrators/jest-autotest/src/DtoHydrator.js")),
+    ("MockBinder.js", include_str!("../../../adapters/hydrators/jest-autotest/src/MockBinder.js")),
+    ("TargetInvoker.js", include_str!("../../../adapters/hydrators/jest-autotest/src/TargetInvoker.js")),
+    ("OutcomeAsserter.js", include_str!("../../../adapters/hydrators/jest-autotest/src/OutcomeAsserter.js")),
+    ("RecorderHook.js", include_str!("../../../adapters/hydrators/jest-autotest/src/RecorderHook.js")),
+    ("SeamController.js", include_str!("../../../adapters/hydrators/jest-autotest/src/SeamController.js")),
+    ("index.js", include_str!("../../../adapters/hydrators/jest-autotest/src/index.js")),
+];
+
 fn prepare_standalone_php_runner() -> anyhow::Result<PathBuf> {
     let runner_dir = std::env::temp_dir().join(format!("autotest-php-runner-{}", std::process::id()));
     fs::create_dir_all(&runner_dir)?;
 
-    let files: &[(&str, &str)] = &[
-        ("Loader.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/Loader.php")),
-        ("DtoHydrator.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/DtoHydrator.php")),
-        ("MockBinder.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/MockBinder.php")),
-        ("TargetInvoker.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/TargetInvoker.php")),
-        ("OutcomeAsserter.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/OutcomeAsserter.php")),
-        ("RecorderHook.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/RecorderHook.php")),
-        ("SeamController.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/SeamController.php")),
-        ("AutotestHydrator.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/AutotestHydrator.php")),
-    ];
-
-    for (name, content) in files {
+    for (name, content) in EMBEDDED_PHP_HYDRATOR_FILES {
         fs::write(runner_dir.join(name), content)?;
     }
 
@@ -906,6 +1040,20 @@ $scenarioDir = $argv[1] ?? ($projectDir . '/tests/scenarios');
 
 if (file_exists($projectDir . '/vendor/autoload.php')) {
     require_once $projectDir . '/vendor/autoload.php';
+} elseif (is_dir($projectDir . '/src')) {
+    spl_autoload_register(static function (string $class) use ($projectDir): void {
+        $parts = explode('\\', ltrim($class, '\\'));
+        $short = end($parts);
+        $iter = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($projectDir . '/src', \FilesystemIterator::SKIP_DOTS)
+        );
+        foreach ($iter as $item) {
+            if ($item->isFile() && $item->getFilename() === $short . '.php') {
+                require_once $item->getPathname();
+                return;
+            }
+        }
+    });
 }
 
 require_once __DIR__ . '/Loader.php';
@@ -1005,41 +1153,46 @@ fn has_scenarios_for_language(scenario_dir: &Path, lang_name: &str) -> bool {
     false
 }
 
-fn prepare_embedded_js_hydrator() -> anyhow::Result<PathBuf> {
+pub(crate) fn prepare_embedded_js_hydrator() -> anyhow::Result<PathBuf> {
     let hydrator_dir = std::env::temp_dir().join(format!("autotest-js-hydrator-{}", std::process::id()));
     fs::create_dir_all(&hydrator_dir)?;
 
-    let files: &[(&str, &str)] = &[
-        ("Loader.js", include_str!("../../../adapters/hydrators/jest-autotest/src/Loader.js")),
-        ("DtoHydrator.js", include_str!("../../../adapters/hydrators/jest-autotest/src/DtoHydrator.js")),
-        ("MockBinder.js", include_str!("../../../adapters/hydrators/jest-autotest/src/MockBinder.js")),
-        ("TargetInvoker.js", include_str!("../../../adapters/hydrators/jest-autotest/src/TargetInvoker.js")),
-        ("OutcomeAsserter.js", include_str!("../../../adapters/hydrators/jest-autotest/src/OutcomeAsserter.js")),
-        ("RecorderHook.js", include_str!("../../../adapters/hydrators/jest-autotest/src/RecorderHook.js")),
-        ("SeamController.js", include_str!("../../../adapters/hydrators/jest-autotest/src/SeamController.js")),
-        ("index.js", include_str!("../../../adapters/hydrators/jest-autotest/src/index.js")),
-    ];
-
-    for (name, content) in files {
+    for (name, content) in EMBEDDED_JS_HYDRATOR_FILES {
         fs::write(hydrator_dir.join(name), content)?;
     }
 
     Ok(hydrator_dir.join("index.js"))
 }
 
+pub(crate) fn resolve_js_hydrator_alias_path(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+    if dir.join("node_modules/@autotest/jest/package.json").is_file() {
+        return Ok(None);
+    }
+    let vendored_js = dir.join("tests/_autotest/js/index.js");
+    if vendored_js.is_file() {
+        return Ok(Some(vendored_js.canonicalize().unwrap_or(vendored_js)));
+    }
+    Ok(Some(prepare_embedded_js_hydrator()?))
+}
+
+pub(crate) fn build_vitest_alias_entries(dir: &Path) -> anyhow::Result<(String, String)> {
+    if let Some(hydrator_path) = resolve_js_hydrator_alias_path(dir)? {
+        let escaped = serde_json::to_string(&hydrator_path.to_string_lossy().to_string())?;
+        Ok((
+            format!(r#""@autotest/jest": {}"#, escaped),
+            format!(r#", {{ find: "@autotest/jest", replacement: {} }}"#, escaped),
+        ))
+    } else {
+        Ok((String::new(), String::new()))
+    }
+}
+
 fn prepare_vitest_bridge_config(dir: &Path, bridge_file: &str) -> anyhow::Result<PathBuf> {
     let config_path = std::env::temp_dir().join(format!("autotest.vitest.{}.config.mjs", std::process::id()));
     let escaped_bridge = serde_json::to_string(bridge_file)?;
 
-    // Ensure @autotest/jest resolves even if not installed (or broken symlink) in target node_modules
-    let needs_alias = !dir.join("node_modules/@autotest/jest/package.json").is_file();
-    let alias_entry = if needs_alias {
-        let embedded = prepare_embedded_js_hydrator()?;
-        let escaped_hydrator = serde_json::to_string(&embedded.to_string_lossy().to_string())?;
-        format!(r#""@autotest/jest": {}"#, escaped_hydrator)
-    } else {
-        String::new()
-    };
+    // Ensure @autotest/jest resolves even if not installed (prefer vendored copy if present)
+    let (alias_entry, array_alias) = build_vitest_alias_entries(dir)?;
 
     let existing_candidates = [
         "vitest.config.ts",
@@ -1092,15 +1245,7 @@ export default async (env) => {{
             escaped_import = escaped_import,
             escaped_bridge = escaped_bridge,
             alias_entry = alias_entry,
-            array_alias = if needs_alias {
-                let embedded = prepare_embedded_js_hydrator()?;
-                format!(
-                    ", {{ find: \"@autotest/jest\", replacement: {} }}",
-                    serde_json::to_string(&embedded.to_string_lossy().to_string())?
-                )
-            } else {
-                String::new()
-            }
+            array_alias = array_alias
         )
     } else {
         format!(
@@ -1123,6 +1268,10 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
         allow_temp_fs_only: config.sandbox.allow_temp_fs_only,
     });
 
+    if config.project.hydrator_install == "vendor" {
+        scaffold_vendored_hydrators(dir, config)?;
+    }
+
     let scenario_dir = dir.join(&config.project.scenario_dir);
     let mut total_staged_entries = 0;
 
@@ -1139,7 +1288,13 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
         // Ensure bridge file exists
         if !bridge_path.exists() {
             println!("Generating missing test bridge for {}: {}", lang_name, lang_cfg.bridge_file);
-            let bridge_code = bridge_code_for(dir, lang_name, lang_cfg, &config.project.scenario_dir);
+            let bridge_code = bridge_code_for(
+                dir,
+                lang_name,
+                lang_cfg,
+                &config.project.scenario_dir,
+                &config.project.hydrator_install,
+            );
             if let Some(parent) = bridge_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1157,10 +1312,15 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
             "typescript" | "javascript" => {
                 let fw = lang_cfg.test_framework.to_lowercase();
                 if fw == "node" {
-                    let embedded = prepare_embedded_js_hydrator()?;
+                    let vendored_js = dir.join("tests/_autotest/js/index.js");
+                    let js_hydrator = if config.project.hydrator_install == "vendor" && vendored_js.is_file() {
+                        vendored_js
+                    } else {
+                        prepare_embedded_js_hydrator()?
+                    };
                     extra_env_owned.push((
                         "AUTOTEST_JS_HYDRATOR".to_string(),
-                        embedded.to_string_lossy().to_string(),
+                        js_hydrator.to_string_lossy().to_string(),
                     ));
                     (
                         "node".to_string(),
@@ -1218,7 +1378,9 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
                 }
             }
             "php" => {
-                let has_hydrator_pkg = dir.join("vendor/autotest/phpunit-autotest").exists();
+                let has_hydrator_pkg = dir.join("vendor/autotest/phpunit-autotest").exists()
+                    || (config.project.hydrator_install == "vendor"
+                        && dir.join("tests/_autotest/php/autoload.php").is_file());
                 if local_phpunit.exists() && has_hydrator_pkg {
                     (
                         local_phpunit.to_string_lossy().to_string(),

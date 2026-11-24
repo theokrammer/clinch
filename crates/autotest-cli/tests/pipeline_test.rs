@@ -569,3 +569,108 @@ fn test_external_jsonrpc_extractors_and_cli_wiring() {
     assert!(php_sc.source.analyzer.starts_with("rpc:"));
     assert_eq!(php_sc.targets[0].id, "Gadget::run");
 }
+
+#[test]
+fn test_init_vendor_scaffolds_offline_hydrators_and_rewrites_bridges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    // Polyglot root (package.json with ESM + composer.json)
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "vendor-demo", "type": "module"}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("composer.json"), r#"{"name": "demo/vendor-demo"}"#).unwrap();
+
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        src_dir.join("double.js"),
+        "export function double(n) { return n * 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("Greeter.php"),
+        "<?php\nclass Greeter { public function greet(string $name): string { return 'hi ' . $name; } }\n",
+    )
+    .unwrap();
+
+    handle_init(dir, true).expect("handle_init --vendor should succeed");
+    let mut cfg = AutotestConfig::load_from_dir(dir).unwrap();
+    assert_eq!(cfg.project.hydrator_install, "vendor");
+    // Use `node` test runner on ESM JS bridge so `node --test` runs offline without npm install
+    cfg.languages.get_mut("typescript").unwrap().test_framework = "node".to_string();
+    cfg.languages.get_mut("typescript").unwrap().bridge_file =
+        "tests/autotest.bridge.test.mjs".to_string();
+    cfg.save_to_dir(dir).unwrap();
+
+    // Verify vendored hydrator files exist after init
+    assert!(dir.join("tests/_autotest/php/autoload.php").is_file());
+    assert!(dir.join("tests/_autotest/php/AutotestHydrator.php").is_file());
+    assert!(dir.join("tests/_autotest/js/index.js").is_file());
+    assert!(dir.join("tests/_autotest/js/package.json").is_file());
+    let js_pkg = fs::read_to_string(dir.join("tests/_autotest/js/package.json")).unwrap();
+    assert!(js_pkg.contains(r#""type": "commonjs""#));
+
+    handle_sync_tests(dir).expect("handle_sync_tests should succeed");
+    let php_bridge = fs::read_to_string(dir.join("tests/AutotestBridgeTest.php")).unwrap();
+    assert!(php_bridge.contains("require_once __DIR__ . '/_autotest/php/autoload.php';"));
+
+    let js_bridge = fs::read_to_string(dir.join("tests/autotest.bridge.test.mjs")).unwrap();
+    assert!(js_bridge.contains("require('./_autotest/js/index.js')"));
+    assert!(!js_bridge.contains("require('@autotest/jest')"));
+
+    // Full offline generate + record + approve + verify + native execution without AUTOTEST_JS_HYDRATOR or Composer/npm
+    handle_generate(dir, false, false, true, true).expect("generate --record should succeed");
+    handle_approve(dir, None).expect("approve should succeed");
+    handle_verify(dir).expect("verify should succeed");
+
+    // Verify Node ESM bridge executes completely standalone using vendored hydrator (no env var!)
+    let node_out = std::process::Command::new("node")
+        .args(["--test", "tests/autotest.bridge.test.mjs"])
+        .current_dir(dir)
+        .env_remove("AUTOTEST_JS_HYDRATOR")
+        .output()
+        .expect("run node --test");
+    assert!(
+        node_out.status.success(),
+        "node --test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+
+    // Verify vendored PHP autoloader loads AutotestHydrator and executes a scenario cleanly
+    let php_out = std::process::Command::new("php")
+        .args([
+            "-r",
+            r#"
+require 'src/Greeter.php';
+require 'tests/_autotest/php/autoload.php';
+$data = json_decode(file_get_contents('tests/scenarios/Greeter.autotest.json'), true, 512, JSON_THROW_ON_ERROR);
+$hydrator = new \Autotest\Hydrator\AutotestHydrator();
+$tc = new class {
+    public int $assertions = 0;
+    public function assertEquals($e, $a): void { $this->assertions++; if ($e !== $a) { throw new \RuntimeException('Mismatch'); } }
+    public function assertSame($e, $a): void { $this->assertions++; if ($e !== $a) { throw new \RuntimeException('Mismatch'); } }
+};
+foreach ($data['targets'] as $t) {
+    foreach ($t['scenarios'] as $s) {
+        $s['$target_id'] = $t['id'];
+        $hydrator->executeScenario('tests/scenarios/Greeter.autotest.json', $s, $tc);
+    }
+}
+if ($tc->assertions === 0) { exit(2); }
+echo "OK:{$tc->assertions}\n";
+"#,
+        ])
+        .current_dir(dir)
+        .output()
+        .expect("run php vendored hydrator check");
+    assert!(
+        php_out.status.success(),
+        "php vendored check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&php_out.stdout),
+        String::from_utf8_lossy(&php_out.stderr)
+    );
+}

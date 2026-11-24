@@ -73,6 +73,10 @@ final class AutotestBridgeTest extends TestCase
         $currentIndex = 0;
         foreach ($files as $path) {{
             $data = json_decode((string)file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+            $srcFile = strtolower((string)($data['source']['file'] ?? ''));
+            if ($srcFile !== '' && !str_ends_with($srcFile, '.php')) {{
+                continue;
+            }}
             foreach ($data['targets'] ?? [] as $target) {{
                 foreach ($target['scenarios'] ?? [] as $scenario) {{
                     if ($index === null || $currentIndex === $index) {{
@@ -137,6 +141,10 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
   let currentIndex = 0;
   for (const full of files) {{
     const content = JSON.parse(fs.readFileSync(full, 'utf-8'));
+    const srcFile = ((content.source && content.source.file) || '').toLowerCase();
+    if (srcFile.endsWith('.php')) {{
+      continue;
+    }}
     for (const target of content.targets || []) {{
       for (const scenario of target.scenarios || []) {{
         if (indexFilter === undefined || currentIndex === indexFilter) {{
@@ -218,6 +226,10 @@ function collectScenarios(dir: string, fileFilter?: string, indexFilter?: number
   let currentIndex = 0;
   for (const full of files) {{
     const content = JSON.parse(fs.readFileSync(full, 'utf-8'));
+    const srcFile = ((content.source && content.source.file) || '').toLowerCase();
+    if (srcFile.endsWith('.php')) {{
+      continue;
+    }}
     for (const target of content.targets || []) {{
       for (const scenario of target.scenarios || []) {{
         if (indexFilter === undefined || currentIndex === indexFilter) {{
@@ -303,6 +315,10 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
   let currentIndex = 0;
   for (const full of files) {{
     const content = JSON.parse(fs.readFileSync(full, 'utf-8'));
+    const srcFile = ((content.source && content.source.file) || '').toLowerCase();
+    if (srcFile.endsWith('.php')) {{
+      continue;
+    }}
     for (const target of content.targets || []) {{
       for (const scenario of target.scenarios || []) {{
         if (indexFilter === undefined || currentIndex === indexFilter) {{
@@ -334,5 +350,84 @@ describe('Autotest Scenarios', () => {{
 "#,
             scenario_dir = scenario_dir.trim_start_matches('/')
         )
+    }
+
+    /// Generates PHPUnit bridge importing an offline vendored hydrator autoloader.
+    pub fn generate_phpunit_bridge_vendored(scenario_dir: &str, relative_autoload_path: &str) -> String {
+        let rel = relative_autoload_path.trim_start_matches('/');
+        let autoload_stmt = format!("declare(strict_types=1);\n\nrequire_once __DIR__ . '/{}';\n", rel);
+        Self::generate_phpunit_bridge(scenario_dir)
+            .replacen("declare(strict_types=1);\n", &autoload_stmt, 1)
+    }
+
+    /// Generates plain-JS Jest bridge importing an offline vendored hydrator.
+    pub fn generate_jest_js_bridge_vendored(scenario_dir: &str, relative_hydrator_path: &str) -> String {
+        let spec = Self::relative_js_specifier(relative_hydrator_path);
+        Self::generate_jest_js_bridge(scenario_dir)
+            .replacen("require('@autotest/jest')", &format!("require('{}')", spec), 1)
+    }
+
+    /// Generates TypeScript Vitest/Jest bridge importing an offline vendored hydrator.
+    pub fn generate_ts_bridge_vendored(
+        scenario_dir: &str,
+        is_vitest: bool,
+        relative_hydrator_path: &str,
+    ) -> String {
+        let spec = Self::relative_js_specifier(relative_hydrator_path);
+        Self::generate_ts_bridge(scenario_dir, is_vitest)
+            .replacen("from '@autotest/jest'", &format!("from '{}'", spec), 1)
+    }
+
+    /// Generates Node built-in test runner bridge importing an offline vendored hydrator.
+    pub fn generate_node_bridge_vendored(scenario_dir: &str, relative_hydrator_path: &str) -> String {
+        let spec = Self::relative_js_specifier(relative_hydrator_path);
+        Self::generate_node_bridge(scenario_dir)
+            .replacen("require('@autotest/jest')", &format!("require('{}')", spec), 1)
+    }
+
+    fn relative_js_specifier(rel: &str) -> String {
+        let trimmed = rel.trim();
+        if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with('/') {
+            trimmed.to_string()
+        } else {
+            format!("./{}", trimmed)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EntrypointScaffolder;
+
+    #[test]
+    fn test_vendored_bridges_rewrite_hydrator_imports() {
+        let php = EntrypointScaffolder::generate_phpunit_bridge_vendored(
+            "tests/scenarios",
+            "_autotest/php/autoload.php",
+        );
+        assert!(php.contains("require_once __DIR__ . '/_autotest/php/autoload.php';"));
+        assert!(php.contains("#[DataProvider('scenarioProvider')]"));
+
+        let jest_js = EntrypointScaffolder::generate_jest_js_bridge_vendored(
+            "tests/scenarios",
+            "_autotest/js/index.js",
+        );
+        assert!(jest_js.contains("require('./_autotest/js/index.js')"));
+        assert!(!jest_js.contains("require('@autotest/jest')"));
+
+        let ts_vitest = EntrypointScaffolder::generate_ts_bridge_vendored(
+            "tests/scenarios",
+            true,
+            "_autotest/js/index.js",
+        );
+        assert!(ts_vitest.contains("from './_autotest/js/index.js'"));
+        assert!(!ts_vitest.contains("from '@autotest/jest'"));
+
+        let node_esm = EntrypointScaffolder::generate_node_bridge_vendored(
+            "tests/scenarios",
+            "../tests/_autotest/js/index.js",
+        );
+        assert!(node_esm.contains("require('../tests/_autotest/js/index.js')"));
+        assert!(!node_esm.contains("require('@autotest/jest')"));
     }
 }

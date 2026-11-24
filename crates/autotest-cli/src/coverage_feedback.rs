@@ -9,7 +9,10 @@ use autotest_core::{
     MockReferenceOrInline, ProjectIndex, ScenarioDefinition, ScenarioDocument, SetupCall,
     TargetDefinition,
 };
-use crate::{handle_approve, handle_record_execution, prepare_embedded_js_hydrator, should_run_language, AutotestConfig};
+use crate::{
+    build_vitest_alias_entries, handle_approve, handle_record_execution, prepare_embedded_js_hydrator,
+    should_run_language, AutotestConfig,
+};
 
 const MAX_SCENARIOS_PER_TARGET_PER_ITER: usize = 3;
 const MAX_TOTAL_SCENARIOS_PER_ITER: usize = 150;
@@ -122,8 +125,14 @@ fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Resul
             "typescript" | "javascript" => {
                 let fw = lang_cfg.test_framework.to_lowercase();
                 if fw == "node" {
-                    let embedded = prepare_embedded_js_hydrator()?;
-                    let emb_str = embedded.to_string_lossy().to_string();
+                    let vendored_js = dir.join("tests/_autotest/js/index.js");
+                    let js_hydrator =
+                        if config.project.hydrator_install == "vendor" && vendored_js.is_file() {
+                            vendored_js
+                        } else {
+                            prepare_embedded_js_hydrator()?
+                        };
+                    let emb_str = js_hydrator.to_string_lossy().to_string();
                     if let Ok(res) = sandbox_runner.run_command_with_env(
                         "node",
                         &[
@@ -213,13 +222,7 @@ fn prepare_vitest_coverage_config(dir: &Path, bridge_file: &str, cov_dir: &Path)
     let escaped_bridge = serde_json::to_string(bridge_file)?;
     let escaped_cov_dir = serde_json::to_string(&cov_dir.to_string_lossy().to_string())?;
 
-    let needs_alias = !dir.join("node_modules/@autotest/jest/package.json").is_file();
-    let alias_entry = if needs_alias {
-        let embedded = prepare_embedded_js_hydrator()?;
-        format!(r#""@autotest/jest": {}"#, serde_json::to_string(&embedded.to_string_lossy().to_string())?)
-    } else {
-        String::new()
-    };
+    let (alias_entry, array_alias) = build_vitest_alias_entries(dir)?;
 
     let existing_candidates = [
         "vitest.config.ts",
@@ -270,15 +273,7 @@ export default async (env) => {{
   }};
 }};
 "#,
-            array_alias = if needs_alias {
-                let embedded = prepare_embedded_js_hydrator()?;
-                format!(
-                    ", {{ find: \"@autotest/jest\", replacement: {} }}",
-                    serde_json::to_string(&embedded.to_string_lossy().to_string())?
-                )
-            } else {
-                String::new()
-            }
+            array_alias = array_alias
         )
     } else {
         format!(
