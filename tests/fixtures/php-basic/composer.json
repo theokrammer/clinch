@@ -1,0 +1,8 @@
+{
+  "name": "autotest-fixtures/php-basic",
+  "autoload": {
+    "psr-4": {
+      "Fixtures\\PhpBasic\\": "src/"
+    }
+  }
+}
