@@ -5,8 +5,9 @@ use std::process::Command;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use autotest_core::{
-    FixtureDefinition, FixtureException, FixtureReturn, MockReferenceOrInline, ProjectIndex,
-    ScenarioDefinition, ScenarioDocument, SetupCall, TargetDefinition,
+    invalid_sample_from_regex, sample_from_regex, FixtureDefinition, FixtureException, FixtureReturn,
+    MockReferenceOrInline, ProjectIndex, ScenarioDefinition, ScenarioDocument, SetupCall,
+    TargetDefinition,
 };
 use crate::{handle_approve, handle_record_execution, prepare_embedded_js_hydrator, should_run_language, AutotestConfig};
 
@@ -16,7 +17,7 @@ const MAX_TOTAL_SCENARIOS_PER_ITER: usize = 150;
 pub fn run_coverage_guided_loop(
     dir: &Path,
     config: &AutotestConfig,
-    _index: &ProjectIndex,
+    index: &ProjectIndex,
     max_iterations: usize,
 ) -> anyhow::Result<()> {
     if max_iterations == 0 {
@@ -60,7 +61,7 @@ pub fn run_coverage_guided_loop(
             uncovered_by_file.len()
         );
 
-        let added = synthesize_targeted_scenarios_from_coverage(dir, &scenario_dir, &uncovered_by_file)?;
+        let added = synthesize_targeted_scenarios_from_coverage(dir, &scenario_dir, &uncovered_by_file, index)?;
         if added == 0 {
             println!("[coverage-guided] 0 new targeted scenarios synthesized; stopping.");
             break;
@@ -79,6 +80,12 @@ pub fn run_coverage_guided_loop(
 
 fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Result<BTreeMap<String, Vec<usize>>> {
     let mut uncovered = BTreeMap::new();
+    let sandbox_runner = autotest_sandbox::SandboxRunner::new(autotest_sandbox::SandboxConfig {
+        mode: config.sandbox.mode.clone(),
+        timeout_ms: config.sandbox.timeout_ms.max(60_000),
+        block_network: config.sandbox.block_network,
+        allow_temp_fs_only: config.sandbox.allow_temp_fs_only,
+    });
 
     for (lang_name, lang_cfg) in &config.languages {
         if !should_run_language(dir, lang_name) {
@@ -97,34 +104,38 @@ fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Resul
                 }
                 let clover_path = std::env::temp_dir().join(format!("autotest_clover_{}.xml", std::process::id()));
                 let _ = fs::remove_file(&clover_path);
-                let out = Command::new(&local_phpunit)
-                    .arg("--coverage-clover")
-                    .arg(&clover_path)
-                    .arg(&lang_cfg.bridge_file)
-                    .current_dir(dir)
-                    .output();
-                if let Ok(_) = out {
-                    if clover_path.exists() {
-                        if let Ok(xml) = fs::read_to_string(&clover_path) {
-                            parse_clover_uncovered(dir, &xml, &mut uncovered);
-                        }
-                        let _ = fs::remove_file(&clover_path);
+                let phpunit_str = local_phpunit.to_string_lossy().to_string();
+                let clover_str = clover_path.to_string_lossy().to_string();
+                let _ = sandbox_runner.run_command_with_env(
+                    &phpunit_str,
+                    &["--coverage-clover", &clover_str, &lang_cfg.bridge_file],
+                    dir,
+                    &[],
+                );
+                if clover_path.exists() {
+                    if let Ok(xml) = fs::read_to_string(&clover_path) {
+                        parse_clover_uncovered(dir, &xml, &mut uncovered);
                     }
+                    let _ = fs::remove_file(&clover_path);
                 }
             }
             "typescript" | "javascript" => {
                 let fw = lang_cfg.test_framework.to_lowercase();
                 if fw == "node" {
-                    let out = Command::new("node")
-                        .arg("--test")
-                        .arg("--experimental-test-coverage")
-                        .arg("--test-reporter=lcov")
-                        .arg(&lang_cfg.bridge_file)
-                        .current_dir(dir)
-                        .output();
-                    if let Ok(res) = out {
-                        let lcov = String::from_utf8_lossy(&res.stdout);
-                        parse_lcov_uncovered(dir, &lcov, &mut uncovered);
+                    let embedded = prepare_embedded_js_hydrator()?;
+                    let emb_str = embedded.to_string_lossy().to_string();
+                    if let Ok(res) = sandbox_runner.run_command_with_env(
+                        "node",
+                        &[
+                            "--test",
+                            "--experimental-test-coverage",
+                            "--test-reporter=lcov",
+                            &lang_cfg.bridge_file,
+                        ],
+                        dir,
+                        &[("AUTOTEST_JS_HYDRATOR", &emb_str)],
+                    ) {
+                        parse_lcov_uncovered(dir, &res.stdout, &mut uncovered);
                     }
                 } else if fw == "jest" {
                     let local_jest = dir.join("node_modules/.bin/jest");
@@ -133,16 +144,23 @@ fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Resul
                     }
                     let cov_dir = std::env::temp_dir().join(format!("autotest-jest-cov-{}", std::process::id()));
                     let _ = fs::remove_dir_all(&cov_dir);
-                    let _ = Command::new(&local_jest)
-                        .arg("--coverage")
-                        .arg("--coverageReporters=json")
-                        .arg(format!("--coverageDirectory={}", cov_dir.display()))
-                        .arg("--testMatch")
-                        .arg(format!("<rootDir>/{}", lang_cfg.bridge_file.trim_start_matches('/')))
-                        .arg("--runTestsByPath")
-                        .arg(&lang_cfg.bridge_file)
-                        .current_dir(dir)
-                        .output();
+                    let jest_str = local_jest.to_string_lossy().to_string();
+                    let cov_dir_flag = format!("--coverageDirectory={}", cov_dir.display());
+                    let match_flag = format!("<rootDir>/{}", lang_cfg.bridge_file.trim_start_matches('/'));
+                    let _ = sandbox_runner.run_command_with_env(
+                        &jest_str,
+                        &[
+                            "--coverage",
+                            "--coverageReporters=json",
+                            &cov_dir_flag,
+                            "--testMatch",
+                            &match_flag,
+                            "--runTestsByPath",
+                            &lang_cfg.bridge_file,
+                        ],
+                        dir,
+                        &[],
+                    );
                     let cov_json = cov_dir.join("coverage-final.json");
                     if let Ok(raw) = fs::read_to_string(&cov_json) {
                         parse_istanbul_uncovered(dir, &raw, &mut uncovered);
@@ -157,14 +175,14 @@ fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Resul
                     let _ = fs::remove_dir_all(&cov_dir);
                     fs::create_dir_all(&cov_dir)?;
                     if let Ok(cfg_path) = prepare_vitest_coverage_config(dir, &lang_cfg.bridge_file, &cov_dir) {
-                        let _ = Command::new(&local_vitest)
-                            .arg("run")
-                            .arg("--config")
-                            .arg(&cfg_path)
-                            .arg("--coverage")
-                            .arg(&lang_cfg.bridge_file)
-                            .current_dir(dir)
-                            .output();
+                        let vitest_str = local_vitest.to_string_lossy().to_string();
+                        let cfg_str = cfg_path.to_string_lossy().to_string();
+                        let _ = sandbox_runner.run_command_with_env(
+                            &vitest_str,
+                            &["run", "--config", &cfg_str, "--coverage", &lang_cfg.bridge_file],
+                            dir,
+                            &[],
+                        );
                         let cov_json = cov_dir.join("coverage-final.json");
                         if cov_json.exists() {
                             if let Ok(raw) = fs::read_to_string(&cov_json) {
@@ -300,7 +318,8 @@ fn normalize_rel_path(dir: &Path, raw_file: &str) -> String {
 
 fn parse_clover_uncovered(dir: &Path, xml: &str, out: &mut BTreeMap<String, Vec<usize>>) {
     let file_re = Regex::new(r#"<file\s+name="([^"]+)""#).unwrap();
-    let line_re = Regex::new(r#"<line\s+num="(\d+)"[^>]*count="0""#).unwrap();
+    let line_re = Regex::new(r#"<line\s+num="(\d+)"[^>]*\bcount="0""#).unwrap();
+    let cond_zero_re = Regex::new(r#"<line\s+num="(\d+)"[^>]*type="cond"[^>]*(?:truecount="0"|falsecount="0")"#).unwrap();
 
     let mut current_file: Option<String> = None;
     for raw_line in xml.lines() {
@@ -309,9 +328,12 @@ fn parse_clover_uncovered(dir: &Path, xml: &str, out: &mut BTreeMap<String, Vec<
         } else if raw_line.contains("</file>") {
             current_file = None;
         } else if let Some(ref f) = current_file {
-            if let Some(cap) = line_re.captures(raw_line) {
+            if let Some(cap) = line_re.captures(raw_line).or_else(|| cond_zero_re.captures(raw_line)) {
                 if let Ok(num) = cap[1].parse::<usize>() {
-                    out.entry(f.clone()).or_default().push(num);
+                    let list = out.entry(f.clone()).or_default();
+                    if !list.contains(&num) {
+                        list.push(num);
+                    }
                 }
             }
         }
@@ -320,25 +342,59 @@ fn parse_clover_uncovered(dir: &Path, xml: &str, out: &mut BTreeMap<String, Vec<
 
 fn parse_lcov_uncovered(dir: &Path, lcov: &str, out: &mut BTreeMap<String, Vec<usize>>) {
     let mut current_file: Option<String> = None;
+    let mut current_lines: HashSet<usize> = HashSet::new();
+
+    let flush = |file_opt: &mut Option<String>, lines: &mut HashSet<usize>, out: &mut BTreeMap<String, Vec<usize>>| {
+        if let Some(f) = file_opt.take() {
+            if !lines.is_empty() {
+                let mut sorted: Vec<usize> = lines.drain().collect();
+                sorted.sort_unstable();
+                let entry = out.entry(f).or_default();
+                for n in sorted {
+                    if !entry.contains(&n) {
+                        entry.push(n);
+                    }
+                }
+                entry.sort_unstable();
+            }
+        } else {
+            lines.clear();
+        }
+    };
+
     for line in lcov.lines() {
         let trimmed = line.trim();
         if let Some(sf) = trimmed.strip_prefix("SF:") {
+            flush(&mut current_file, &mut current_lines, out);
             current_file = Some(normalize_rel_path(dir, sf));
         } else if trimmed == "end_of_record" {
-            current_file = None;
+            flush(&mut current_file, &mut current_lines, out);
         } else if let Some(da) = trimmed.strip_prefix("DA:") {
-            if let Some(ref f) = current_file {
+            if current_file.is_some() {
                 let mut parts = da.split(',');
                 if let (Some(l_str), Some(c_str)) = (parts.next(), parts.next()) {
-                    if c_str == "0" {
-                        if let Ok(num) = l_str.parse::<usize>() {
-                            out.entry(f.clone()).or_default().push(num);
+                    if c_str.trim() == "0" {
+                        if let Ok(num) = l_str.trim().parse::<usize>() {
+                            current_lines.insert(num);
+                        }
+                    }
+                }
+            }
+        } else if let Some(brda) = trimmed.strip_prefix("BRDA:") {
+            if current_file.is_some() {
+                let parts: Vec<&str> = brda.split(',').collect();
+                if parts.len() >= 4 {
+                    let taken = parts[3].trim();
+                    if taken == "0" || taken == "-" {
+                        if let Ok(num) = parts[0].trim().parse::<usize>() {
+                            current_lines.insert(num);
                         }
                     }
                 }
             }
         }
     }
+    flush(&mut current_file, &mut current_lines, out);
 }
 
 fn parse_istanbul_uncovered(dir: &Path, raw_json: &str, out: &mut BTreeMap<String, Vec<usize>>) {
@@ -365,6 +421,39 @@ fn parse_istanbul_uncovered(dir: &Path, raw_json: &str, out: &mut BTreeMap<Strin
                 }
             }
         }
+        if let (Some(branch_map), Some(b_counts)) = (
+            file_cov.get("branchMap").and_then(|v| v.as_object()),
+            file_cov.get("b").and_then(|v| v.as_object()),
+        ) {
+            for (id, arms_val) in b_counts {
+                let Some(arm_counts) = arms_val.as_array() else {
+                    continue;
+                };
+                for (arm_idx, c_val) in arm_counts.iter().enumerate() {
+                    if c_val.as_u64() == Some(0) {
+                        let line_num = branch_map
+                            .get(id)
+                            .and_then(|b| b.get("locations"))
+                            .and_then(|locs| locs.as_array())
+                            .and_then(|locs| locs.get(arm_idx))
+                            .and_then(|loc| loc.get("start"))
+                            .and_then(|s| s.get("line"))
+                            .and_then(|l| l.as_u64())
+                            .or_else(|| {
+                                branch_map
+                                    .get(id)
+                                    .and_then(|b| b.get("loc"))
+                                    .and_then(|loc| loc.get("start"))
+                                    .and_then(|s| s.get("line"))
+                                    .and_then(|l| l.as_u64())
+                            });
+                        if let Some(ln) = line_num {
+                            lines.insert(ln as usize);
+                        }
+                    }
+                }
+            }
+        }
         if !lines.is_empty() {
             let mut sorted: Vec<usize> = lines.into_iter().collect();
             sorted.sort_unstable();
@@ -377,6 +466,7 @@ fn synthesize_targeted_scenarios_from_coverage(
     dir: &Path,
     scenario_dir: &Path,
     uncovered_by_file: &BTreeMap<String, Vec<usize>>,
+    index: &ProjectIndex,
 ) -> anyhow::Result<usize> {
     let mut total_added = 0usize;
 
@@ -424,12 +514,25 @@ fn synthesize_targeted_scenarios_from_coverage(
                 continue;
             }
 
+            let short_cls_method = {
+                let normalized = target.id.replace("::", ".");
+                if let Some((cls_part, m_part)) = normalized.rsplit_once('.') {
+                    let short_cls = cls_part.rsplit('\\').next().unwrap_or(cls_part);
+                    Some(format!("{}.{}", short_cls, m_part))
+                } else {
+                    None
+                }
+            };
             let method_name = target
                 .id
                 .rsplit(|c| c == ':' || c == '.')
                 .next()
                 .unwrap_or(&target.id);
-            let Some(&(start_line, end_line)) = method_ranges.get(method_name) else {
+            let Some(&(start_line, end_line)) = short_cls_method
+                .as_deref()
+                .and_then(|k| method_ranges.get(k))
+                .or_else(|| method_ranges.get(method_name))
+            else {
                 continue;
             };
 
@@ -442,6 +545,11 @@ fn synthesize_targeted_scenarios_from_coverage(
                 continue;
             }
 
+            let mut seen_fps: HashSet<String> = target
+                .scenarios
+                .iter()
+                .map(coverage_scenario_fingerprint)
+                .collect();
             let mut added_for_target = 0usize;
             for ln in target_uncovered {
                 if added_for_target >= MAX_SCENARIOS_PER_TARGET_PER_ITER
@@ -455,10 +563,26 @@ fn synthesize_targeted_scenarios_from_coverage(
                 }
                 let lo = idx.saturating_sub(1);
                 let hi = (idx + 2).min(src_lines.len());
-                let snippet = src_lines[lo..hi].join("\n");
+                let raw_snippet = src_lines[lo..hi].join("\n");
+                let enclosing = extract_enclosing_condition(&src_lines, start_line, ln);
+                let context_snippet = if enclosing.header.is_empty() {
+                    raw_snippet.clone()
+                } else {
+                    format!("{}\n{}", enclosing.header, raw_snippet)
+                };
 
-                if let Some(sc) = synthesize_scenario_for_snippet(target, &snippet, ln) {
-                    if !target.scenarios.iter().any(|s| s.name == sc.name) {
+                if let Some(sc) = synthesize_scenario_for_snippet(
+                    target,
+                    &src_rel,
+                    &context_snippet,
+                    &enclosing,
+                    &src_content,
+                    ln,
+                    index,
+                ) {
+                    if !target.scenarios.iter().any(|s| s.name == sc.name)
+                        && seen_fps.insert(coverage_scenario_fingerprint(&sc))
+                    {
                         target.scenarios.push(sc);
                         added_for_target += 1;
                         total_added += 1;
@@ -476,45 +600,210 @@ fn synthesize_targeted_scenarios_from_coverage(
     Ok(total_added)
 }
 
+#[derive(Debug, Clone, Default)]
+struct EnclosingCondition {
+    header: String,
+    cond_expr: String,
+    in_else: bool,
+}
+
+fn extract_balanced_cond_from(src_lines: &[&str], start_line_idx: usize) -> (String, String) {
+    let mut combined = String::new();
+    let max_hi = (start_line_idx + 6).min(src_lines.len());
+    for l in &src_lines[start_line_idx..max_hi] {
+        combined.push_str(l.trim());
+        combined.push(' ');
+    }
+    let Some(open_pos) = combined.find('(') else {
+        return (combined.trim().to_string(), String::new());
+    };
+    let mut depth = 0usize;
+    let mut close_pos = None;
+    for (idx, ch) in combined[open_pos..].char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                close_pos = Some(open_pos + idx);
+                break;
+            }
+        }
+    }
+    if let Some(cp) = close_pos {
+        let header = combined[..=cp].trim().to_string();
+        let cond = combined[open_pos + 1..cp].trim().to_string();
+        (header, cond)
+    } else {
+        (src_lines[start_line_idx].trim().to_string(), String::new())
+    }
+}
+
+fn extract_enclosing_condition(src_lines: &[&str], method_start: usize, uncovered_line: usize) -> EnclosingCondition {
+    let min_idx = method_start.saturating_sub(1);
+    let unc_idx = uncovered_line.saturating_sub(1).min(src_lines.len().saturating_sub(1));
+    let floor = unc_idx.saturating_sub(24).max(min_idx);
+    let mut cur = unc_idx;
+    let mut skipped_blocks: isize = 0;
+    let mut in_else = false;
+
+    while cur >= floor {
+        let trimmed = src_lines[cur].trim();
+        let line_opens = trimmed.chars().filter(|&c| c == '{').count() as isize;
+        let line_closes = trimmed.chars().filter(|&c| c == '}').count() as isize;
+
+        let is_else_start = (trimmed.starts_with("else") || trimmed.starts_with("} else"))
+            && !trimmed.starts_with("else if")
+            && !trimmed.starts_with("} else if");
+
+        if is_else_start && skipped_blocks <= 0 {
+            in_else = true;
+            // Continue walking upward to find the corresponding `if (...)` header!
+            if cur == 0 || cur == floor {
+                break;
+            }
+            cur -= 1;
+            skipped_blocks += 1;
+            continue;
+        }
+
+        let is_if_hdr = trimmed.starts_with("if ")
+            || trimmed.starts_with("if(")
+            || trimmed.starts_with("} else if")
+            || trimmed.starts_with("else if")
+            || trimmed.starts_with("elseif");
+
+        if skipped_blocks <= 0 && (is_if_hdr || trimmed.starts_with("case ") || trimmed.contains("match (") || trimmed.contains("match(") || trimmed.contains("catch (") || trimmed.contains("catch(")) {
+            if is_if_hdr {
+                let (header, cond_expr) = extract_balanced_cond_from(src_lines, cur);
+                return EnclosingCondition {
+                    header,
+                    cond_expr,
+                    in_else,
+                };
+            }
+            return EnclosingCondition {
+                header: src_lines[cur..=unc_idx.min(cur + 1)].join("\n"),
+                cond_expr: String::new(),
+                in_else,
+            };
+        }
+
+        if cur != unc_idx {
+            // Unclosed `{` on this line means we walked into an enclosing block; only count closed blocks
+            skipped_blocks += line_closes - line_opens;
+            if is_if_hdr && skipped_blocks == 0 && in_else {
+                let (header, cond_expr) = extract_balanced_cond_from(src_lines, cur);
+                return EnclosingCondition {
+                    header,
+                    cond_expr,
+                    in_else: true,
+                };
+            }
+        }
+
+        if cur == 0 || cur == floor {
+            break;
+        }
+        cur -= 1;
+    }
+    EnclosingCondition::default()
+}
+
 fn index_method_line_ranges(lines: &[&str]) -> BTreeMap<String, (usize, usize)> {
     let mut ranges = BTreeMap::new();
-    let fn_re = Regex::new(
-        r"(?:public|protected|private|static|async|export|function|\s)*\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)"
+    let class_re = Regex::new(
+        r"(?:export\s+)?(?:abstract\s+|final\s+|readonly\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)"
     ).unwrap();
+    let fn_re = Regex::new(
+        r"(?:public|protected|private|static|async|export|function|\s)*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)"
+    ).unwrap();
+    let arrow_re = Regex::new(
+        r"(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\([^)]*\)(?:\s*:\s*[^=]+)?\s*=>"
+    ).unwrap();
+
+    let mut current_class: Option<String> = None;
+    let mut class_brace_depth: isize = 0;
+    let mut class_seen_open = false;
+    let mut brace_depth: isize = 0;
 
     let mut i = 0usize;
     while i < lines.len() {
-        let line = lines[i].trim();
-        if (line.contains("function ") || line.starts_with("public ") || line.starts_with("async ") || line.starts_with("export "))
-            && !line.starts_with("if")
-            && !line.starts_with("for")
-            && !line.starts_with("while")
-            && !line.starts_with("switch")
+        let raw_line = lines[i];
+        let line = raw_line.trim();
+
+        if current_class.is_none() {
+            if let Some(c_cap) = class_re.captures(line) {
+                current_class = Some(c_cap[1].to_string());
+                class_brace_depth = brace_depth;
+                class_seen_open = raw_line.contains('{');
+            }
+        }
+
+        let is_control = line.starts_with("if")
+            || line.starts_with("for")
+            || line.starts_with("while")
+            || line.starts_with("switch")
+            || line.starts_with("catch")
+            || line.starts_with("return");
+        let name_opt = if is_control {
+            None
+        } else if let Some(cap) = arrow_re.captures(line) {
+            Some(cap[1].to_string())
+        } else if line.contains("function ")
+            || line.starts_with("public ")
+            || line.starts_with("protected ")
+            || line.starts_with("private ")
+            || line.starts_with("static ")
+            || line.starts_with("async ")
+            || line.starts_with("export ")
+            || ((line.ends_with('{') || line.contains("): ")) && line.contains('(') && !line.contains('='))
         {
-            if let Some(cap) = fn_re.captures(line) {
-                let name = cap[1].to_string();
-                if name != "if" && name != "for" && name != "while" && name != "switch" && name != "catch" && name != "__construct" {
-                    let start = i + 1;
-                    let mut depth = 0isize;
-                    let mut seen_open = false;
-                    let mut end = start;
-                    for j in i..lines.len() {
-                        for ch in lines[j].chars() {
-                            if ch == '{' {
-                                depth += 1;
-                                seen_open = true;
-                            } else if ch == '}' {
-                                depth -= 1;
-                            }
-                        }
-                        if seen_open && depth <= 0 {
-                            end = j + 1;
-                            break;
+            fn_re.captures(line).map(|c| c[1].to_string())
+        } else {
+            None
+        };
+
+        if let Some(name) = name_opt {
+            if !matches!(name.as_str(), "if" | "for" | "while" | "switch" | "catch" | "__construct" | "constructor" | "else") {
+                let start = i + 1;
+                let mut depth = 0isize;
+                let mut seen_open = false;
+                let mut end = start;
+                for j in i..lines.len() {
+                    for ch in lines[j].chars() {
+                        if ch == '{' {
+                            depth += 1;
+                            seen_open = true;
+                        } else if ch == '}' {
+                            depth -= 1;
                         }
                     }
-                    if seen_open {
-                        ranges.entry(name).or_insert((start, end));
+                    if seen_open && depth <= 0 {
+                        end = j + 1;
+                        break;
                     }
+                }
+                if seen_open {
+                    if let Some(ref cls) = current_class {
+                        ranges.entry(format!("{}.{}", cls, name)).or_insert((start, end));
+                    }
+                    ranges.entry(name).or_insert((start, end));
+                }
+            }
+        }
+
+        for ch in raw_line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+                if current_class.is_some() && brace_depth > class_brace_depth {
+                    class_seen_open = true;
+                }
+            } else if ch == '}' {
+                brace_depth -= 1;
+                if current_class.is_some() && class_seen_open && brace_depth <= class_brace_depth {
+                    current_class = None;
+                    class_seen_open = false;
                 }
             }
         }
@@ -525,18 +814,42 @@ fn index_method_line_ranges(lines: &[&str]) -> BTreeMap<String, (usize, usize)> 
 
 fn synthesize_scenario_for_snippet(
     target: &TargetDefinition,
+    src_rel: &str,
     snippet: &str,
+    enclosing: &EnclosingCondition,
+    full_source: &str,
     line_num: usize,
+    index: &ProjectIndex,
 ) -> Option<ScenarioDefinition> {
     let base = target.scenarios.first()?.clone();
     let target_prefix = target.id.replace("::", "_").replace('\\', "_").replace('.', "_");
+    let is_php = target.id.contains("::") || src_rel.ends_with(".php");
 
     // 1. Uncovered `catch (...)` block -> force a mockable dependency to throw an exception
     if snippet.contains("catch (") || snippet.contains("catch(") {
+        let is_already_throwing = |eff_target: &str| -> bool {
+            target.scenarios.iter().any(|s| {
+                s.mocks.iter().any(|m| match m {
+                    MockReferenceOrInline::Inline(f) => {
+                        f.target == eff_target && f.returns.iter().any(|r| r.exception.is_some())
+                    }
+                    _ => false,
+                })
+            })
+        };
         if let Some(eff) = target
             .detected_side_effects
             .iter()
-            .find(|e| e.mockable && (e.effect_type == "interface_call" || e.effect_type == "service_call"))
+            .find(|e| {
+                e.mockable
+                    && (e.effect_type == "interface_call" || e.effect_type == "service_call")
+                    && !is_already_throwing(&e.target)
+            })
+            .or_else(|| {
+                target.detected_side_effects.iter().find(|e| {
+                    e.mockable && (e.effect_type == "interface_call" || e.effect_type == "service_call")
+                })
+            })
         {
             let mut sc = base.clone();
             sc.name = format!("{}_cov_catch_L{}", target_prefix, line_num);
@@ -549,7 +862,7 @@ fn synthesize_scenario_for_snippet(
                 returns: vec![FixtureReturn {
                     return_value: None,
                     exception: Some(FixtureException {
-                        exception_type: if target.id.contains("::") {
+                        exception_type: if is_php {
                             "RuntimeException".to_string()
                         } else {
                             "Error".to_string()
@@ -564,7 +877,351 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 2. Uncovered literal comparison (`=== 'lit'` or `'lit' =>` or `case 'lit':`)
+    // 1b. Joint multi-parameter / compound / arithmetic / else-branch condition solver
+    if !enclosing.cond_expr.is_empty() {
+        let ce = &enclosing.cond_expr;
+        let is_multi_param = ce.contains("&&")
+            || ce.contains("||")
+            || ce.contains('+')
+            || ce.contains('-')
+            || ce.contains('*')
+            || enclosing.in_else
+            || target
+                .signature
+                .parameters
+                .iter()
+                .filter(|p| !p.name.is_empty() && ce.contains(&p.name))
+                .count()
+                >= 2;
+        if is_multi_param {
+            if let Some(assigns) = autotest_core::solve_condition_for_params(
+                ce,
+                &target.signature.parameters,
+                !enclosing.in_else,
+            ) {
+                if !assigns.is_empty() {
+                    if let Value::Object(mut map) = base.inputs.clone() {
+                        for (k, v) in assigns {
+                            map.insert(k, v);
+                        }
+                        let mut sc = base.clone();
+                        sc.name = format!("{}_cov_joint_L{}", target_prefix, line_num);
+                        sc.locked = false;
+                        sc.stale = false;
+                        sc.tags = vec!["coverage_guided".to_string(), "joint_branch".to_string()];
+                        sc.inputs = Value::Object(map);
+                        return Some(sc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Regex branch (`preg_match`, `.test(`, `.exec(`, `.match(`)
+    let rx_const_re = Regex::new(
+        r"(?:preg_match\s*\(\s*(?:self::|static::)?([A-Z0-9_]+)\s*,\s*\$?([A-Za-z_][A-Za-z0-9_]*)\b|\b([A-Za-z_][A-Za-z0-9_]*)\.(?:test|exec)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*))"
+    ).unwrap();
+    if let Some(cap) = rx_const_re.captures(snippet) {
+        let (rx_name, param_name) = if let (Some(rc), Some(pn)) = (cap.get(1), cap.get(2)) {
+            (rc.as_str(), pn.as_str())
+        } else if let (Some(rc), Some(pn)) = (cap.get(3), cap.get(4)) {
+            (rc.as_str(), pn.as_str())
+        } else {
+            ("", "")
+        };
+        if !rx_name.is_empty() && target.signature.parameters.iter().any(|p| p.name == param_name) {
+            let pat_re = Regex::new(&format!(
+                r#"(?s)(?:const|let|var)\s+{}\s*=\s*(?:'([/#~][^']+)'|"([/#~][^"]+)"|/([^/\n\\]+(?:\\.[^/\n\\]*)*)/[gimsuy]*)"#,
+                regex::escape(rx_name)
+            )).unwrap();
+            if let Some(pcap) = pat_re.captures(full_source) {
+                let raw_pat = pcap.get(1).or_else(|| pcap.get(2)).or_else(|| pcap.get(3)).map(|m| m.as_str()).unwrap_or("");
+                let negated = snippet.contains("!preg_match") || snippet.contains(&format!("!{}.test", rx_name)) || snippet.contains("=== false") || snippet.contains("=== 0");
+                let sample = if negated {
+                    invalid_sample_from_regex(raw_pat).or_else(|| sample_from_regex(raw_pat))
+                } else {
+                    sample_from_regex(raw_pat)
+                };
+                if let Some(s_val) = sample {
+                    if let Value::Object(mut map) = base.inputs.clone() {
+                        map.insert(param_name.to_string(), json!(s_val));
+                        let mut sc = base.clone();
+                        sc.name = format!("{}_cov_regex_{}_L{}", target_prefix, param_name, line_num);
+                        sc.locked = false;
+                        sc.stale = false;
+                        sc.tags = vec!["coverage_guided".to_string(), "regex_branch".to_string()];
+                        sc.inputs = Value::Object(map);
+                        return Some(sc);
+                    }
+                }
+            }
+        }
+    }
+    let rx_inline_re = Regex::new(
+        r#"(?:preg_match\s*\(\s*['"](/[^'"]+/)['"]\s*,\s*\$([A-Za-z_][A-Za-z0-9_]*)|/([^/\n\\]+(?:\\.[^/\n\\]*)*)/[gimsuy]*\.(?:test|exec)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*))"#,
+    ).unwrap();
+    if let Some(cap) = rx_inline_re.captures(snippet) {
+        let (pat, param_name) = if let (Some(p), Some(pn)) = (cap.get(1), cap.get(2)) {
+            (p.as_str(), pn.as_str())
+        } else if let (Some(p), Some(pn)) = (cap.get(3), cap.get(4)) {
+            (p.as_str(), pn.as_str())
+        } else {
+            ("", "")
+        };
+        if !pat.is_empty() && target.signature.parameters.iter().any(|p| p.name == param_name) {
+            let negated = snippet.contains("!preg_match") || snippet.contains("!.test(");
+            let sample = if negated {
+                invalid_sample_from_regex(pat).or_else(|| sample_from_regex(pat))
+            } else {
+                sample_from_regex(pat)
+            };
+            if let Some(s_val) = sample {
+                if let Value::Object(mut map) = base.inputs.clone() {
+                    map.insert(param_name.to_string(), json!(s_val));
+                    let mut sc = base.clone();
+                    sc.name = format!("{}_cov_regex_{}_L{}", target_prefix, param_name, line_num);
+                    sc.locked = false;
+                    sc.stale = false;
+                    sc.tags = vec!["coverage_guided".to_string(), "regex_branch".to_string()];
+                    sc.inputs = Value::Object(map);
+                    return Some(sc);
+                }
+            }
+        }
+    }
+
+    // 3. Constructor-state literal / boolean comparison (`$this->prop === 'lit'` or `this.prop === true/false`)
+    let ctor_lit_re = Regex::new(
+        r#"(?:\$this->|this\.)([A-Za-z_][A-Za-z0-9_]*)\s*(?:===?|!==?)\s*(?:'([A-Za-z0-9_./:-]{1,32})'|"([A-Za-z0-9_./:-]{1,32})"|(true|false)|(-?\d+))"#
+    ).unwrap();
+    if let Some(cap) = ctor_lit_re.captures(snippet) {
+        let prop = &cap[1];
+        if target.signature.constructor_args.iter().any(|c| c.name == prop) {
+            let val = if let Some(s) = cap.get(2).or_else(|| cap.get(3)) {
+                json!(s.as_str())
+            } else if let Some(b) = cap.get(4) {
+                json!(b.as_str() == "true")
+            } else if let Some(n) = cap.get(5) {
+                json!(n.as_str().parse::<i64>().unwrap_or(0))
+            } else {
+                Value::Null
+            };
+            let mut sc = base.clone();
+            sc.name = format!("{}_cov_ctor_{}_L{}", target_prefix, prop, line_num);
+            sc.locked = false;
+            sc.stale = false;
+            sc.tags = vec!["coverage_guided".to_string(), "ctor_state".to_string()];
+            sc.constructor_overrides.insert(prop.to_string(), val);
+            return Some(sc);
+        }
+    }
+
+    // 4. Lookup-table / key-existence branch (`TABLE[p]`, `isset($table[$p])`, `array_key_exists($p, $table)`)
+    let tbl_re = Regex::new(
+        r"(?:\$this->|(?:self|static)::\$?)?([A-Za-z_][A-Za-z0-9_]*)\[\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\]|array_key_exists\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(?:\$this->|(?:self|static)::\$?)?([A-Za-z_][A-Za-z0-9_]*)\s*\)"
+    ).unwrap();
+    for cap in tbl_re.captures_iter(snippet) {
+        let (tbl, pname) = if let (Some(t), Some(p)) = (cap.get(1), cap.get(2)) {
+            (t.as_str(), p.as_str())
+        } else if let (Some(p), Some(t)) = (cap.get(3), cap.get(4)) {
+            (t.as_str(), p.as_str())
+        } else {
+            continue;
+        };
+        if target.signature.parameters.iter().any(|p| p.name == pname) {
+            if let Some(keys) = index.lookup_keys_for_file(src_rel, tbl) {
+                if let Some(first_key) = keys.first() {
+                    if let Value::Object(mut map) = base.inputs.clone() {
+                        map.insert(pname.to_string(), json!(first_key));
+                        let mut sc = base.clone();
+                        sc.name = format!("{}_cov_tbl_{}_L{}", target_prefix, pname, line_num);
+                        sc.locked = false;
+                        sc.stale = false;
+                        sc.tags = vec!["coverage_guided".to_string(), "lookup_branch".to_string()];
+                        sc.inputs = Value::Object(map);
+                        return Some(sc);
+                    }
+                }
+            }
+        }
+    }
+    let key_in_re = Regex::new(
+        r#"['"]([A-Za-z0-9_.-]+)['"]\s+in\s+([A-Za-z_][A-Za-z0-9_]*)|isset\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\[['"]([A-Za-z0-9_.-]+)['"]\]"#
+    ).unwrap();
+    if let Some(cap) = key_in_re.captures(snippet) {
+        let (pname, key) = if let (Some(k), Some(p)) = (cap.get(1), cap.get(2)) {
+            (p.as_str(), k.as_str())
+        } else if let (Some(p), Some(k)) = (cap.get(3), cap.get(4)) {
+            (p.as_str(), k.as_str())
+        } else {
+            ("", "")
+        };
+        if !pname.is_empty() && target.signature.parameters.iter().any(|p| p.name == pname) {
+            if let Value::Object(mut map) = base.inputs.clone() {
+                let mut obj = match map.get(pname) {
+                    Some(Value::Object(m)) => m.clone(),
+                    _ => Map::new(),
+                };
+                if !obj.contains_key(key) {
+                    obj.insert(key.to_string(), json!("test"));
+                    map.insert(pname.to_string(), Value::Object(obj));
+                    let mut sc = base.clone();
+                    sc.name = format!("{}_cov_key_{}_L{}", target_prefix, key, line_num);
+                    sc.locked = false;
+                    sc.stale = false;
+                    sc.tags = vec!["coverage_guided".to_string(), "key_branch".to_string()];
+                    sc.inputs = Value::Object(map);
+                    return Some(sc);
+                }
+            }
+        }
+    }
+
+    // 5. Type-guard / instanceof branch
+    let inst_re = Regex::new(r"\$?([A-Za-z_][A-Za-z0-9_]*)\s+instanceof\s+([A-Za-z0-9_\\]+)").unwrap();
+    if let Some(cap) = inst_re.captures(snippet) {
+        let pname = &cap[1];
+        let raw_cls_name = &cap[2];
+        let resolved_php_use = if is_php && !raw_cls_name.contains('\\') {
+            Regex::new(&format!(r"(?m)^\s*use\s+([A-Za-z0-9_\\]+\\{})\s*;", regex::escape(raw_cls_name)))
+                .ok()
+                .and_then(|re| re.captures(full_source))
+                .map(|c| c[1].trim_start_matches('\\').to_string())
+        } else {
+            None
+        };
+        let cls_name = resolved_php_use.as_deref().unwrap_or(raw_cls_name);
+        if target.signature.parameters.iter().any(|p| p.name == pname) {
+            let dto = if let Some(cls) = index.resolve_class(cls_name).or_else(|| index.resolve_implementer(cls_name)) {
+                let mut obj = if cls.private_constructor && !cls.static_factories.is_empty() {
+                    let factory = cls
+                        .static_factories
+                        .iter()
+                        .find(|f| {
+                            !f.parameters.iter().any(|p| {
+                                let pt = p.param_type.trim();
+                                pt == cls.short_name || pt.ends_with(&format!("\\{}", cls.short_name))
+                            })
+                        })
+                        .unwrap_or(&cls.static_factories[0]);
+                    json!({ "$type": cls.name, "$factory": factory.name, "$ctor": [] })
+                } else {
+                    json!({ "$type": cls.name, "$ctor": [] })
+                };
+                if !is_php && !cls.source_file.is_empty() {
+                    obj["$source_file"] = json!(cls.source_file);
+                }
+                obj
+            } else {
+                json!({ "$type": "AutoMock", "class": cls_name.trim_start_matches('\\') })
+            };
+            if let Value::Object(mut map) = base.inputs.clone() {
+                map.insert(pname.to_string(), dto);
+                let mut sc = base.clone();
+                sc.name = format!("{}_cov_inst_{}_L{}", target_prefix, sanitize_tag(cls_name), line_num);
+                sc.locked = false;
+                sc.stale = false;
+                sc.tags = vec!["coverage_guided".to_string(), "type_guard".to_string()];
+                sc.inputs = Value::Object(map);
+                return Some(sc);
+            }
+        }
+    }
+    let type_fn_re = Regex::new(
+        r#"(?:typeof\s+([A-Za-z_][A-Za-z0-9_]*)\s*===?\s*['"]([a-z]+)['"]|(Array\.isArray|is_array|is_string|is_int|is_bool)\s*\(\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\))"#
+    ).unwrap();
+    if let Some(cap) = type_fn_re.captures(snippet) {
+        let (pname, val) = if let (Some(p), Some(t)) = (cap.get(1), cap.get(2)) {
+            let v = match t.as_str() {
+                "string" => json!("test"),
+                "number" => json!(1),
+                "boolean" => json!(true),
+                "object" => json!({}),
+                _ => Value::Null,
+            };
+            (p.as_str(), v)
+        } else if let (Some(f), Some(p)) = (cap.get(3), cap.get(4)) {
+            let v = match f.as_str() {
+                "Array.isArray" | "is_array" => json!(["test"]),
+                "is_string" => json!("test"),
+                "is_int" => json!(1),
+                "is_bool" => json!(true),
+                _ => Value::Null,
+            };
+            (p.as_str(), v)
+        } else {
+            ("", Value::Null)
+        };
+        if !pname.is_empty() && !val.is_null() && target.signature.parameters.iter().any(|p| p.name == pname) {
+            if let Value::Object(mut map) = base.inputs.clone() {
+                map.insert(pname.to_string(), val);
+                let mut sc = base.clone();
+                sc.name = format!("{}_cov_type_{}_L{}", target_prefix, pname, line_num);
+                sc.locked = false;
+                sc.stale = false;
+                sc.tags = vec!["coverage_guided".to_string(), "type_guard".to_string()];
+                sc.inputs = Value::Object(map);
+                return Some(sc);
+            }
+        }
+    }
+
+    // 6. Numeric comparison branch (`p < N`, `p <= N`, `p > N`, `p >= N`, `p === N`)
+    let num_cmp_re = Regex::new(
+        r"\$?([A-Za-z_][A-Za-z0-9_]*)\b\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?)"
+    ).unwrap();
+    if let Some(cap) = num_cmp_re.captures(snippet) {
+        let pname = &cap[1];
+        let op = &cap[2];
+        if target.signature.parameters.iter().any(|p| p.name == pname) {
+            if let Ok(n) = cap[3].parse::<i64>() {
+                let target_val = match op {
+                    "<" => n - 1,
+                    ">" => n + 1,
+                    "!=" | "!==" => n + 1,
+                    _ => n,
+                };
+                if let Value::Object(mut map) = base.inputs.clone() {
+                    map.insert(pname.to_string(), json!(target_val));
+                    let mut sc = base.clone();
+                    sc.name = format!("{}_cov_num_{}_{}_L{}", target_prefix, pname, target_val, line_num);
+                    sc.locked = false;
+                    sc.stale = false;
+                    sc.tags = vec!["coverage_guided".to_string(), "numeric_branch".to_string()];
+                    sc.inputs = Value::Object(map);
+                    return Some(sc);
+                }
+            }
+        }
+    }
+
+    // 7. Negated boolean / falsy guard (`if (!$p)`, `if (!p)`, `p === false`, `p === true`)
+    let neg_bool_re = Regex::new(
+        r"(?:if\s*\(\s*!\$?([A-Za-z_][A-Za-z0-9_]*)\s*\)|\$?([A-Za-z_][A-Za-z0-9_]*)\s*===?\s*(true|false))"
+    ).unwrap();
+    if let Some(cap) = neg_bool_re.captures(snippet) {
+        let (pname, desired) = if let Some(p) = cap.get(1) {
+            (p.as_str(), false)
+        } else if let (Some(p), Some(b)) = (cap.get(2), cap.get(3)) {
+            (p.as_str(), b.as_str() == "true")
+        } else {
+            ("", false)
+        };
+        if !pname.is_empty() && target.signature.parameters.iter().any(|p| p.name == pname) {
+            if let Value::Object(mut map) = base.inputs.clone() {
+                map.insert(pname.to_string(), json!(desired));
+                let mut sc = base.clone();
+                sc.name = format!("{}_cov_bool_{}_{}_L{}", target_prefix, pname, desired, line_num);
+                sc.locked = false;
+                sc.stale = false;
+                sc.tags = vec!["coverage_guided".to_string(), "bool_branch".to_string()];
+                sc.inputs = Value::Object(map);
+                return Some(sc);
+            }
+        }
+    }
+
+    // 8. Uncovered literal comparison (`=== 'lit'` or `'lit' =>` or `case 'lit':`)
     let lit_re = Regex::new(r#"(?:===?\s*|case\s+|['"]\s*=>|includes\(|startsWith\()\s*['"]([A-Za-z0-9_./:-]{1,32})['"]"#).unwrap();
     if let Some(cap) = lit_re.captures(snippet) {
         let lit = &cap[1];
@@ -607,7 +1264,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 3. Uncovered repeated-call / "already set" / cache hit guard
+    // 9. Uncovered repeated-call / "already set" / cache hit guard
     if (snippet.contains("already") || snippet.contains("Cache") || snippet.contains("cache"))
         && target.kind == autotest_core::TargetKind::Method
     {
@@ -635,7 +1292,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 4. Uncovered null check (`=== null` or `=== undefined`)
+    // 10. Uncovered null check (`=== null` or `=== undefined`)
     if snippet.contains("=== null") || snippet.contains("=== undefined") || snippet.contains("isNull(") {
         if let Some(p) = target.signature.parameters.first() {
             let mut sc = base.clone();
@@ -651,7 +1308,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 5. Uncovered property access on object parameter (`param.field`)
+    // 11. Uncovered property access on object parameter (`param.field`)
     for p in &target.signature.parameters {
         let prop_re = Regex::new(&format!(r"\b{}\??\.([A-Za-z_][A-Za-z0-9_]*)", regex::escape(&p.name))).unwrap();
         if let Some(cap) = prop_re.captures(snippet) {
@@ -680,8 +1337,271 @@ fn synthesize_scenario_for_snippet(
     None
 }
 
+fn coverage_scenario_fingerprint(sc: &ScenarioDefinition) -> String {
+    serde_json::to_string(&(
+        &sc.inputs,
+        &sc.mocks,
+        &sc.setup_calls,
+        &sc.constructor_overrides,
+        &sc.seams,
+    ))
+    .unwrap_or_default()
+}
+
 fn sanitize_tag(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use autotest_core::{
+        ExpectedOutcome, OutcomeKind, ParameterDefinition, ScenarioMode, SeamConfig,
+        SignatureDefinition, TargetKind,
+    };
+
+    fn sample_target(id: &str, params: Vec<ParameterDefinition>) -> TargetDefinition {
+        TargetDefinition {
+            id: id.to_string(),
+            kind: TargetKind::Method,
+            signature: SignatureDefinition {
+                constructor_args: vec![ParameterDefinition {
+                    name: "mode".to_string(),
+                    param_type: "string".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                }],
+                parameters: params,
+                return_type: Some("bool".to_string()),
+                static_factories: vec![],
+                implements: vec![],
+                private_constructor: false,
+            },
+            detected_side_effects: vec![],
+            metadata_keys: vec![],
+            relational_constraints: vec![],
+            sequential_mock_targets: vec![],
+            has_catch_block: false,
+            emitted_events: vec![],
+            reads_props: vec![],
+            writes_props: vec![],
+            mock_call_hints: vec![],
+            scenarios: vec![ScenarioDefinition {
+                name: "base".to_string(),
+                mode: ScenarioMode::SymbolicContract,
+                locked: false,
+                stale: false,
+                tags: vec![],
+                mocks: vec![],
+                setup_calls: vec![],
+                invoke_returned_args: None,
+                factory: None,
+                constructor_overrides: BTreeMap::new(),
+                metadata_seeds: vec![],
+                seams: SeamConfig::default(),
+                inputs: json!({ "val": 0, "code": "", "flag": true, "obj": {} }),
+                expected: ExpectedOutcome {
+                    outcome: OutcomeKind::Return,
+                    expected_type: Some("bool".to_string()),
+                    value: Some(json!(true)),
+                    exception_type: None,
+                    message_contains: None,
+                    expected_events: vec![],
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn test_enclosing_condition_and_targeted_coverage_synthesizers() {
+        let src = r#"
+export const CODE_RX = /^[A-Z]{3}$/;
+export const LOOKUP = { EU: 19, US: 0 };
+
+export const processVal = (val: number, code: string, flag: boolean, obj: any): boolean => {
+  if (val > 10) {
+    return true;
+  }
+  if (!flag) {
+    return false;
+  }
+  if (CODE_RX.test(code)) {
+    return true;
+  }
+  return false;
+}
+"#;
+        let lines: Vec<&str> = src.lines().collect();
+        let ranges = index_method_line_ranges(&lines);
+        assert!(ranges.contains_key("processVal"));
+        let (m_start, _) = ranges["processVal"];
+        let cond = extract_enclosing_condition(&lines, m_start, m_start + 2);
+        assert!(cond.header.contains("val > 10"));
+
+        let mut idx = ProjectIndex::new();
+        idx.index_source_metadata_with_dir(None, "src/proc.ts", src, false);
+        idx.classes.insert(
+            "User".to_string(),
+            autotest_core::ClassIndexEntry {
+                name: "User".to_string(),
+                short_name: "User".to_string(),
+                source_file: "src/User.ts".to_string(),
+                ..Default::default()
+            },
+        );
+
+        let tgt = sample_target(
+            "processVal",
+            vec![
+                ParameterDefinition { name: "val".to_string(), param_type: "number".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "code".to_string(), param_type: "string".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "flag".to_string(), param_type: "boolean".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "obj".to_string(), param_type: "any".to_string(), constraints: vec![], default_value: None },
+            ],
+        );
+        let empty_enc = EnclosingCondition::default();
+
+        let num_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (val > 10) {\n  return true;", &empty_enc, src, 7, &idx).unwrap();
+        assert_eq!(num_sc.inputs["val"], 11);
+
+        let bool_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (!flag) {\n  return false;", &empty_enc, src, 10, &idx).unwrap();
+        assert_eq!(bool_sc.inputs["flag"], false);
+
+        let rx_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (CODE_RX.test(code)) {", &empty_enc, src, 13, &idx).unwrap();
+        assert_eq!(rx_sc.inputs["code"], "AAA");
+
+        let tbl_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "return LOOKUP[code];", &empty_enc, src, 14, &idx).unwrap();
+        assert_eq!(tbl_sc.inputs["code"], "EU");
+
+        let inst_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (obj instanceof User) {", &empty_enc, src, 15, &idx).unwrap();
+        assert_eq!(inst_sc.inputs["obj"]["$type"], "User");
+        assert_eq!(inst_sc.inputs["obj"]["$source_file"], "src/User.ts");
+
+        let ctor_sc = synthesize_scenario_for_snippet(&tgt, "src/proc.ts", "if (this.mode === 'strict') {", &empty_enc, src, 16, &idx).unwrap();
+        assert_eq!(ctor_sc.constructor_overrides.get("mode"), Some(&json!("strict")));
+
+        // Verify duplicate structural fingerprints are rejected during coverage synthesis
+        let tmp = tempfile::tempdir().unwrap();
+        let sc_dir = tmp.path().join("tests/scenarios");
+        fs::create_dir_all(tmp.path().join("src")).unwrap();
+        fs::create_dir_all(&sc_dir).unwrap();
+        fs::write(tmp.path().join("src/proc.ts"), src).unwrap();
+        let mut doc = ScenarioDocument {
+            schema: None,
+            schema_version: "1.0".to_string(),
+            source: autotest_core::SourceMetadata {
+                file: "src/proc.ts".to_string(),
+                content_hash: "sha256:x".to_string(),
+                analyzer: "test".to_string(),
+                dependencies: BTreeMap::new(),
+            },
+            fixtures: BTreeMap::new(),
+            targets: vec![tgt],
+        };
+        // Pre-seed scenario with identical fingerprint to `if (val > 10)` (val=11)
+        let mut pre_sc = doc.targets[0].scenarios[0].clone();
+        pre_sc.name = "existing_val_11".to_string();
+        pre_sc.inputs["val"] = json!(11);
+        doc.targets[0].scenarios.push(pre_sc);
+        fs::write(sc_dir.join("proc.autotest.json"), serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        let mut uncov = BTreeMap::new();
+        uncov.insert("src/proc.ts".to_string(), vec![7usize]);
+        let added = synthesize_targeted_scenarios_from_coverage(tmp.path(), &sc_dir, &uncov, &idx).unwrap();
+        assert_eq!(added, 0, "Duplicate structural fingerprint should be skipped");
+    }
+
+    #[test]
+    fn test_class_scoped_method_line_ranges() {
+        let src = r#"
+export class A {
+  public run(): number {
+    return 1;
+  }
+}
+
+export class B {
+  public run(): number {
+    return 2;
+  }
+}
+
+export function topFn(): number {
+  return 3;
+}
+"#;
+        let lines: Vec<&str> = src.lines().collect();
+        let ranges = index_method_line_ranges(&lines);
+        assert_eq!(ranges.get("A.run"), Some(&(3, 5)));
+        assert_eq!(ranges.get("B.run"), Some(&(9, 11)));
+        assert_eq!(ranges.get("topFn"), Some(&(14, 16)));
+    }
+
+    #[test]
+    fn test_branch_parsers_multiline_else_and_joint_solver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lcov = "SF:src/foo.js\nDA:1,1\nBRDA:4,0,0,1\nBRDA:4,0,1,0\nend_of_record\n";
+        let mut out_lcov = BTreeMap::new();
+        parse_lcov_uncovered(tmp.path(), lcov, &mut out_lcov);
+        assert_eq!(out_lcov.get("src/foo.js"), Some(&vec![4]));
+
+        let istanbul = serde_json::json!({
+            "src/bar.ts": {
+                "statementMap": {},
+                "s": {},
+                "branchMap": {
+                    "0": {
+                        "locations": [
+                            { "start": { "line": 10 } },
+                            { "start": { "line": 12 } }
+                        ]
+                    }
+                },
+                "b": { "0": [2, 0] }
+            }
+        });
+        let mut out_ist = BTreeMap::new();
+        parse_istanbul_uncovered(tmp.path(), &istanbul.to_string(), &mut out_ist);
+        assert_eq!(out_ist.get("src/bar.ts"), Some(&vec![12]));
+
+        let src = r#"
+export function check(a: number, b: number): number {
+  if (
+    a > 0
+    && b < 5
+  ) {
+    return 1;
+  } else {
+    return 0;
+  }
+}
+"#;
+        let lines: Vec<&str> = src.lines().collect();
+        let ranges = index_method_line_ranges(&lines);
+        let (m_start, _) = ranges["check"];
+        // Line 9 is `return 0;` inside the `else` branch!
+        let enc_else = extract_enclosing_condition(&lines, m_start, 9);
+        assert!(enc_else.in_else);
+        assert!(enc_else.cond_expr.contains("a > 0"));
+        assert!(enc_else.cond_expr.contains("b < 5"));
+
+        let tgt = sample_target(
+            "check",
+            vec![
+                ParameterDefinition { name: "a".to_string(), param_type: "number".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "b".to_string(), param_type: "number".to_string(), constraints: vec![], default_value: None },
+            ],
+        );
+        let joint_true = extract_enclosing_condition(&lines, m_start, 7);
+        let sc_true = synthesize_scenario_for_snippet(&tgt, "src/check.ts", &joint_true.header, &joint_true, src, 7, &ProjectIndex::default()).unwrap();
+        assert!(sc_true.inputs["a"].as_i64().unwrap() > 0);
+        assert!(sc_true.inputs["b"].as_i64().unwrap() < 5);
+
+        let sc_else = synthesize_scenario_for_snippet(&tgt, "src/check.ts", &enc_else.header, &enc_else, src, 9, &ProjectIndex::default()).unwrap();
+        let a_v = sc_else.inputs["a"].as_i64().unwrap_or(0);
+        let b_v = sc_else.inputs["b"].as_i64().unwrap_or(0);
+        assert!(!(a_v > 0 && b_v < 5), "Else scenario must falsify (a > 0 && b < 5), got a={}, b={}", a_v, b_v);
+    }
 }
