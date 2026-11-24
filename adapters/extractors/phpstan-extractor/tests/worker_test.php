@@ -125,4 +125,104 @@ assert(($out1['result']['status'] ?? '') === 'pong');
 assert(($out2['error']['code'] ?? 0) === -32700);
 assert(($out3['error']['code'] ?? 0) === -32601);
 
+// 4. Stages 2, 3b, 4, 5, 6: abstract classes, unset writes, higher-order returned_callable_params, cb_return, struct_sample
+$advancedCode = <<<'PHP'
+<?php
+namespace App\Advanced;
+
+use App\Dto\Outcome;
+
+abstract class AbstractWorker
+{
+    private array $state = [];
+
+    abstract public function handle(string $id): void;
+
+    public function clear(): void
+    {
+        unset($this->state['active']);
+    }
+
+    /**
+     * @param callable(string): Outcome $mapper
+     */
+    public function pipeline(
+        callable $mapper,
+        callable $pred,
+        callable $fmt,
+        $itemsFn,
+        string $kv,
+        string $braced,
+    ): \Closure {
+        if ($pred('x')) {
+            $n = strlen($fmt('y'));
+        }
+        $c = count($itemsFn());
+        explode(';', $kv);
+        str_contains($kv, '=');
+        str_contains($braced, '{');
+        str_contains($braced, '}');
+        explode(',', $braced);
+
+        return static function (string $arg, int $limit = 2): bool {
+            return $limit > 1 && $arg === 'yes';
+        };
+    }
+
+    public function arrowFactory(): callable
+    {
+        return fn(int $n): int => $n > 10 ? $n : 0;
+    }
+
+    /**
+     * @return callable(Outcome $o, int): void
+     */
+    public function docFactory(): callable
+    {
+        return $this->make();
+    }
+}
+PHP;
+
+$adv = $worker->handleRequest([
+    'jsonrpc' => '2.0',
+    'id' => 3,
+    'method' => 'extract_file',
+    'params' => ['file_path' => 'src/Advanced/AbstractWorker.php', 'source_content' => $advancedCode],
+]);
+$advTargets = $adv['result']['targets'] ?? [];
+$byId = [];
+foreach ($advTargets as $t) {
+    $byId[$t['id']] = $t;
+}
+assert(!isset($byId['App\\Advanced\\AbstractWorker::handle']));
+assert(isset($byId['App\\Advanced\\AbstractWorker::clear']));
+assert($byId['App\\Advanced\\AbstractWorker::clear']['signature']['is_abstract'] === true);
+assert(in_array('state', $byId['App\\Advanced\\AbstractWorker::clear']['writes_props'], true));
+
+$pipe = $byId['App\\Advanced\\AbstractWorker::pipeline'];
+assert($pipe['signature']['is_abstract'] === true);
+assert(in_array('cb_return:App\\Dto\\Outcome', $pipe['signature']['parameters'][0]['constraints'], true));
+assert(in_array('cb_return:bool', $pipe['signature']['parameters'][1]['constraints'], true));
+assert(in_array('cb_return:string', $pipe['signature']['parameters'][2]['constraints'], true));
+assert(in_array('cb_return:array', $pipe['signature']['parameters'][3]['constraints'], true));
+assert(in_array('struct_sample:a=1;b=2', $pipe['signature']['parameters'][4]['constraints'], true));
+assert(in_array('struct_sample:{a,b}', $pipe['signature']['parameters'][5]['constraints'], true));
+
+assert(count($pipe['signature']['returned_callable_params']) === 2);
+assert($pipe['signature']['returned_callable_params'][0]['name'] === 'arg');
+assert(in_array('eq:yes', $pipe['signature']['returned_callable_params'][0]['constraints'], true));
+assert(in_array('cmp:>:1', $pipe['signature']['returned_callable_params'][1]['constraints'], true));
+
+$arrow = $byId['App\\Advanced\\AbstractWorker::arrowFactory'];
+assert(count($arrow['signature']['returned_callable_params']) === 1);
+assert(in_array('cmp:>:10', $arrow['signature']['returned_callable_params'][0]['constraints'], true));
+
+$docF = $byId['App\\Advanced\\AbstractWorker::docFactory'];
+assert(count($docF['signature']['returned_callable_params']) === 2);
+assert($docF['signature']['returned_callable_params'][0]['name'] === 'o');
+assert($docF['signature']['returned_callable_params'][0]['type'] === 'App\\Dto\\Outcome');
+assert($docF['signature']['returned_callable_params'][1]['name'] === 'p1');
+assert($docF['signature']['returned_callable_params'][1]['type'] === 'int');
+
 echo "All phpstan-extractor worker tests passed!\n";

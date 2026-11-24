@@ -19,6 +19,7 @@ pub enum TsExtractorError {
 pub struct TsClassMetadata {
     pub class_name: String,
     pub is_exported: bool,
+    pub is_abstract: bool,
     pub implements: Vec<String>,
     pub private_constructor: bool,
     pub constructor_params: Vec<ParameterDefinition>,
@@ -37,6 +38,7 @@ pub struct TsMethodMetadata {
     pub is_async: bool,
     pub parameters: Vec<ParameterDefinition>,
     pub return_type: Option<String>,
+    pub returned_callable_params: Vec<ParameterDefinition>,
     pub detected_side_effects: Vec<DetectedSideEffect>,
     pub metadata_keys: Vec<String>,
     pub throws: Vec<String>,
@@ -57,6 +59,7 @@ pub struct TsFunctionMetadata {
     pub is_async: bool,
     pub parameters: Vec<ParameterDefinition>,
     pub return_type: Option<String>,
+    pub returned_callable_params: Vec<ParameterDefinition>,
     pub detected_side_effects: Vec<DetectedSideEffect>,
     pub metadata_keys: Vec<String>,
     pub throws: Vec<String>,
@@ -128,6 +131,8 @@ impl TsPrecheckExtractor {
                         static_factories: class.static_factories.clone(),
                         implements: class.implements.clone(),
                         private_constructor: class.private_constructor,
+                        is_abstract: class.is_abstract,
+                        returned_callable_params: method.returned_callable_params.clone(),
                     },
                     detected_side_effects: method.detected_side_effects.clone(),
                     metadata_keys: method.metadata_keys.clone(),
@@ -159,6 +164,8 @@ impl TsPrecheckExtractor {
                     static_factories: Vec::new(),
                     implements: Vec::new(),
                     private_constructor: false,
+                    is_abstract: false,
+                    returned_callable_params: func.returned_callable_params.clone(),
                 },
                 detected_side_effects: func.detected_side_effects.clone(),
                 metadata_keys: func.metadata_keys.clone(),
@@ -267,7 +274,7 @@ impl TsPrecheckExtractor {
 
         let mut classes = Vec::new();
         let class_re = Regex::new(
-            r"(?m)(?:@\w+(?:\([^)]*\))?\s*)*(export\s+(?:default\s+)?)?class\s+(\w+)(?:<[^>]+>)?(?:\s+extends\s+([\w.<>]+))?(?:\s+implements\s+([\w,\s.<>]+))?\s*\{"
+            r"(?m)(?:@\w+(?:\([^)]*\))?\s*)*(export\s+(?:default\s+)?)?(abstract\s+)?class\s+(\w+)(?:<[^>]+>)?(?:\s+extends\s+([\w.<>]+))?(?:\s+implements\s+([\w,\s.<>]+))?\s*\{"
         )
         .unwrap();
 
@@ -276,15 +283,16 @@ impl TsPrecheckExtractor {
                 continue;
             }
             let is_exported = cap.get(1).is_some();
-            let class_name = cap[2].to_string();
+            let is_abstract = cap.get(2).is_some();
+            let class_name = cap[3].to_string();
             let mut implements = Vec::new();
-            if let Some(ext) = cap.get(3) {
+            if let Some(ext) = cap.get(4) {
                 let name = ext.as_str().split('<').next().unwrap_or("").trim();
                 if !name.is_empty() {
                     implements.push(name.to_string());
                 }
             }
-            if let Some(imp) = cap.get(4) {
+            if let Some(imp) = cap.get(5) {
                 for iface in imp.as_str().split(',') {
                     let name = iface.split('<').next().unwrap_or("").trim();
                     if !name.is_empty() {
@@ -431,7 +439,7 @@ impl TsPrecheckExtractor {
                 }
 
                 let open_paren_idx = full_match.end() - 1;
-                let Some((raw_params, return_type, body_brace_idx)) =
+                let Some((raw_params, mut return_type, body_brace_idx)) =
                     Self::extract_signature_from_paren(&class_body, open_paren_idx)
                 else {
                     continue;
@@ -446,6 +454,16 @@ impl TsPrecheckExtractor {
                 // Find method body to check side effects, branch literals, and throws
                 let method_body = Self::extract_braced_block(&class_body[body_brace_idx..])
                     .unwrap_or_default();
+
+                if return_type.is_none() {
+                    return_type = Self::infer_new_return_type(&method_body);
+                }
+
+                let returned_callable_params = Self::extract_returned_callable_params(
+                    &method_body,
+                    return_type.as_deref(),
+                    &regex_consts,
+                );
 
                 Self::extract_branch_constraints_with_regex(&method_body, &mut parameters, &regex_consts);
 
@@ -509,6 +527,7 @@ impl TsPrecheckExtractor {
                     is_async,
                     parameters,
                     return_type,
+                    returned_callable_params,
                     detected_side_effects,
                     metadata_keys,
                     throws,
@@ -531,6 +550,7 @@ impl TsPrecheckExtractor {
             classes.push(TsClassMetadata {
                 class_name,
                 is_exported,
+                is_abstract,
                 implements,
                 private_constructor,
                 constructor_params,
@@ -556,7 +576,7 @@ impl TsPrecheckExtractor {
                 continue;
             }
             let open_paren_idx = full_match.end() - 1;
-            let Some((raw_params, ret_type, body_brace_idx)) =
+            let Some((raw_params, mut ret_type, body_brace_idx)) =
                 Self::extract_signature_from_paren(&clean_source, open_paren_idx)
             else {
                 continue;
@@ -566,6 +586,14 @@ impl TsPrecheckExtractor {
 
             let mut parameters = Self::parse_parameters(&raw_params);
             let fn_body = Self::extract_braced_block(&clean_source[body_brace_idx..]).unwrap_or_default();
+            if ret_type.is_none() {
+                ret_type = Self::infer_new_return_type(&fn_body);
+            }
+            let returned_callable_params = Self::extract_returned_callable_params(
+                &fn_body,
+                ret_type.as_deref(),
+                &regex_consts,
+            );
             Self::extract_branch_constraints_with_regex(&fn_body, &mut parameters, &regex_consts);
             let mut detected_side_effects = Self::detect_side_effects(&fn_body);
             if fn_name.to_lowercase().contains("random")
@@ -590,6 +618,7 @@ impl TsPrecheckExtractor {
                 is_async: full_match.as_str().contains("async"),
                 parameters,
                 return_type: ret_type,
+                returned_callable_params,
                 detected_side_effects,
                 metadata_keys,
                 throws,
@@ -621,16 +650,35 @@ impl TsPrecheckExtractor {
                 continue;
             }
             let raw_params = f_cap.get(3).map_or_else(|| f_cap.get(4).map_or("", |m| m.as_str()), |m| m.as_str());
-            let ret_type = f_cap.get(5).map(|m| m.as_str().trim().to_string());
+            let mut ret_type = f_cap.get(5).map(|m| m.as_str().trim().to_string());
             let mut parameters = Self::parse_parameters(raw_params);
 
             let fn_start = f_cap.get(0).unwrap().end();
             let has_brace = f_cap.get(6).is_some();
+            let returned_callable_params;
             let fn_body = if has_brace {
-                Self::extract_braced_block(&clean_source[fn_start - 1..]).unwrap_or_default()
+                let body = Self::extract_braced_block(&clean_source[fn_start - 1..]).unwrap_or_default();
+                returned_callable_params = Self::extract_returned_callable_params(
+                    &body,
+                    ret_type.as_deref(),
+                    &regex_consts,
+                );
+                body
+            } else if let Some((full_body, curried_params)) =
+                Self::extract_curried_arrow_body(&clean_source[fn_start..], &regex_consts)
+            {
+                returned_callable_params = Self::enrich_returned_callable_from_type(
+                    curried_params,
+                    ret_type.as_deref(),
+                );
+                full_body
             } else {
+                returned_callable_params = Self::extract_returned_callable_from_type(ret_type.as_deref());
                 clean_source[fn_start..].lines().next().unwrap_or("").to_string()
             };
+            if ret_type.is_none() {
+                ret_type = Self::infer_new_return_type(&fn_body);
+            }
             Self::extract_branch_constraints_with_regex(&fn_body, &mut parameters, &regex_consts);
             let mut detected_side_effects = Self::detect_side_effects(&fn_body);
             if fn_name.to_lowercase().contains("random")
@@ -655,6 +703,7 @@ impl TsPrecheckExtractor {
                 is_async: f_cap.get(0).map_or(false, |m| m.as_str().contains("async")),
                 parameters,
                 return_type: ret_type,
+                returned_callable_params,
                 detected_side_effects,
                 metadata_keys,
                 throws,
@@ -864,6 +913,9 @@ impl TsPrecheckExtractor {
                 constraints.push("finite".to_string());
             } else if type_annotation == "string" && !is_optional {
                 constraints.push("non-empty".to_string());
+            }
+            if let Some(cb_ret) = Self::extract_cb_return_from_type(&type_annotation) {
+                constraints.push(format!("cb_return:{}", cb_ret));
             }
 
             parameters.push(ParameterDefinition {
@@ -1170,6 +1222,31 @@ impl TsPrecheckExtractor {
                         if !param.constraints.contains(&c) {
                             param.constraints.push(c);
                         }
+                    }
+                }
+            }
+
+            // Stage 5: Callback invocation return type inference from body usage
+            let is_callable_candidate = pt_lower == "any"
+                || pt_lower == "unknown"
+                || pt_lower == "function"
+                || param.param_type.contains("=>")
+                || pt_lower.contains("callback")
+                || pt_lower.contains("callable")
+                || pt_lower.contains("predicate")
+                || pt_lower.contains("handler");
+            if is_callable_candidate && !param.constraints.iter().any(|c| c.starts_with("cb_return:")) {
+                if let Some(inferred) = Self::infer_cb_return_from_body(body, &escaped) {
+                    param.constraints.push(format!("cb_return:{}", inferred));
+                }
+            }
+
+            // Stage 6: Delimiter/affix structural string samples
+            if pt_lower.contains("string") || pt_lower == "any" || pt_lower == "unknown" {
+                for sample in Self::extract_struct_samples(body, &escaped) {
+                    let c = format!("struct_sample:{}", sample);
+                    if !param.constraints.contains(&c) {
+                        param.constraints.push(c);
                     }
                 }
             }
@@ -1885,6 +1962,14 @@ impl TsPrecheckExtractor {
             }
         }
 
+        let del_re = Regex::new(r"\bdelete\s+this\.([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        for cap in del_re.captures_iter(body) {
+            let prop = cap[1].to_string();
+            if !excluded.contains(&prop) && !writes.contains(&prop) && writes.len() < 8 {
+                writes.push(prop);
+            }
+        }
+
         let assign_lhs_re = Regex::new(r"^\s*(?:\[[^\]]*\]\s*)?(?:=[^=>]|\+=|-=|\+\+|--)").unwrap();
         let read_re = Regex::new(r"this\.([A-Za-z_][A-Za-z0-9_]*)").unwrap();
         for cap in read_re.captures_iter(body) {
@@ -1983,6 +2068,401 @@ impl TsPrecheckExtractor {
         }
         hints
     }
+
+    fn infer_new_return_type(body: &str) -> Option<String> {
+        if body.is_empty() {
+            return None;
+        }
+        let re = Regex::new(r"\breturn\s+new\s+([A-Z][A-Za-z0-9_]*)\s*\(").unwrap();
+        re.captures(body).map(|cap| cap[1].to_string())
+    }
+
+    fn split_top_level_arrow(s: &str) -> Option<(&str, &str)> {
+        let mut depth_angle = 0usize;
+        let mut depth_paren = 0usize;
+        let mut depth_brace = 0usize;
+        let mut depth_bracket = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut prev_bs = false;
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if prev_bs {
+                prev_bs = false;
+                i += 1;
+                continue;
+            }
+            if (in_single || in_double) && b == b'\\' {
+                prev_bs = true;
+                i += 1;
+                continue;
+            }
+            if !in_double && b == b'\'' {
+                in_single = !in_single;
+            } else if !in_single && b == b'"' {
+                in_double = !in_double;
+            } else if !in_single && !in_double {
+                if b == b'='
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'>'
+                    && depth_angle == 0
+                    && depth_paren == 0
+                    && depth_brace == 0
+                    && depth_bracket == 0
+                {
+                    return Some((&s[..i], &s[i + 2..]));
+                }
+                match b {
+                    b'<' => depth_angle += 1,
+                    b'>' => {
+                        if i > 0 && bytes[i - 1] != b'=' {
+                            depth_angle = depth_angle.saturating_sub(1);
+                        }
+                    }
+                    b'(' => depth_paren += 1,
+                    b')' => depth_paren = depth_paren.saturating_sub(1),
+                    b'{' => depth_brace += 1,
+                    b'}' => depth_brace = depth_brace.saturating_sub(1),
+                    b'[' => depth_bracket += 1,
+                    b']' => depth_bracket = depth_bracket.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn unwrap_promise_type(t: &str) -> &str {
+        let trimmed = t.trim();
+        if let Some(rest) = trimmed.strip_prefix("Promise<") {
+            let mut depth = 1usize;
+            for (idx, b) in rest.bytes().enumerate() {
+                match b {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if idx + 1 == rest.len() {
+                                return rest[..idx].trim();
+                            }
+                            return trimmed;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        trimmed
+    }
+
+    fn extract_cb_return_from_type(param_type: &str) -> Option<String> {
+        let (_, raw_ret) = Self::split_top_level_arrow(param_type)?;
+        let ret = Self::unwrap_promise_type(raw_ret).trim();
+        if ret.is_empty()
+            || matches!(
+                ret.to_lowercase().as_str(),
+                "void" | "never" | "any" | "unknown"
+            )
+        {
+            return None;
+        }
+        Some(ret.to_string())
+    }
+
+    fn infer_cb_return_from_body(body: &str, escaped_param: &str) -> Option<&'static str> {
+        if body.is_empty() {
+            return None;
+        }
+        if let Ok(arr_re) = Regex::new(&format!(
+            r"for\s*\([^)]*\bof\s+{}\s*\(|\b{}\s*\([^)]*\)\.(?:map|filter|forEach)\s*\(",
+            escaped_param, escaped_param
+        )) {
+            if arr_re.is_match(body) {
+                return Some("array");
+            }
+        }
+        if let Ok(str_re) = Regex::new(&format!(
+            r"\b{}\s*\([^)]*\)\.(?:length|trim|split|startsWith|endsWith|toLowerCase|toUpperCase)\b",
+            escaped_param
+        )) {
+            if str_re.is_match(body) {
+                return Some("string");
+            }
+        }
+        if let Ok(num_re) = Regex::new(&format!(
+            r"\b{}\s*\([^)]*\)\s*(?:[+\-*/]|===?\s*-?\d|[<>]=?\s*-?\d)",
+            escaped_param
+        )) {
+            if num_re.is_match(body) {
+                return Some("number");
+            }
+        }
+        if let Ok(bool_re) = Regex::new(&format!(
+            r"if\s*\(\s*!?\s*\b{}\s*\([^)]*\)\s*(?:\)|&&|\|\|)|\b{}\s*\([^)]*\)\s*\?",
+            escaped_param, escaped_param
+        )) {
+            if bool_re.is_match(body) {
+                return Some("boolean");
+            }
+        }
+        None
+    }
+
+    fn extract_returned_callable_from_type(return_type: Option<&str>) -> Vec<ParameterDefinition> {
+        let Some(rt) = return_type else {
+            return Vec::new();
+        };
+        let Some((lhs, _)) = Self::split_top_level_arrow(rt) else {
+            return Vec::new();
+        };
+        let trimmed = lhs.trim();
+        if trimmed.starts_with('(') && trimmed.ends_with(')') {
+            if let Some(inner) = Self::extract_balanced_parens(trimmed) {
+                if inner.len() + 2 == trimmed.len() {
+                    return Self::parse_parameters(&inner);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn enrich_returned_callable_from_type(
+        mut params: Vec<ParameterDefinition>,
+        return_type: Option<&str>,
+    ) -> Vec<ParameterDefinition> {
+        let fallback = Self::extract_returned_callable_from_type(return_type);
+        if params.is_empty() {
+            return fallback;
+        }
+        if params.len() == fallback.len() {
+            for (p, fb) in params.iter_mut().zip(fallback.iter()) {
+                if p.param_type == "any" && fb.param_type != "any" {
+                    p.param_type = fb.param_type.clone();
+                    if p.param_type == "number" && !p.constraints.contains(&"finite".to_string()) {
+                        p.constraints.push("finite".to_string());
+                    } else if p.param_type == "string" && !p.constraints.contains(&"non-empty".to_string()) {
+                        p.constraints.push("non-empty".to_string());
+                    }
+                    for c in &fb.constraints {
+                        if c.starts_with("cb_return:") && !p.constraints.contains(c) {
+                            p.constraints.push(c.clone());
+                        }
+                    }
+                }
+            }
+        }
+        params
+    }
+
+    fn extract_curried_arrow_body(
+        rhs: &str,
+        regex_consts: &BTreeMap<String, (String, String)>,
+    ) -> Option<(String, Vec<ParameterDefinition>)> {
+        let trimmed_async = rhs
+            .strip_prefix("async")
+            .filter(|s| s.starts_with(char::is_whitespace))
+            .map(|s| s.trim_start())
+            .unwrap_or(rhs);
+        let async_prefix_len = rhs.len() - trimmed_async.len();
+
+        let (inner_raw_params, after_params_offset) = if trimmed_async.starts_with('(') {
+            let raw = Self::extract_balanced_parens(trimmed_async)?;
+            (raw.clone(), async_prefix_len + raw.len() + 2)
+        } else {
+            let ident_re = Regex::new(r"^(\w+)").unwrap();
+            let cap = ident_re.captures(trimmed_async)?;
+            let ident = cap[1].to_string();
+            (ident, async_prefix_len + cap.get(0).unwrap().end())
+        };
+
+        let arrow_tail_re = Regex::new(r"^\s*(?::\s*[^=>{]+)?\s*=>\s*(\{)?").unwrap();
+        let tail_cap = arrow_tail_re.captures(&rhs[after_params_offset..])?;
+        let tail_end = after_params_offset + tail_cap.get(0).unwrap().end();
+        let has_inner_brace = tail_cap.get(1).is_some();
+
+        let mut inner_params = Self::parse_parameters(&inner_raw_params);
+        let (full_outer_body, inner_body) = if has_inner_brace {
+            let brace_idx = tail_end - 1;
+            let inner = Self::extract_braced_block(&rhs[brace_idx..]).unwrap_or_default();
+            let outer_end = (brace_idx + 1 + inner.len() + 1).min(rhs.len());
+            (rhs[..outer_end].to_string(), inner)
+        } else {
+            let inner = rhs[tail_end..].lines().next().unwrap_or("").to_string();
+            let outer_end = (tail_end + inner.len()).min(rhs.len());
+            (rhs[..outer_end].to_string(), inner)
+        };
+
+        Self::extract_branch_constraints_with_regex(&inner_body, &mut inner_params, regex_consts);
+        Some((full_outer_body, inner_params))
+    }
+
+    fn extract_returned_callable_params(
+        body: &str,
+        return_type: Option<&str>,
+        regex_consts: &BTreeMap<String, (String, String)>,
+    ) -> Vec<ParameterDefinition> {
+        if !body.is_empty() {
+            let ret_head_re = Regex::new(r"\breturn\s+(?:async\s+)?(?:\(|function(?:\s+\w+)?\s*\()").unwrap();
+            let arrow_tail_re = Regex::new(r"^\s*(?::\s*[^=>{]+)?\s*=>\s*(\{)?").unwrap();
+            let fn_tail_re = Regex::new(r"^\s*(?::\s*[^{]+)?\s*\{").unwrap();
+
+            for m in ret_head_re.find_iter(body) {
+                let open_paren = m.end() - 1;
+                let Some(raw_params) = Self::extract_balanced_parens(&body[open_paren..]) else {
+                    continue;
+                };
+                let after_close = open_paren + raw_params.len() + 2;
+                if after_close > body.len() {
+                    continue;
+                }
+                let matched_text = m.as_str();
+                let is_fn_kw = matched_text.contains("function");
+                let inner_body = if is_fn_kw {
+                    let Some(t_cap) = fn_tail_re.captures(&body[after_close..]) else {
+                        continue;
+                    };
+                    let brace_idx = after_close + t_cap.get(0).unwrap().end() - 1;
+                    Self::extract_braced_block(&body[brace_idx..]).unwrap_or_default()
+                } else {
+                    let Some(t_cap) = arrow_tail_re.captures(&body[after_close..]) else {
+                        continue;
+                    };
+                    let after_arrow = after_close + t_cap.get(0).unwrap().end();
+                    if t_cap.get(1).is_some() {
+                        Self::extract_braced_block(&body[after_arrow - 1..]).unwrap_or_default()
+                    } else {
+                        body[after_arrow..].lines().next().unwrap_or("").to_string()
+                    }
+                };
+                let mut inner_params = Self::parse_parameters(&raw_params);
+                Self::extract_branch_constraints_with_regex(&inner_body, &mut inner_params, regex_consts);
+                return Self::enrich_returned_callable_from_type(inner_params, return_type);
+            }
+        }
+        Self::extract_returned_callable_from_type(return_type)
+    }
+
+    fn extract_struct_samples(body: &str, escaped_param: &str) -> Vec<String> {
+        if body.is_empty() {
+            return Vec::new();
+        }
+        let unescape_lit = |s: &str| -> String {
+            s.replace("\\n", "\n").replace("\\t", "\t").replace("\\r", "\r")
+        };
+
+        let mut split_delims: Vec<String> = Vec::new();
+        if let Ok(re) = Regex::new(&format!(r#"\b{}\.split\s*\(\s*['"]([^'"]{{1,8}})['"]"#, escaped_param)) {
+            for cap in re.captures_iter(body) {
+                let tok = unescape_lit(&cap[1]);
+                if !split_delims.contains(&tok) {
+                    split_delims.push(tok);
+                }
+            }
+        }
+
+        let mut search_tokens: Vec<String> = Vec::new();
+        if let Ok(re) = Regex::new(&format!(
+            r#"\b{}\.(?:indexOf|lastIndexOf|includes)\s*\(\s*['"]([^'"]{{1,16}})['"]"#,
+            escaped_param
+        )) {
+            for cap in re.captures_iter(body) {
+                let tok = unescape_lit(&cap[1]);
+                if !search_tokens.contains(&tok) {
+                    search_tokens.push(tok);
+                }
+            }
+        }
+
+        let mut prefixes: Vec<String> = Vec::new();
+        if let Ok(re) = Regex::new(&format!(
+            r#"\b{}\.startsWith\s*\(\s*['"]([^'"]{{1,16}})['"]"#,
+            escaped_param
+        )) {
+            for cap in re.captures_iter(body) {
+                let tok = unescape_lit(&cap[1]);
+                if !prefixes.contains(&tok) {
+                    prefixes.push(tok);
+                }
+            }
+        }
+
+        let mut suffixes: Vec<String> = Vec::new();
+        if let Ok(re) = Regex::new(&format!(
+            r#"\b{}\.endsWith\s*\(\s*['"]([^'"]{{1,16}})['"]"#,
+            escaped_param
+        )) {
+            for cap in re.captures_iter(body) {
+                let tok = unescape_lit(&cap[1]);
+                if !suffixes.contains(&tok) {
+                    suffixes.push(tok);
+                }
+            }
+        }
+
+        let mut all_delims = split_delims.clone();
+        for t in &search_tokens {
+            if !all_delims.contains(t) {
+                all_delims.push(t.clone());
+            }
+        }
+
+        if all_delims.is_empty() && prefixes.is_empty() && suffixes.is_empty() {
+            return Vec::new();
+        }
+
+        let prefix = prefixes.first().map(|s| s.as_str()).unwrap_or("");
+        let suffix = suffixes.first().map(|s| s.as_str()).unwrap_or("");
+
+        let core1 = if all_delims.len() >= 2 {
+            format!("a{}1{}b{}2", all_delims[1], all_delims[0], all_delims[1])
+        } else if all_delims.len() == 1 {
+            format!("a{}b", all_delims[0])
+        } else {
+            "a".to_string()
+        };
+
+        let cap_len = |s: String| -> String {
+            if s.len() <= 64 {
+                return s;
+            }
+            let mut end = 64;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s[..end].to_string()
+        };
+
+        let mut out = Vec::new();
+        let s1 = cap_len(format!("{}{}{}", prefix, core1, suffix));
+        if !s1.is_empty() {
+            out.push(s1);
+        }
+
+        let s2_opt = if prefixes.len() >= 2 {
+            Some(format!("{}{}{}", prefixes[1], core1, suffix))
+        } else if suffixes.len() >= 2 {
+            Some(format!("{}{}{}", prefix, core1, suffixes[1]))
+        } else if all_delims.len() >= 3 {
+            Some(format!("{}a{}b{}", prefix, all_delims[2], suffix))
+        } else if all_delims.len() == 2 {
+            Some(format!("{}a{}b{}", prefix, all_delims[0], suffix))
+        } else {
+            None
+        };
+
+        if let Some(raw_s2) = s2_opt {
+            let s2 = cap_len(raw_s2);
+            if !s2.is_empty() && !out.contains(&s2) {
+                out.push(s2);
+            }
+        }
+
+        out
+    }
 }
 
 #[cfg(test)]
@@ -2067,6 +2547,7 @@ mod tests {
             &[TsClassMetadata {
                 class_name: "A".to_string(),
                 is_exported: true,
+                is_abstract: false,
                 implements: vec![],
                 private_constructor: false,
                 constructor_params: vec![],
@@ -2080,6 +2561,7 @@ mod tests {
                     is_async: false,
                     parameters: vec![],
                     return_type: Some("void".to_string()),
+                    returned_callable_params: vec![],
                     detected_side_effects: vec![],
                     metadata_keys: vec![],
                     throws: vec![],
@@ -2103,6 +2585,7 @@ mod tests {
             &[TsClassMetadata {
                 class_name: "A".to_string(),
                 is_exported: true,
+                is_abstract: false,
                 implements: vec![],
                 private_constructor: false,
                 constructor_params: vec![],
@@ -2116,6 +2599,7 @@ mod tests {
                     is_async: false,
                     parameters: vec![],
                     return_type: Some("void".to_string()),
+                    returned_callable_params: vec![],
                     detected_side_effects: vec![],
                     metadata_keys: vec![],
                     throws: vec![],
@@ -2403,5 +2887,205 @@ export class OrderProcessor {
         assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.find" && h.literal_args == vec![serde_json::json!("B")]));
         assert!(t.mock_call_hints.iter().any(|h| h.target == "logger.log" && h.unconditional));
         assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.fill" && h.mutate_arg_index == Some(0) && h.mutate_prop.as_deref() == Some("loaded")));
+    }
+
+    #[test]
+    fn test_stage1_constructor_return_inference_and_stage2_abstract_class() {
+        let code = r#"
+            export abstract class BaseService<T> extends EventBus implements Disposable {
+                public abstract execute(id: string): void;
+                public buildResult(code: number) {
+                    return new ResultBox(code);
+                }
+            }
+
+            export function createSession(userId: string) {
+                if (!userId) {
+                    throw new Error("missing");
+                }
+                return new SessionToken(userId);
+            }
+
+            export function explicitRet(): CustomType {
+                return new OtherType();
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/base.ts", code).unwrap();
+        let build_res = doc.targets.iter().find(|t| t.id == "BaseService.buildResult").unwrap();
+        assert!(build_res.signature.is_abstract);
+        assert!(build_res.signature.implements.contains(&"EventBus".to_string()));
+        assert!(build_res.signature.implements.contains(&"Disposable".to_string()));
+        assert_eq!(build_res.signature.return_type.as_deref(), Some("ResultBox"));
+
+        let create_sess = doc.targets.iter().find(|t| t.id == "createSession").unwrap();
+        assert!(!create_sess.signature.is_abstract);
+        assert_eq!(create_sess.signature.return_type.as_deref(), Some("SessionToken"));
+
+        let explicit = doc.targets.iter().find(|t| t.id == "explicitRet").unwrap();
+        assert_eq!(explicit.signature.return_type.as_deref(), Some("CustomType"));
+    }
+
+    #[test]
+    fn test_stage3b_delete_this_prop_writes() {
+        let code = r#"
+            export class SessionStore {
+                private entries: Record<string, string> = {};
+                private activeToken?: string;
+
+                public clear(key: string): void {
+                    delete this.entries[key];
+                    delete this.activeToken;
+                }
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/store.ts", code).unwrap();
+        let t = doc.targets.iter().find(|t| t.id == "SessionStore.clear").unwrap();
+        assert!(t.writes_props.contains(&"entries".to_string()));
+        assert!(t.writes_props.contains(&"activeToken".to_string()));
+    }
+
+    #[test]
+    fn test_stage4_curried_and_returned_callable_params() {
+        let code = r#"
+            export const csrf = (opts?: CsrfOptions) => async (c: Context, next: Next) => {
+                if (opts?.origin === 'strict') {
+                    // checked
+                }
+                if (c.req.method === 'POST') {
+                    return c.text('ok');
+                }
+                await next();
+            };
+
+            export function makeValidator(prefix: string) {
+                return async function(payload: Payload, strict: boolean) {
+                    if (payload.kind === 'admin' && strict) {
+                        return prefix;
+                    }
+                    return '';
+                };
+            }
+
+            export function getComparator(): (a: string, b: number) => boolean {
+                return externalCompare;
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/middleware.ts", code).unwrap();
+
+        let csrf_t = doc.targets.iter().find(|t| t.id == "csrf").unwrap();
+        assert_eq!(csrf_t.signature.parameters[0].name, "opts");
+        assert!(csrf_t.signature.parameters[0].constraints.contains(&"prop:origin".to_string()));
+        assert_eq!(csrf_t.signature.returned_callable_params.len(), 2);
+        assert_eq!(csrf_t.signature.returned_callable_params[0].name, "c");
+        assert_eq!(csrf_t.signature.returned_callable_params[0].param_type, "Context");
+        assert!(csrf_t.signature.returned_callable_params[0].constraints.contains(&"prop:req".to_string()));
+        assert_eq!(csrf_t.signature.returned_callable_params[1].name, "next");
+        assert_eq!(csrf_t.signature.returned_callable_params[1].param_type, "Next");
+
+        let val_t = doc.targets.iter().find(|t| t.id == "makeValidator").unwrap();
+        assert_eq!(val_t.signature.returned_callable_params.len(), 2);
+        assert_eq!(val_t.signature.returned_callable_params[0].name, "payload");
+        assert!(val_t.signature.returned_callable_params[0].constraints.contains(&"prop:kind".to_string()));
+        assert_eq!(val_t.signature.returned_callable_params[1].param_type, "boolean");
+
+        let cmp_t = doc.targets.iter().find(|t| t.id == "getComparator").unwrap();
+        assert_eq!(cmp_t.signature.returned_callable_params.len(), 2);
+        assert_eq!(cmp_t.signature.returned_callable_params[0].name, "a");
+        assert_eq!(cmp_t.signature.returned_callable_params[0].param_type, "string");
+        assert_eq!(cmp_t.signature.returned_callable_params[1].name, "b");
+        assert_eq!(cmp_t.signature.returned_callable_params[1].param_type, "number");
+    }
+
+    #[test]
+    fn test_stage5_cb_return_inference_from_type_and_body() {
+        let code = r#"
+            export function runTyped(
+                pred: (x: string) => boolean,
+                loader: (id: number) => Promise<User>,
+                noop: (x: string) => Promise<void>,
+                opaque: (x: string) => unknown
+            ): void {
+                if (pred('a')) {
+                    loader(1);
+                }
+                noop('b');
+                if (opaque('c').trim().length > 0) {
+                    return;
+                }
+            }
+
+            export function runUntyped(
+                check: any,
+                fmt: Function,
+                calc: unknown,
+                gen: any
+            ): void {
+                if (check(1)) {
+                    const s = fmt(2).toUpperCase();
+                    const n = calc(3) + 10;
+                    for (const item of gen(4)) {
+                        console.log(s, n, item);
+                    }
+                }
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/callbacks.ts", code).unwrap();
+
+        let typed_t = doc.targets.iter().find(|t| t.id == "runTyped").unwrap();
+        assert!(typed_t.signature.parameters[0].constraints.contains(&"cb_return:boolean".to_string()));
+        assert!(typed_t.signature.parameters[1].constraints.contains(&"cb_return:User".to_string()));
+        assert!(!typed_t.signature.parameters[2].constraints.iter().any(|c| c.starts_with("cb_return:")));
+        assert!(typed_t.signature.parameters[3].constraints.contains(&"cb_return:string".to_string()));
+
+        let untyped_t = doc.targets.iter().find(|t| t.id == "runUntyped").unwrap();
+        assert!(untyped_t.signature.parameters[0].constraints.contains(&"cb_return:boolean".to_string()));
+        assert!(untyped_t.signature.parameters[1].constraints.contains(&"cb_return:string".to_string()));
+        assert!(untyped_t.signature.parameters[2].constraints.contains(&"cb_return:number".to_string()));
+        assert!(untyped_t.signature.parameters[3].constraints.contains(&"cb_return:array".to_string()));
+    }
+
+    #[test]
+    fn test_stage6_structural_string_samples() {
+        let code = r#"
+            export function parseCookie(header: string): Record<string, string> {
+                const out: Record<string, string> = {};
+                if (!header.includes('=')) {
+                    return out;
+                }
+                for (const part of header.split(';')) {
+                    const [k, v] = part.split('=');
+                    out[k] = v;
+                }
+                return out;
+            }
+
+            export function splitPair(raw: string): string[] {
+                return raw.split(':');
+            }
+
+            export function parseBracedList(raw: string): string[] {
+                if (!raw.startsWith('{') || !raw.endsWith('}')) {
+                    return [];
+                }
+                return raw.split(',');
+            }
+
+            export function ignoreCustomMethod(item: any): void {
+                item.foo('bar');
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/strings.ts", code).unwrap();
+
+        let cookie_t = doc.targets.iter().find(|t| t.id == "parseCookie").unwrap();
+        assert!(cookie_t.signature.parameters[0].constraints.contains(&"struct_sample:a=1;b=2".to_string()));
+
+        let pair_t = doc.targets.iter().find(|t| t.id == "splitPair").unwrap();
+        assert!(pair_t.signature.parameters[0].constraints.contains(&"struct_sample:a:b".to_string()));
+
+        let braced_t = doc.targets.iter().find(|t| t.id == "parseBracedList").unwrap();
+        assert!(braced_t.signature.parameters[0].constraints.contains(&"struct_sample:{a,b}".to_string()));
+
+        let ignore_t = doc.targets.iter().find(|t| t.id == "ignoreCustomMethod").unwrap();
+        assert!(!ignore_t.signature.parameters[0].constraints.iter().any(|c| c.starts_with("struct_sample:") || c == "prop:foo"));
     }
 }

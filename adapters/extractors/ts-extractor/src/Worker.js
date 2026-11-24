@@ -74,69 +74,104 @@ class Worker {
     }
 
     let currentClass = null;
+    let currentClassIsAbstract = false;
+    let classEndIndex = -1;
     let constructorArgs = [];
 
     for (let i = 0; i < lines.length; i++) {
+      if (currentClass && classEndIndex !== -1 && lineOffsets[i] >= classEndIndex) {
+        currentClass = null;
+        currentClassIsAbstract = false;
+        constructorArgs = [];
+        classEndIndex = -1;
+      }
+
       const line = lines[i].trim();
 
       // Class match
-      const classMatch = line.match(/(?:export\s+)?class\s+(\w+)/);
+      const classMatch = line.match(/(?:export\s+(?:default\s+)?)?(abstract\s+)?class\s+(\w+)/);
       if (classMatch) {
-        currentClass = classMatch[1];
+        currentClass = classMatch[2];
+        currentClassIsAbstract = Boolean(classMatch[1]);
+        constructorArgs = [];
+        classEndIndex = this._findBlockEndIndex(source, lineOffsets[i]);
       }
 
       // Constructor parameter properties match
       const ctorMatch = line.match(/constructor\s*\(([^)]*)\)/);
       if (ctorMatch && currentClass) {
-        const rawParams = ctorMatch[1].split(',');
-        constructorArgs = [];
-        for (const raw of rawParams) {
-          const trimmed = raw.trim();
-          if (!trimmed) continue;
-          const clean = trimmed.replace(/@\w+(?:\([^)]*\))?\s*/g, '').replace(/^(?:(?:public|private|protected|readonly)\s+)+/, '');
-          const parts = clean.split(':');
-          const pName = parts[0].trim().replace(/\?$/, '');
-          const pType = parts[1] ? parts[1].split('=')[0].trim() : 'any';
-
-          constructorArgs.push({
-            name: pName,
-            param_type: pType,
-            constraints: pType === 'number' ? ['finite'] : (pType === 'string' ? ['non-empty'] : []),
-            default_value: null
-          });
-
-          if (!['string', 'number', 'boolean', 'any', 'unknown'].includes(pType)) {
-            dependencies[pType] = 'contract_sha256:discovered';
+        constructorArgs = this._parseParams(ctorMatch[1]);
+        for (const p of constructorArgs) {
+          if (!['string', 'number', 'boolean', 'any', 'unknown'].includes(p.param_type)) {
+            dependencies[p.param_type] = 'contract_sha256:discovered';
           }
         }
       }
 
       // Standalone function match (when outside class)
-      const fnMatch = !currentClass && (
-        line.match(/(?:export\s+(?:default\s+)?)?(?:async\s+)?function(?:\s+(\w+))?\s*\(([^)]*)\)\s*(?::\s*([^\{]+))?\s*\{/)
-        || line.match(/(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*(?::\s*([^=>\{]+))?\s*=>/)
+      const fnHeadMatch = !currentClass && line.match(
+        /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function(?:\s+(\w+))?\s*(?:<[^;{]+?>)?\s*\(/
       );
-      if (fnMatch) {
-        const fnName = fnMatch[1] || 'default';
-        if (!['if', 'for', 'while', 'switch', 'catch'].includes(fnName)) {
-          const rawParams = (fnMatch[2] !== undefined ? fnMatch[2] : (fnMatch[4] || '')).split(',');
-          const params = [];
-          for (const raw of rawParams) {
-            const trimmed = raw.trim();
-            if (!trimmed) continue;
-            const clean = trimmed.replace(/@\w+(?:\([^)]*\))?\s*/g, '').replace(/^(?:(?:public|private|protected|readonly)\s+)+/, '');
-            const parts = clean.split(':');
-            const pName = parts[0].trim().replace(/\?$/, '');
-            const pType = parts[1] ? parts[1].split('=')[0].trim() : 'any';
-            params.push({
-              name: pName,
-              param_type: pType,
-              constraints: pType === 'number' ? ['finite'] : (pType === 'string' ? ['non-empty'] : []),
-              default_value: null
-            });
+      let fnDeclData = null;
+      if (fnHeadMatch) {
+        const headStartInRaw = lines[i].indexOf(fnHeadMatch[0]);
+        const openParenOffset = lineOffsets[i] + headStartInRaw + fnHeadMatch[0].length - 1;
+        const rawParams = this._extractBalancedParen(source, openParenOffset);
+        if (rawParams !== null) {
+          const afterClose = openParenOffset + rawParams.length + 2;
+          const tailMatch = source.slice(afterClose).match(/^\s*(?::\s*([^{;]+?))?\s*(\{|;)/);
+          if (tailMatch && tailMatch[2] === '{') {
+            fnDeclData = {
+              name: fnHeadMatch[1] || 'default',
+              rawParams,
+              returnType: tailMatch[1] ? tailMatch[1].trim() : null,
+              braceOffset: afterClose + tailMatch[0].length - 1
+            };
           }
-          const returnType = fnMatch[3] ? fnMatch[3].trim() : (fnMatch[5] ? fnMatch[5].trim() : null);
-          const fnBody = this._extractBracedBody(source, lineOffsets[i]);
+        }
+      }
+      const arrowMatch = !currentClass && !fnHeadMatch && line.match(
+        /^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*(?::\s*([^=>\{]+))?\s*=>(\s*\{)?/
+      );
+
+      if (fnDeclData || arrowMatch) {
+        const fnName = (fnDeclData ? fnDeclData.name : arrowMatch[1]) || 'default';
+        if (!['if', 'for', 'while', 'switch', 'catch'].includes(fnName)) {
+          let rawParamsStr = '';
+          let returnType = null;
+          let fnBody = '';
+          let returnedCallableParams = [];
+
+          if (fnDeclData) {
+            rawParamsStr = fnDeclData.rawParams;
+            returnType = fnDeclData.returnType;
+            fnBody = this._extractBracedBody(source, fnDeclData.braceOffset);
+            returnedCallableParams = this._extractReturnedCallableParams(fnBody, returnType);
+          } else {
+            rawParamsStr = arrowMatch[2] !== undefined ? arrowMatch[2] : (arrowMatch[3] || '');
+            returnType = arrowMatch[4] ? arrowMatch[4].trim() : null;
+            const arrowIdxInLine = lines[i].indexOf('=>');
+            const arrowEndOffset = lineOffsets[i] + (arrowIdxInLine >= 0 ? arrowIdxInLine + 2 : lines[i].length);
+            if (arrowMatch[5]) {
+              fnBody = this._extractBracedBody(source, arrowEndOffset);
+              returnedCallableParams = this._extractReturnedCallableParams(fnBody, returnType);
+            } else {
+              const curried = this._extractCurriedArrowBody(source.slice(arrowEndOffset));
+              if (curried) {
+                fnBody = curried.fullOuterBody;
+                returnedCallableParams = this._enrichReturnedCallableFromType(curried.innerParams, returnType);
+              } else {
+                fnBody = source.slice(arrowEndOffset).split('\n')[0] || '';
+                returnedCallableParams = this._extractReturnedCallableFromType(returnType);
+              }
+            }
+          }
+
+          if (!returnType) {
+            returnType = this._inferNewReturnType(fnBody);
+          }
+          const params = this._parseParams(rawParamsStr);
+          this._extractParamConstraints(fnBody, params);
           const meta = this._extractBodyMetadata(fnBody, params, []);
           targets.push({
             id: fnName,
@@ -144,7 +179,9 @@ class Worker {
             signature: {
               constructor_args: [],
               parameters: params,
-              return_type: returnType
+              return_type: returnType,
+              is_abstract: false,
+              returned_callable_params: this._toIrParams(returnedCallableParams)
             },
             detected_side_effects: meta.sideEffects,
             relational_constraints: meta.relational_constraints,
@@ -160,30 +197,20 @@ class Worker {
       }
 
       // Method match
-      const methodMatch = line.match(/(?:public\s+|static\s+|async\s+)*(\w+)\s*\(([^)]*)\)\s*(?::\s*([^\{]+))?\s*\{/);
+      const methodMatch = line.match(/(?:public\s+|static\s+|async\s+|override\s+)*(\w+)\s*(?:<[^>]+>)?\s*\(([^)]*)\)\s*(?::\s*([^\{]+))?\s*\{/);
       if (methodMatch && currentClass) {
         const methodName = methodMatch[1];
         if (!['if', 'for', 'while', 'switch', 'catch', 'constructor'].includes(methodName) && !methodName.startsWith('_')) {
           const isStatic = line.includes('static ');
-          const rawParams = methodMatch[2].split(',');
-          const params = [];
-          for (const raw of rawParams) {
-            const trimmed = raw.trim();
-            if (!trimmed) continue;
-            const clean = trimmed.replace(/@\w+(?:\([^)]*\))?\s*/g, '').replace(/^(?:(?:public|private|protected|readonly)\s+)+/, '');
-            const parts = clean.split(':');
-            const pName = parts[0].trim().replace(/\?$/, '');
-            const pType = parts[1] ? parts[1].split('=')[0].trim() : 'any';
-            params.push({
-              name: pName,
-              param_type: pType,
-              constraints: pType === 'number' ? ['finite'] : (pType === 'string' ? ['non-empty'] : []),
-              default_value: null
-            });
-          }
+          const params = this._parseParams(methodMatch[2]);
 
-          const returnType = methodMatch[3] ? methodMatch[3].trim() : null;
+          let returnType = methodMatch[3] ? methodMatch[3].trim() : null;
           const methodBody = this._extractBracedBody(source, lineOffsets[i]);
+          if (!returnType) {
+            returnType = this._inferNewReturnType(methodBody);
+          }
+          const returnedCallableParams = this._extractReturnedCallableParams(methodBody, returnType);
+          this._extractParamConstraints(methodBody, params);
           const meta = this._extractBodyMetadata(methodBody, params, constructorArgs);
 
           targets.push({
@@ -192,7 +219,9 @@ class Worker {
             signature: {
               constructor_args: constructorArgs,
               parameters: params,
-              return_type: returnType
+              return_type: returnType,
+              is_abstract: currentClassIsAbstract,
+              returned_callable_params: this._toIrParams(returnedCallableParams)
             },
             detected_side_effects: meta.sideEffects,
             relational_constraints: meta.relational_constraints,
@@ -402,6 +431,14 @@ class Worker {
         if (writes_props.length >= 8) break;
       }
     }
+    const delRe = /\bdelete\s+this\.([A-Za-z_][A-Za-z0-9_]*)/g;
+    while ((m = delRe.exec(body)) !== null) {
+      const prop = m[1];
+      if (!excludedDeps.has(prop) && !writes_props.includes(prop)) {
+        writes_props.push(prop);
+        if (writes_props.length >= 8) break;
+      }
+    }
 
     const reads_props = [];
     const readRe = /this\.([A-Za-z_][A-Za-z0-9_]*)/g;
@@ -482,6 +519,387 @@ class Worker {
       }
     }
     return clauses >= 2 ? norm : null;
+  }
+
+  _findBlockEndIndex(source, fromIndex) {
+    const openIdx = source.indexOf('{', fromIndex);
+    if (openIdx === -1) return -1;
+    let depth = 0;
+    for (let i = openIdx; i < source.length; i++) {
+      const ch = source[i];
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return source.length;
+  }
+
+  _splitTopLevelCommas(s) {
+    const parts = [];
+    let depthAngle = 0, depthParen = 0, depthBrace = 0, depthBracket = 0;
+    let inSq = false, inDq = false, prevBs = false;
+    let start = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (prevBs) { prevBs = false; continue; }
+      if ((inSq || inDq) && ch === '\\') { prevBs = true; continue; }
+      if (!inDq && ch === "'") inSq = !inSq;
+      else if (!inSq && ch === '"') inDq = !inDq;
+      else if (!inSq && !inDq) {
+        if (ch === '<') depthAngle++;
+        else if (ch === '>' && (i === 0 || s[i - 1] !== '=')) depthAngle = Math.max(0, depthAngle - 1);
+        else if (ch === '(') depthParen++;
+        else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+        else if (ch === '{') depthBrace++;
+        else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+        else if (ch === '[') depthBracket++;
+        else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+        else if (ch === ',' && depthAngle === 0 && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+          parts.push(s.slice(start, i));
+          start = i + 1;
+        }
+      }
+    }
+    if (start <= s.length) parts.push(s.slice(start));
+    return parts;
+  }
+
+  _splitFirstTopLevel(s, target) {
+    let depthAngle = 0, depthParen = 0, depthBrace = 0, depthBracket = 0;
+    let inSq = false, inDq = false, prevBs = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (prevBs) { prevBs = false; continue; }
+      if ((inSq || inDq) && ch === '\\') { prevBs = true; continue; }
+      if (!inDq && ch === "'") inSq = !inSq;
+      else if (!inSq && ch === '"') inDq = !inDq;
+      else if (!inSq && !inDq) {
+        if (ch === target && depthAngle === 0 && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+          if (target === '=' && s[i + 1] === '>') { i++; continue; }
+          return [s.slice(0, i), s.slice(i + 1)];
+        }
+        if (ch === '<') depthAngle++;
+        else if (ch === '>' && (i === 0 || s[i - 1] !== '=')) depthAngle = Math.max(0, depthAngle - 1);
+        else if (ch === '(') depthParen++;
+        else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+        else if (ch === '{') depthBrace++;
+        else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+        else if (ch === '[') depthBracket++;
+        else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+      }
+    }
+    return null;
+  }
+
+  _splitTopLevelArrow(s) {
+    let depthAngle = 0, depthParen = 0, depthBrace = 0, depthBracket = 0;
+    let inSq = false, inDq = false, prevBs = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (prevBs) { prevBs = false; continue; }
+      if ((inSq || inDq) && ch === '\\') { prevBs = true; continue; }
+      if (!inDq && ch === "'") inSq = !inSq;
+      else if (!inSq && ch === '"') inDq = !inDq;
+      else if (!inSq && !inDq) {
+        if (ch === '=' && s[i + 1] === '>' && depthAngle === 0 && depthParen === 0 && depthBrace === 0 && depthBracket === 0) {
+          return [s.slice(0, i), s.slice(i + 2)];
+        }
+        if (ch === '<') depthAngle++;
+        else if (ch === '>' && (i === 0 || s[i - 1] !== '=')) depthAngle = Math.max(0, depthAngle - 1);
+        else if (ch === '(') depthParen++;
+        else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+        else if (ch === '{') depthBrace++;
+        else if (ch === '}') depthBrace = Math.max(0, depthBrace - 1);
+        else if (ch === '[') depthBracket++;
+        else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+      }
+    }
+    return null;
+  }
+
+  _unwrapPromiseType(t) {
+    const trimmed = t.trim();
+    if (!trimmed.startsWith('Promise<')) return trimmed;
+    let depth = 1;
+    for (let i = 8; i < trimmed.length; i++) {
+      if (trimmed[i] === '<') depth++;
+      else if (trimmed[i] === '>') {
+        depth--;
+        if (depth === 0) {
+          return i === trimmed.length - 1 ? trimmed.slice(8, i).trim() : trimmed;
+        }
+      }
+    }
+    return trimmed;
+  }
+
+  _extractCbReturnFromType(paramType) {
+    const arrow = this._splitTopLevelArrow(paramType);
+    if (!arrow) return null;
+    const ret = this._unwrapPromiseType(arrow[1]).trim();
+    if (!ret || ['void', 'never', 'any', 'unknown'].includes(ret.toLowerCase())) return null;
+    return ret;
+  }
+
+  _parseParams(rawParamsStr) {
+    const params = [];
+    const cleaned = (rawParamsStr || '').replace(/@\w+(?:\([^)]*\))?\s*/g, '');
+    for (const raw of this._splitTopLevelCommas(cleaned)) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const withoutMod = trimmed.replace(/^(?:(?:public|private|protected|readonly)\s+)+/, '').replace(/^\.\.\./, '').trim();
+      const isVariadic = trimmed.replace(/^(?:(?:public|private|protected|readonly)\s+)+/, '').startsWith('...');
+      const colonSplit = this._splitFirstTopLevel(withoutMod, ':');
+      const leftOfColon = colonSplit ? colonSplit[0].trim() : withoutMod;
+      const typeAndDef = colonSplit ? colonSplit[1].trim() : null;
+      const namePart = leftOfColon.split('=')[0].trim();
+      const isOptional = namePart.endsWith('?') || this._splitFirstTopLevel(withoutMod, '=') !== null;
+      const pName = namePart.replace(/\?$/, '').trim();
+      let pType = 'any';
+      if (typeAndDef !== null) {
+        const eqSplit = this._splitFirstTopLevel(typeAndDef, '=');
+        pType = (eqSplit ? eqSplit[0] : typeAndDef).trim() || 'any';
+      }
+      const constraints = [];
+      if (isVariadic) constraints.push('variadic');
+      if (pType === 'number') constraints.push('finite');
+      else if (pType === 'string' && !isOptional) constraints.push('non-empty');
+      const cbRet = this._extractCbReturnFromType(pType);
+      if (cbRet) constraints.push(`cb_return:${cbRet}`);
+      params.push({ name: pName, param_type: pType, constraints, default_value: null });
+    }
+    return params;
+  }
+
+  _toIrParams(params) {
+    return (params || []).map(p => ({
+      name: p.name,
+      type: p.param_type,
+      constraints: p.constraints,
+      default_value: p.default_value
+    }));
+  }
+
+  _inferNewReturnType(body) {
+    if (!body) return null;
+    const m = body.match(/\breturn\s+new\s+([A-Z][A-Za-z0-9_]*)\s*\(/);
+    return m ? m[1] : null;
+  }
+
+  _extractReturnedCallableFromType(returnType) {
+    if (!returnType) return [];
+    const arrow = this._splitTopLevelArrow(returnType);
+    if (!arrow) return [];
+    const lhs = arrow[0].trim();
+    if (lhs.startsWith('(') && lhs.endsWith(')')) {
+      const inner = this._extractBalancedParen(lhs, 0);
+      if (inner !== null && inner.length + 2 === lhs.length) {
+        return this._parseParams(inner);
+      }
+    }
+    return [];
+  }
+
+  _enrichReturnedCallableFromType(params, returnType) {
+    const fb = this._extractReturnedCallableFromType(returnType);
+    if (!params.length) return fb;
+    if (params.length === fb.length) {
+      for (let i = 0; i < params.length; i++) {
+        if (params[i].param_type === 'any' && fb[i].param_type !== 'any') {
+          params[i].param_type = fb[i].param_type;
+          if (params[i].param_type === 'number' && !params[i].constraints.includes('finite')) {
+            params[i].constraints.push('finite');
+          } else if (params[i].param_type === 'string' && !params[i].constraints.includes('non-empty')) {
+            params[i].constraints.push('non-empty');
+          }
+          for (const c of fb[i].constraints) {
+            if (c.startsWith('cb_return:') && !params[i].constraints.includes(c)) {
+              params[i].constraints.push(c);
+            }
+          }
+        }
+      }
+    }
+    return params;
+  }
+
+  _extractCurriedArrowBody(rhsRaw) {
+    const wsLen = rhsRaw.length - rhsRaw.trimStart().length;
+    const rhs = rhsRaw.slice(wsLen);
+    const asyncMatch = rhs.match(/^async\s+/);
+    const afterAsync = asyncMatch ? rhs.slice(asyncMatch[0].length) : rhs;
+    let innerRawParams = '';
+    let afterParamsOffset = 0;
+    if (afterAsync.startsWith('(')) {
+      const raw = this._extractBalancedParen(afterAsync, 0);
+      if (raw === null) return null;
+      innerRawParams = raw;
+      afterParamsOffset = (asyncMatch ? asyncMatch[0].length : 0) + raw.length + 2;
+    } else {
+      const idMatch = afterAsync.match(/^(\w+)/);
+      if (!idMatch) return null;
+      innerRawParams = idMatch[1];
+      afterParamsOffset = (asyncMatch ? asyncMatch[0].length : 0) + idMatch[0].length;
+    }
+    const tailMatch = rhs.slice(afterParamsOffset).match(/^\s*(?::\s*[^=>{]+)?\s*=>\s*(\{)?/);
+    if (!tailMatch) return null;
+    const tailEnd = afterParamsOffset + tailMatch[0].length;
+    const innerParams = this._parseParams(innerRawParams);
+    let innerBody = '';
+    let fullOuterBody = '';
+    if (tailMatch[1]) {
+      const braceIdx = tailEnd - 1;
+      innerBody = this._extractBracedBody(rhs, braceIdx);
+      const outerEnd = Math.min(rhs.length, braceIdx + 1 + innerBody.length + 1);
+      fullOuterBody = rhs.slice(0, outerEnd);
+    } else {
+      innerBody = rhs.slice(tailEnd).split('\n')[0] || '';
+      fullOuterBody = rhs.slice(0, tailEnd + innerBody.length);
+    }
+    this._extractParamConstraints(innerBody, innerParams);
+    return { fullOuterBody, innerParams };
+  }
+
+  _extractReturnedCallableParams(body, returnType) {
+    if (body) {
+      const retHeadRe = /\breturn\s+(?:async\s+)?(?:\(|function(?:\s+\w+)?\s*\()/g;
+      let m;
+      while ((m = retHeadRe.exec(body)) !== null) {
+        const openParen = m.index + m[0].length - 1;
+        const rawParams = this._extractBalancedParen(body, openParen);
+        if (rawParams === null) continue;
+        const afterClose = openParen + rawParams.length + 2;
+        const isFnKw = m[0].includes('function');
+        let innerBody = '';
+        if (isFnKw) {
+          const tMatch = body.slice(afterClose).match(/^\s*(?::\s*[^{]+)?\s*\{/);
+          if (!tMatch) continue;
+          innerBody = this._extractBracedBody(body, afterClose + tMatch[0].length - 1);
+        } else {
+          const tMatch = body.slice(afterClose).match(/^\s*(?::\s*[^=>{]+)?\s*=>\s*(\{)?/);
+          if (!tMatch) continue;
+          const afterArrow = afterClose + tMatch[0].length;
+          innerBody = tMatch[1]
+            ? this._extractBracedBody(body, afterArrow - 1)
+            : (body.slice(afterArrow).split('\n')[0] || '');
+        }
+        const innerParams = this._parseParams(rawParams);
+        this._extractParamConstraints(innerBody, innerParams);
+        return this._enrichReturnedCallableFromType(innerParams, returnType);
+      }
+    }
+    return this._extractReturnedCallableFromType(returnType);
+  }
+
+  _extractParamConstraints(body, params) {
+    if (!body || !params || !params.length) return;
+    const builtinProps = new Set([
+      'length', 'map', 'filter', 'forEach', 'push', 'pop', 'slice', 'splice',
+      'reduce', 'find', 'some', 'every', 'includes', 'indexOf', 'lastIndexOf',
+      'join', 'concat', 'flatMap', 'toString', 'valueOf', 'hasOwnProperty',
+      'constructor', 'trim', 'startsWith', 'endsWith', 'replace', 'split',
+      'toLowerCase', 'toUpperCase', 'charCodeAt', 'charAt', 'codePointAt',
+      'substring', 'substr', 'repeat', 'match', 'search', 'padStart', 'padEnd',
+      'at', 'exec', 'test', 'call', 'apply', 'bind', 'get', 'set', 'has', 'delete',
+      'keys', 'values', 'entries', 'size'
+    ]);
+    for (const p of params) {
+      if (!p.name || p.name.includes(' ')) continue;
+      const esc = p.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const ptLower = (p.param_type || '').toLowerCase();
+
+      if (!['string', 'number', 'boolean'].includes(ptLower)) {
+        const propRe = new RegExp(`\\b${esc}\\??\\.([A-Za-z_][A-Za-z0-9_]*)`, 'g');
+        let pm;
+        let propCount = 0;
+        while ((pm = propRe.exec(body)) !== null) {
+          const rest = body.slice(pm.index + pm[0].length).trimStart();
+          if (rest.startsWith('(')) continue;
+          const field = pm[1];
+          if (builtinProps.has(field)) continue;
+          const c = `prop:${field}`;
+          if (!p.constraints.includes(c)) {
+            p.constraints.push(c);
+            if (++propCount >= 8) break;
+          }
+        }
+      }
+
+      const isCallable = ['any', 'unknown', 'function'].includes(ptLower)
+        || (p.param_type || '').includes('=>')
+        || ptLower.includes('callback') || ptLower.includes('callable')
+        || ptLower.includes('predicate') || ptLower.includes('handler');
+      if (isCallable && !p.constraints.some(c => c.startsWith('cb_return:'))) {
+        const inferred = this._inferCbReturnFromBody(body, esc);
+        if (inferred) p.constraints.push(`cb_return:${inferred}`);
+      }
+
+      if (ptLower.includes('string') || ptLower === 'any' || ptLower === 'unknown') {
+        for (const s of this._extractStructSamples(body, esc)) {
+          const c = `struct_sample:${s}`;
+          if (!p.constraints.includes(c)) p.constraints.push(c);
+        }
+      }
+    }
+  }
+
+  _inferCbReturnFromBody(body, esc) {
+    if (new RegExp(`for\\s*\\([^)]*\\bof\\s+${esc}\\s*\\(|\\b${esc}\\s*\\([^)]*\\)\\.(?:map|filter|forEach)\\s*\\(`).test(body)) {
+      return 'array';
+    }
+    if (new RegExp(`\\b${esc}\\s*\\([^)]*\\)\\.(?:length|trim|split|startsWith|endsWith|toLowerCase|toUpperCase)\\b`).test(body)) {
+      return 'string';
+    }
+    if (new RegExp(`\\b${esc}\\s*\\([^)]*\\)\\s*(?:[+\\-*/]|===?\\s*-?\\d|[<>]=?\\s*-?\\d)`).test(body)) {
+      return 'number';
+    }
+    if (new RegExp(`if\\s*\\(\\s*!?\\s*\\b${esc}\\s*\\([^)]*\\)\\s*(?:\\)|&&|\\|\\|)|\\b${esc}\\s*\\([^)]*\\)\\s*\\?`).test(body)) {
+      return 'boolean';
+    }
+    return null;
+  }
+
+  _extractStructSamples(body, esc) {
+    const unesc = s => s.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r');
+    const collect = (re) => {
+      const arr = [];
+      let m;
+      while ((m = re.exec(body)) !== null) {
+        const tok = unesc(m[1]);
+        if (!arr.includes(tok)) arr.push(tok);
+      }
+      return arr;
+    };
+    const splitDelims = collect(new RegExp(`\\b${esc}\\.split\\s*\\(\\s*['"]([^'"]{1,8})['"]`, 'g'));
+    const searchTokens = collect(new RegExp(`\\b${esc}\\.(?:indexOf|lastIndexOf|includes)\\s*\\(\\s*['"]([^'"]{1,16})['"]`, 'g'));
+    const prefixes = collect(new RegExp(`\\b${esc}\\.startsWith\\s*\\(\\s*['"]([^'"]{1,16})['"]`, 'g'));
+    const suffixes = collect(new RegExp(`\\b${esc}\\.endsWith\\s*\\(\\s*['"]([^'"]{1,16})['"]`, 'g'));
+
+    const allDelims = [...splitDelims];
+    for (const t of searchTokens) {
+      if (!allDelims.includes(t)) allDelims.push(t);
+    }
+    if (!allDelims.length && !prefixes.length && !suffixes.length) return [];
+    const prefix = prefixes[0] || '';
+    const suffix = suffixes[0] || '';
+    const core1 = allDelims.length >= 2
+      ? `a${allDelims[1]}1${allDelims[0]}b${allDelims[1]}2`
+      : (allDelims.length === 1 ? `a${allDelims[0]}b` : 'a');
+    const out = [];
+    const s1 = `${prefix}${core1}${suffix}`.slice(0, 64);
+    if (s1) out.push(s1);
+    let s2 = null;
+    if (prefixes.length >= 2) s2 = `${prefixes[1]}${core1}${suffix}`;
+    else if (suffixes.length >= 2) s2 = `${prefix}${core1}${suffixes[1]}`;
+    else if (allDelims.length >= 3) s2 = `${prefix}a${allDelims[2]}b${suffix}`;
+    else if (allDelims.length === 2) s2 = `${prefix}a${allDelims[0]}b${suffix}`;
+    if (s2) {
+      s2 = s2.slice(0, 64);
+      if (s2 && !out.includes(s2)) out.push(s2);
+    }
+    return out;
   }
 }
 

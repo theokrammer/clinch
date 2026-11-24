@@ -118,4 +118,106 @@ assert(ht.relational_constraints.includes('compound:(a > 0&&b > 0)||c > 10'));
 assert(ht.mock_call_hints.some(h => h.target === 'repo.find' && JSON.stringify(h.literal_args) === '["A"]'));
 assert(ht.mock_call_hints.some(h => h.target === 'logger.log' && h.unconditional === true));
 
+// Test 5: Stage 1 (return new), Stage 2 (abstract class), Stage 3b (delete this.prop)
+const stage123Ts = `
+export abstract class AbstractRepo {
+  private cache: Record<string, string> = {};
+  public buildItem(name: string) {
+    delete this.cache[name];
+    return new ItemRecord(name);
+  }
+}
+
+export function makeToken(id: string) {
+  return new TokenValue(id);
+}
+`;
+const s123Res = worker.handleRequest({
+  jsonrpc: '2.0',
+  id: 5,
+  method: 'extract_file',
+  params: { file_path: 'src/repo.ts', source_content: stage123Ts }
+});
+const buildItemT = s123Res.result.targets.find(t => t.id === 'AbstractRepo.buildItem');
+assert.strictEqual(buildItemT.signature.is_abstract, true);
+assert.strictEqual(buildItemT.signature.return_type, 'ItemRecord');
+assert(buildItemT.writes_props.includes('cache'));
+
+const makeTokenT = s123Res.result.targets.find(t => t.id === 'makeToken');
+assert.strictEqual(makeTokenT.signature.is_abstract, false);
+assert.strictEqual(makeTokenT.signature.return_type, 'TokenValue');
+
+// Test 6: Stage 4 (curried & returned callable params), Stage 5 (cb_return), Stage 6 (struct_sample)
+const stage456Ts = `
+export const csrf = (opts?: CsrfOpts) => async (c: Context, next: Next) => {
+  if (opts?.strict) {
+    return c.req.method;
+  }
+  await next();
+};
+
+export function makeChecker(): (a: string, b: number) => boolean {
+  return externalChecker;
+}
+
+export function runCallbacks(
+  pred: (s: string) => boolean,
+  fetchUser: (id: number) => Promise<User>,
+  noop: (x: string) => Promise<void>,
+  fmt: any,
+  calc: unknown,
+  iter: any
+): void {
+  if (pred('x')) {
+    fetchUser(1);
+    noop('y');
+    const a = fmt(1).trim();
+    const b = calc(2) + 5;
+    for (const v of iter(3)) {
+      console.log(a, b, v);
+    }
+  }
+}
+
+export function parseStructured(header: string, braced: string): void {
+  if (header.includes('=')) {
+    header.split(';');
+  }
+  if (braced.startsWith('{') && braced.endsWith('}')) {
+    braced.split(',');
+  }
+}
+`;
+const s456Res = worker.handleRequest({
+  jsonrpc: '2.0',
+  id: 6,
+  method: 'extract_file',
+  params: { file_path: 'src/hof.ts', source_content: stage456Ts }
+});
+
+const csrfT = s456Res.result.targets.find(t => t.id === 'csrf');
+assert(csrfT.signature.parameters[0].constraints.includes('prop:strict'));
+assert.strictEqual(csrfT.signature.returned_callable_params.length, 2);
+assert.strictEqual(csrfT.signature.returned_callable_params[0].name, 'c');
+assert.strictEqual(csrfT.signature.returned_callable_params[0].type, 'Context');
+assert(csrfT.signature.returned_callable_params[0].constraints.includes('prop:req'));
+assert.strictEqual(csrfT.signature.returned_callable_params[1].name, 'next');
+
+const checkerT = s456Res.result.targets.find(t => t.id === 'makeChecker');
+assert.strictEqual(checkerT.signature.returned_callable_params.length, 2);
+assert.strictEqual(checkerT.signature.returned_callable_params[0].type, 'string');
+assert.strictEqual(checkerT.signature.returned_callable_params[1].type, 'number');
+
+const cbT = s456Res.result.targets.find(t => t.id === 'runCallbacks');
+assert(cbT.signature.parameters[0].constraints.includes('cb_return:boolean'));
+assert(cbT.signature.parameters[1].constraints.includes('cb_return:User'));
+assert(!cbT.signature.parameters[2].constraints.some(c => c.startsWith('cb_return:')));
+assert(cbT.signature.parameters[3].constraints.includes('cb_return:string'));
+assert(cbT.signature.parameters[4].constraints.includes('cb_return:number'));
+assert(cbT.signature.parameters[5].constraints.includes('cb_return:array'));
+
+const structT = s456Res.result.targets.find(t => t.id === 'parseStructured');
+assert(structT.signature.parameters[0].constraints.includes('struct_sample:a=1;b=2'));
+assert(structT.signature.parameters[1].constraints.includes('struct_sample:{a,b}'));
+
 console.log('All ts-extractor worker tests passed!');

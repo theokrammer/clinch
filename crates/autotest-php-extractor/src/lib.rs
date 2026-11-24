@@ -19,6 +19,7 @@ pub enum ExtractorError {
 pub struct PhpClassMetadata {
     pub namespace: String,
     pub class_name: String,
+    pub is_abstract: bool,
     pub implements: Vec<String>,
     pub private_constructor: bool,
     pub constructor_params: Vec<ParameterDefinition>,
@@ -35,6 +36,7 @@ pub struct PhpMethodMetadata {
     pub is_public: bool,
     pub parameters: Vec<ParameterDefinition>,
     pub return_type: Option<String>,
+    pub returned_callable_params: Vec<ParameterDefinition>,
     pub detected_side_effects: Vec<DetectedSideEffect>,
     pub throws: Vec<String>,
     pub relational_constraints: Vec<String>,
@@ -97,6 +99,8 @@ impl PhpExtractor {
                         static_factories: class.static_factories.clone(),
                         implements: class.implements.clone(),
                         private_constructor: class.private_constructor,
+                        is_abstract: class.is_abstract,
+                        returned_callable_params: method.returned_callable_params.clone(),
                     },
                     detected_side_effects: method.detected_side_effects.clone(),
                     metadata_keys: Vec::new(),
@@ -142,6 +146,8 @@ impl PhpExtractor {
                     static_factories: Vec::new(),
                     implements: Vec::new(),
                     private_constructor: false,
+                    is_abstract: false,
+                    returned_callable_params: method.returned_callable_params.clone(),
                 },
                 detected_side_effects: method.detected_side_effects.clone(),
                 metadata_keys: Vec::new(),
@@ -692,6 +698,37 @@ impl PhpExtractor {
                         }
                     }
                 }
+
+                // Stage 6: Delimiter/affix structural string tokens
+                for sample in Self::extract_structural_string_samples(scope, &escaped) {
+                    let tag = format!("struct_sample:{}", sample);
+                    if !constraints.contains(&tag) {
+                        constraints.push(tag);
+                    }
+                }
+            }
+
+            // Stage 5: Typed callback return inference
+            if Self::is_callable_like_type(&ptype) || Self::is_mixed_or_any_type(&ptype) {
+                if let Some(doc) = docblock {
+                    if let Ok(cb_doc_re) = Regex::new(&format!(
+                        r"@(?:psalm-|phpstan-)?param\s+(?:[^\s\n]*\|)*\??\(?(?:callable|Closure|\\Closure)\s*\([^)\n]*\)\s*:\s*([^\s|)]+)\)?(?:\|[^\s\n]+)*\s+\${}\b",
+                        escaped
+                    )) {
+                        if let Some(cb_cap) = cb_doc_re.captures(doc) {
+                            let resolved_ret = Self::resolve_php_type(cb_cap[1].trim(), namespace, use_map);
+                            let tag = format!("cb_return:{}", resolved_ret);
+                            if !constraints.contains(&tag) {
+                                constraints.push(tag);
+                            }
+                        }
+                    }
+                }
+                if !scope.is_empty() && !constraints.iter().any(|c| c.starts_with("cb_return:")) {
+                    if let Some(inferred) = Self::infer_callback_return_from_body(scope, &escaped) {
+                        constraints.push(format!("cb_return:{}", inferred));
+                    }
+                }
             }
 
             // 4. Inter-procedural call forwarding: `->callee(..., $param, ...)` / `Cls::callee(..., $param, ...)` / `new self(..., $param, ...)`
@@ -769,6 +806,383 @@ impl PhpExtractor {
         params
     }
 
+    fn is_callable_like_type(ptype: &str) -> bool {
+        ptype.split('|').any(|part| {
+            let base = part.trim().trim_start_matches('?').trim_start_matches('\\');
+            let lower = base.to_ascii_lowercase();
+            lower == "callable"
+                || lower == "closure"
+                || lower.starts_with("callable(")
+                || lower.starts_with("closure(")
+        })
+    }
+
+    fn is_mixed_or_any_type(ptype: &str) -> bool {
+        ptype.split('|').any(|part| {
+            let lower = part.trim().trim_start_matches('?').to_ascii_lowercase();
+            lower == "mixed" || lower == "any"
+        })
+    }
+
+    fn infer_callback_return_from_body(scope: &str, escaped_param: &str) -> Option<&'static str> {
+        let bool_if = Regex::new(&format!(r"\bif\s*\(\s*!?\s*\${}\s*\(", escaped_param))
+            .map(|r| r.is_match(scope))
+            .unwrap_or(false);
+        let bool_tern = Regex::new(&format!(r"\${}\s*\([^)]*\)\s*\?(?:[^?]|$)", escaped_param))
+            .map(|r| r.is_match(scope))
+            .unwrap_or(false);
+        if bool_if || bool_tern {
+            return Some("bool");
+        }
+        let is_str = Regex::new(&format!(
+            r"(?:strlen|mb_strlen|trim|strtolower|strtoupper|explode)\s*\(\s*\${}\s*\(",
+            escaped_param
+        ))
+        .map(|r| r.is_match(scope))
+        .unwrap_or(false);
+        if is_str {
+            return Some("string");
+        }
+        let is_arr = Regex::new(&format!(
+            r"(?:foreach\s*\(\s*|count\s*\(\s*)\${}\s*\(",
+            escaped_param
+        ))
+        .map(|r| r.is_match(scope))
+        .unwrap_or(false);
+        if is_arr {
+            return Some("array");
+        }
+        None
+    }
+
+    fn extract_structural_string_samples(scope: &str, escaped_param: &str) -> Vec<String> {
+        let mut explode_delims: Vec<String> = Vec::new();
+        let mut contains_tokens: Vec<String> = Vec::new();
+        let mut prefixes: Vec<String> = Vec::new();
+        let mut suffixes: Vec<String> = Vec::new();
+
+        let push_unique = |vec: &mut Vec<String>, val: String| {
+            if !val.is_empty() && !vec.contains(&val) {
+                vec.push(val);
+            }
+        };
+
+        if let Ok(re) = Regex::new(&format!(
+            r#"explode\s*\(\s*(?:'([^']{{1,8}})'|"([^"]{{1,8}})")\s*,\s*\$(?:this->)?{}\b"#,
+            escaped_param
+        )) {
+            for cap in re.captures_iter(scope) {
+                if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+                    push_unique(&mut explode_delims, m.as_str().to_string());
+                }
+            }
+        }
+        if let Ok(re) = Regex::new(&format!(
+            r#"(?:str_contains|strpos|stripos|strstr)\s*\(\s*\$(?:this->)?{}\b\s*,\s*(?:'([^']{{1,16}})'|"([^"]{{1,16}})")"#,
+            escaped_param
+        )) {
+            for cap in re.captures_iter(scope) {
+                if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+                    push_unique(&mut contains_tokens, m.as_str().to_string());
+                }
+            }
+        }
+        if let Ok(re) = Regex::new(&format!(
+            r#"str_starts_with\s*\(\s*\$(?:this->)?{}\b\s*,\s*(?:'([^']{{1,16}})'|"([^"]{{1,16}})")"#,
+            escaped_param
+        )) {
+            for cap in re.captures_iter(scope) {
+                if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+                    push_unique(&mut prefixes, m.as_str().to_string());
+                }
+            }
+        }
+        if let Ok(re) = Regex::new(&format!(
+            r#"str_ends_with\s*\(\s*\$(?:this->)?{}\b\s*,\s*(?:'([^']{{1,16}})'|"([^"]{{1,16}})")"#,
+            escaped_param
+        )) {
+            for cap in re.captures_iter(scope) {
+                if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
+                    push_unique(&mut suffixes, m.as_str().to_string());
+                }
+            }
+        }
+
+        if explode_delims.is_empty()
+            && contains_tokens.is_empty()
+            && prefixes.is_empty()
+            && suffixes.is_empty()
+        {
+            return Vec::new();
+        }
+
+        let mut wrap_pair: Option<(&str, &str)> = None;
+        for &(open, close) in &[("{", "}"), ("[", "]"), ("(", ")"), ("<", ">")] {
+            if contains_tokens.iter().any(|t| t == open) && contains_tokens.iter().any(|t| t == close) {
+                wrap_pair = Some((open, close));
+                contains_tokens.retain(|t| t != open && t != close);
+                break;
+            }
+        }
+
+        let mut delims: Vec<String> = Vec::new();
+        for d in &explode_delims {
+            push_unique(&mut delims, d.clone());
+        }
+        for t in &contains_tokens {
+            push_unique(&mut delims, t.clone());
+        }
+
+        let compose = |core: &str, pfx: &str, sfx: &str| -> String {
+            let mut s = String::new();
+            if !pfx.is_empty() && !core.starts_with(pfx) {
+                s.push_str(pfx);
+            }
+            s.push_str(core);
+            if !sfx.is_empty() && !s.ends_with(sfx) {
+                s.push_str(sfx);
+            }
+            while s.len() > 64 {
+                s.pop();
+            }
+            s
+        };
+
+        let wrap = |inner: &str| -> String {
+            if let Some((wo, wc)) = wrap_pair {
+                format!("{}{}{}", wo, inner, wc)
+            } else {
+                inner.to_string()
+            }
+        };
+
+        let core1 = if delims.len() >= 2 {
+            wrap(&format!("a{}1{}b{}2", delims[1], delims[0], delims[1]))
+        } else if delims.len() == 1 {
+            wrap(&format!("a{}b", delims[0]))
+        } else {
+            wrap("a")
+        };
+
+        let p0 = prefixes.first().map(String::as_str).unwrap_or("");
+        let s0 = suffixes.first().map(String::as_str).unwrap_or("");
+
+        let mut samples = Vec::new();
+        let sample1 = compose(&core1, p0, s0);
+        if !sample1.is_empty() {
+            samples.push(sample1);
+        }
+
+        if prefixes.len() >= 2 || suffixes.len() >= 2 {
+            let p1 = prefixes.get(1).map(String::as_str).unwrap_or(p0);
+            let s1 = suffixes.get(1).map(String::as_str).unwrap_or(s0);
+            let sample2 = compose(&core1, p1, s1);
+            if !sample2.is_empty() && !samples.contains(&sample2) {
+                samples.push(sample2);
+            }
+        } else if delims.len() >= 2 && explode_delims.is_empty() {
+            let core2 = wrap(&format!("a{}b", delims[1]));
+            let sample2 = compose(&core2, p0, s0);
+            if !sample2.is_empty() && !samples.contains(&sample2) {
+                samples.push(sample2);
+            }
+        } else if delims.len() >= 3 {
+            let core2 = wrap(&format!("a{}b{}c", delims[1], delims[2]));
+            let sample2 = compose(&core2, p0, s0);
+            if !sample2.is_empty() && !samples.contains(&sample2) {
+                samples.push(sample2);
+            }
+        }
+
+        samples.truncate(2);
+        samples
+    }
+
+    fn extract_arrow_expr_slice(content: &str, start: usize) -> &str {
+        let bytes = content.as_bytes();
+        let mut depth_paren = 0usize;
+        let mut depth_brace = 0usize;
+        let mut depth_bracket = 0usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut prev_bs = false;
+        for i in start..bytes.len() {
+            let b = bytes[i];
+            if prev_bs {
+                prev_bs = false;
+                continue;
+            }
+            if (in_single || in_double) && b == b'\\' {
+                prev_bs = true;
+                continue;
+            }
+            if !in_double && b == b'\'' {
+                in_single = !in_single;
+            } else if !in_single && b == b'"' {
+                in_double = !in_double;
+            } else if !in_single && !in_double {
+                match b {
+                    b'(' => depth_paren += 1,
+                    b')' => depth_paren = depth_paren.saturating_sub(1),
+                    b'{' => depth_brace += 1,
+                    b'}' => depth_brace = depth_brace.saturating_sub(1),
+                    b'[' => depth_bracket += 1,
+                    b']' => depth_bracket = depth_bracket.saturating_sub(1),
+                    b';' if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 => {
+                        return &content[start..i];
+                    }
+                    _ => {}
+                }
+            }
+        }
+        &content[start..]
+    }
+
+    fn parse_docblock_callable_param(
+        item: &str,
+        idx: usize,
+        namespace: &str,
+        use_map: &HashMap<String, String>,
+    ) -> Option<ParameterDefinition> {
+        let trimmed = item.trim().trim_end_matches('=').trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let left = trimmed.splitn(2, '=').next().unwrap_or(trimmed).trim();
+        let (raw_type, pname, is_variadic) = if let Some(last_ws) = left.rfind(char::is_whitespace) {
+            let last_tok = left[last_ws..].trim();
+            if last_tok.starts_with('$') || last_tok.starts_with("...$") || last_tok.starts_with("&$") {
+                let type_part = left[..last_ws].trim();
+                let is_var = last_tok.starts_with("...");
+                let name = last_tok
+                    .trim_start_matches("...")
+                    .trim_start_matches('&')
+                    .trim_start_matches('$')
+                    .to_string();
+                (if type_part.is_empty() { "mixed" } else { type_part }, name, is_var)
+            } else {
+                (left, format!("p{}", idx), false)
+            }
+        } else if left.starts_with('$') || left.starts_with("...$") || left.starts_with("&$") {
+            let is_var = left.starts_with("...");
+            let name = left
+                .trim_start_matches("...")
+                .trim_start_matches('&')
+                .trim_start_matches('$')
+                .to_string();
+            ("mixed", name, is_var)
+        } else {
+            let is_var = left.starts_with("...");
+            let type_part = left.trim_start_matches("...").trim();
+            (type_part, format!("p{}", idx), is_var)
+        };
+
+        let ptype = Self::resolve_php_type(raw_type, namespace, use_map);
+        let mut constraints = Vec::new();
+        if is_variadic {
+            constraints.push("variadic".to_string());
+        }
+        if ptype == "float" || ptype == "int" || ptype.contains("int") || ptype.contains("float") {
+            constraints.push("finite".to_string());
+        }
+        Some(ParameterDefinition {
+            name: pname,
+            param_type: ptype,
+            constraints,
+            default_value: None,
+        })
+    }
+
+    fn extract_returned_callable_params(
+        body: &str,
+        docblock: Option<&str>,
+        namespace: &str,
+        use_map: &HashMap<String, String>,
+        regex_consts: &HashMap<String, (String, String)>,
+        owner_class: &str,
+    ) -> Vec<ParameterDefinition> {
+        if !body.is_empty() {
+            let closure_re = Regex::new(r"\breturn\s+(?:static\s+)?function\s*\(").unwrap();
+            let use_re = Regex::new(r"^\s*use\s*\(").unwrap();
+            let brace_re = Regex::new(r"^\s*(?::\s*[^{;]+)?\{").unwrap();
+            for mat in closure_re.find_iter(body) {
+                let open_paren = mat.end() - 1;
+                if let Some((raw_inner, mut cursor)) = Self::extract_balanced_parens_slice(body, open_paren) {
+                    if let Some(use_m) = use_re.find(&body[cursor..]) {
+                        if let Some((_, after_use)) = Self::extract_balanced_parens_slice(body, cursor + use_m.end() - 1) {
+                            cursor = after_use;
+                        }
+                    }
+                    let inner_body = if let Some(brace_m) = brace_re.find(&body[cursor..]) {
+                        Self::extract_braced_slice(body, cursor + brace_m.end() - 1).unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let parsed = Self::parse_method_params(
+                        raw_inner,
+                        None,
+                        namespace,
+                        use_map,
+                        inner_body,
+                        regex_consts,
+                        owner_class,
+                    );
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+
+            let arrow_re = Regex::new(r"\breturn\s+(?:static\s+)?fn\s*\(").unwrap();
+            let arrow_hdr_re = Regex::new(r"^\s*(?::\s*[^=;\n]+)?=>").unwrap();
+            for mat in arrow_re.find_iter(body) {
+                let open_paren = mat.end() - 1;
+                if let Some((raw_inner, after_close)) = Self::extract_balanced_parens_slice(body, open_paren) {
+                    let inner_body = if let Some(arrow_m) = arrow_hdr_re.find(&body[after_close..]) {
+                        Self::extract_arrow_expr_slice(body, after_close + arrow_m.end())
+                    } else {
+                        ""
+                    };
+                    let parsed = Self::parse_method_params(
+                        raw_inner,
+                        None,
+                        namespace,
+                        use_map,
+                        inner_body,
+                        regex_consts,
+                        owner_class,
+                    );
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+        }
+
+        if let Some(doc) = docblock {
+            let doc_ret_re = Regex::new(r"@(?:psalm-|phpstan-)?return\s+\??\(?(?:callable|Closure|\\Closure)\s*\(").unwrap();
+            if let Some(mat) = doc_ret_re.find(doc) {
+                if let Some((inner, _)) = Self::extract_balanced_parens_slice(doc, mat.end() - 1) {
+                    let mut out = Vec::new();
+                    for (idx, raw_item) in Self::split_top_level_commas(inner).into_iter().enumerate() {
+                        let item = raw_item.trim();
+                        if item.is_empty() {
+                            continue;
+                        }
+                        if let Some(p) = Self::parse_docblock_callable_param(item, idx, namespace, use_map) {
+                            out.push(p);
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+
+        Vec::new()
+    }
+
     /// Extracts top-level (non-class) functions; returns `(Namespace\name, metadata)` pairs.
     pub fn parse_php_functions(content: &str) -> Vec<(String, PhpMethodMetadata)> {
         let ns_regex = Regex::new(r"namespace\s+([^;{\s]+);").unwrap();
@@ -824,6 +1238,20 @@ impl PhpExtractor {
             };
 
             let mut side_effects = Vec::new();
+            if body.contains("new \\DateTimeImmutable()")
+                || body.contains("new DateTimeImmutable()")
+                || body.contains("new \\DateTime()")
+                || body.contains("new DateTime()")
+                || body.contains("time()")
+                || body.contains("microtime(")
+                || body.contains("gettimeofday(")
+            {
+                side_effects.push(DetectedSideEffect {
+                    effect_type: "clock_read".to_string(),
+                    target: "clock.now".to_string(),
+                    mockable: true,
+                });
+            }
             let lname = name.to_lowercase();
             if body.contains("random_bytes(")
                 || body.contains("random_int(")
@@ -831,9 +1259,11 @@ impl PhpExtractor {
                 || body.contains("uniqid(")
                 || lname.contains("random")
                 || lname.contains("uuid1")
+                || lname.contains("uuid2")
                 || lname.contains("uuid4")
                 || lname.contains("uuid6")
                 || lname.contains("uuid7")
+                || lname.contains("fromdatetime")
             {
                 side_effects.push(DetectedSideEffect {
                     effect_type: "rng".to_string(),
@@ -853,6 +1283,14 @@ impl PhpExtractor {
             let relational_constraints = Self::extract_relational_and_compound_php(body, &params);
             let emitted_events = Self::extract_emitted_events_php(body);
             let has_catch_block = body.contains("catch (") || body.contains("catch(");
+            let returned_callable_params = Self::extract_returned_callable_params(
+                body,
+                docblock,
+                &namespace,
+                &use_map,
+                &regex_consts,
+                "",
+            );
 
             let id = if namespace.is_empty() { name.clone() } else { format!("{}\\{}", namespace, name) };
             out.push((
@@ -863,6 +1301,7 @@ impl PhpExtractor {
                     is_public: true,
                     parameters: params,
                     return_type,
+                    returned_callable_params,
                     detected_side_effects: side_effects,
                     throws: Vec::new(),
                     relational_constraints,
@@ -900,17 +1339,19 @@ impl PhpExtractor {
         }
 
         let class_header_re = Regex::new(
-            r"(?:final\s+|readonly\s+|abstract\s+)*class\s+([A-Za-z0-9_]+)(?:\s+extends\s+([A-Za-z0-9_\\]+))?(?:\s+implements\s+([A-Za-z0-9_\\,\s]+?))?\s*\{"
+            r"((?:final\s+|readonly\s+|abstract\s+)*)class\s+([A-Za-z0-9_]+)(?:\s+extends\s+([A-Za-z0-9_\\]+))?(?:\s+implements\s+([A-Za-z0-9_\\,\s]+?))?\s*\{"
         ).unwrap();
 
         let mut class_headers = Vec::new();
         for cap in class_header_re.captures_iter(content) {
-            let class_name = cap[1].to_string();
+            let modifiers = cap.get(1).map_or("", |m| m.as_str());
+            let is_abstract = modifiers.split_whitespace().any(|w| w == "abstract");
+            let class_name = cap[2].to_string();
             let mut implements = Vec::new();
-            if let Some(ext) = cap.get(2) {
+            if let Some(ext) = cap.get(3) {
                 implements.push(Self::resolve_php_type(ext.as_str().trim(), &namespace, &use_map));
             }
-            if let Some(imp) = cap.get(3) {
+            if let Some(imp) = cap.get(4) {
                 for iface in imp.as_str().split(',') {
                     let trimmed = iface.trim();
                     if !trimmed.is_empty() {
@@ -918,7 +1359,7 @@ impl PhpExtractor {
                     }
                 }
             }
-            class_headers.push((class_name, implements));
+            class_headers.push((class_name, is_abstract, implements));
         }
 
         if class_headers.is_empty() {
@@ -927,7 +1368,7 @@ impl PhpExtractor {
 
         let requires_fallback = content.contains("@template") || content.contains("@psalm-") || content.contains("array{");
 
-        for (class_name, implements) in class_headers {
+        for (class_name, is_abstract, implements) in class_headers {
             let class_content = Self::extract_class_body(content, &class_name).unwrap_or(content);
             let regex_consts = Self::harvest_php_regex_consts(class_content);
 
@@ -966,6 +1407,7 @@ impl PhpExtractor {
                 r"(?m)(public|protected|private)?\s*(static\s+)?function\s+([A-Za-z0-9_]+)\s*\("
             ).unwrap();
             let ret_term_re = Regex::new(r"^\s*(?::\s*([?A-Za-z0-9_\\|&]+))?\s*(\{|;)").unwrap();
+            let abstract_prefix_re = Regex::new(r"\babstract\s+").unwrap();
 
             for cap in method_header_re.captures_iter(class_content) {
                 let full = cap.get(0).unwrap();
@@ -984,6 +1426,23 @@ impl PhpExtractor {
                 let terminator = &rt_cap[2];
 
                 let m_start = full.start();
+                let fn_kw_pos = m_start + full.as_str().find("function").unwrap_or(0);
+                let lookback_start = class_content[..fn_kw_pos]
+                    .char_indices()
+                    .rev()
+                    .nth(40)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
+                let raw_before_fn = &class_content[lookback_start..fn_kw_pos];
+                let before_fn = raw_before_fn.rsplit([';', '{', '}']).next().unwrap_or(raw_before_fn);
+                let before_fn = before_fn
+                    .rfind("*/")
+                    .map(|pos| &before_fn[pos + 2..])
+                    .unwrap_or(before_fn);
+                if terminator == ";" || abstract_prefix_re.is_match(before_fn) {
+                    continue;
+                }
+
                 let docblock = Self::extract_preceding_docblock(&class_content[..m_start]);
 
                 let method_body = if terminator == "{" {
@@ -999,6 +1458,14 @@ impl PhpExtractor {
                     &namespace,
                     &use_map,
                     method_body,
+                    &regex_consts,
+                    &class_name,
+                );
+                let returned_callable_params = Self::extract_returned_callable_params(
+                    method_body,
+                    docblock,
+                    &namespace,
+                    &use_map,
                     &regex_consts,
                     &class_name,
                 );
@@ -1041,6 +1508,7 @@ impl PhpExtractor {
                     || method_body.contains("new DateTime()")
                     || method_body.contains("time()")
                     || method_body.contains("microtime(")
+                    || method_body.contains("gettimeofday(")
                 {
                     side_effects.push(DetectedSideEffect {
                         effect_type: "clock_read".to_string(),
@@ -1059,9 +1527,11 @@ impl PhpExtractor {
                     || method_body.contains("shuffle(")
                     || lname.contains("random")
                     || lname.contains("uuid1")
+                    || lname.contains("uuid2")
                     || lname.contains("uuid4")
                     || lname.contains("uuid6")
                     || lname.contains("uuid7")
+                    || lname.contains("fromdatetime")
                 {
                     side_effects.push(DetectedSideEffect {
                         effect_type: "rng".to_string(),
@@ -1094,6 +1564,7 @@ impl PhpExtractor {
                     is_public: visibility == "public",
                     parameters: params,
                     return_type,
+                    returned_callable_params,
                     detected_side_effects: side_effects,
                     throws: Vec::new(),
                     relational_constraints,
@@ -1110,6 +1581,7 @@ impl PhpExtractor {
             classes.push(PhpClassMetadata {
                 namespace: namespace.clone(),
                 class_name,
+                is_abstract,
                 implements,
                 private_constructor,
                 constructor_params,
@@ -1575,6 +2047,18 @@ impl PhpExtractor {
                 }
             }
         }
+        if writes.len() < 8 {
+            let unset_re = Regex::new(r"unset\s*\(\s*\$this->([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+            for cap in unset_re.captures_iter(body) {
+                let prop = cap[1].to_string();
+                if !excluded.contains(&prop) && !writes.contains(&prop) {
+                    writes.push(prop);
+                    if writes.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
 
         let assign_lhs_re = Regex::new(r"^\s*(?:\[[^\]]*\]\s*)?(?:=[^=]|\.=|\+=|-=|\+\+|--)").unwrap();
         let read_re = Regex::new(r"\$this->([A-Za-z_][A-Za-z0-9_]*)").unwrap();
@@ -1842,5 +2326,181 @@ class OrderProcessor {
         assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.find" && h.literal_args == vec![serde_json::json!("B")]));
         assert!(t.mock_call_hints.iter().any(|h| h.target == "logger.log" && h.unconditional));
         assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.fill" && h.mutate_arg_index == Some(0) && h.mutate_prop.as_deref() == Some("loaded")));
+    }
+
+    #[test]
+    fn test_php_abstract_class_skips_abstract_methods_and_unset_writes() {
+        let code = r#"<?php
+namespace App\Core;
+
+use App\Contracts\HandlerInterface;
+
+abstract class BaseRunner
+{
+    private array $cache = [];
+
+    abstract public function execute(string $name): void;
+
+    protected abstract function hook(): int;
+
+    /**
+     * Concrete abstract helper docblock mention should not skip this method.
+     */
+    public function reset(LocalHelper $helper): void
+    {
+        unset($this->cache['last']);
+    }
+}
+
+final class ConcreteRunner extends BaseRunner
+{
+    public function execute(string $name): void {}
+}
+"#;
+        let doc = PhpExtractor::extract_source("src/BaseRunner.php", code).unwrap();
+        // Abstract methods skipped
+        assert!(doc.targets.iter().all(|t| t.id != "App\\Core\\BaseRunner::execute"));
+        assert!(doc.targets.iter().all(|t| t.id != "App\\Core\\BaseRunner::hook"));
+
+        let reset = doc.targets.iter().find(|t| t.id == "App\\Core\\BaseRunner::reset").unwrap();
+        assert!(reset.signature.is_abstract);
+        assert!(reset.writes_props.contains(&"cache".to_string()));
+        // Un-imported short name stays unprefixed (resolve_php_type behavior preserved)
+        assert_eq!(reset.signature.parameters[0].param_type, "LocalHelper");
+
+        let concrete = doc.targets.iter().find(|t| t.id == "App\\Core\\ConcreteRunner::execute").unwrap();
+        assert!(!concrete.signature.is_abstract);
+        assert_eq!(concrete.signature.implements, vec!["BaseRunner".to_string()]);
+    }
+
+    #[test]
+    fn test_php_returned_callable_params_closure_arrow_and_docblock() {
+        let code = r#"<?php
+namespace Functional;
+
+use App\Model\Item;
+
+class Currier
+{
+    public function makeChecker(string $prefix): \Closure
+    {
+        return static function (string $value, int $minLen = 1) use ($prefix): bool {
+            if ($minLen > 3 && $value === 'ok') {
+                return true;
+            }
+            return str_starts_with($value, $prefix);
+        };
+    }
+
+    public function makeMultiplier(): callable
+    {
+        return fn(int $x, Item $item): int => $x > 5 ? $x * 2 : $x;
+    }
+
+    /**
+     * @return callable(Item $item, int): bool
+     */
+    public function makeFromDoc(): callable
+    {
+        return $this->delegate();
+    }
+}
+
+function top_factory(): \Closure
+{
+    return function (string $s): int {
+        return strlen($s) === 4 ? 1 : 0;
+    };
+}
+"#;
+        let doc = PhpExtractor::extract_source("src/Currier.php", code).unwrap();
+
+        let checker = doc.targets.iter().find(|t| t.id == "Functional\\Currier::makeChecker").unwrap();
+        assert_eq!(checker.signature.returned_callable_params.len(), 2);
+        assert_eq!(checker.signature.returned_callable_params[0].name, "value");
+        assert_eq!(checker.signature.returned_callable_params[0].param_type, "string");
+        assert!(checker.signature.returned_callable_params[0].constraints.contains(&"eq:ok".to_string()));
+        assert_eq!(checker.signature.returned_callable_params[1].name, "minLen");
+        assert!(checker.signature.returned_callable_params[1].constraints.contains(&"cmp:>:3".to_string()));
+
+        let mult = doc.targets.iter().find(|t| t.id == "Functional\\Currier::makeMultiplier").unwrap();
+        assert_eq!(mult.signature.returned_callable_params.len(), 2);
+        assert_eq!(mult.signature.returned_callable_params[0].name, "x");
+        assert!(mult.signature.returned_callable_params[0].constraints.contains(&"cmp:>:5".to_string()));
+        assert_eq!(mult.signature.returned_callable_params[1].name, "item");
+        assert_eq!(mult.signature.returned_callable_params[1].param_type, "App\\Model\\Item");
+
+        let from_doc = doc.targets.iter().find(|t| t.id == "Functional\\Currier::makeFromDoc").unwrap();
+        assert_eq!(from_doc.signature.returned_callable_params.len(), 2);
+        assert_eq!(from_doc.signature.returned_callable_params[0].name, "item");
+        assert_eq!(from_doc.signature.returned_callable_params[0].param_type, "App\\Model\\Item");
+        assert_eq!(from_doc.signature.returned_callable_params[1].name, "p1");
+        assert_eq!(from_doc.signature.returned_callable_params[1].param_type, "int");
+
+        let top_fn = doc.targets.iter().find(|t| t.id == "Functional\\top_factory").unwrap();
+        assert_eq!(top_fn.signature.returned_callable_params.len(), 1);
+        assert_eq!(top_fn.signature.returned_callable_params[0].name, "s");
+        assert!(top_fn.signature.returned_callable_params[0].constraints.contains(&"length == 4".to_string()));
+    }
+
+    #[test]
+    fn test_php_callback_return_inference_and_structural_string_samples() {
+        let code = r#"<?php
+namespace Pipeline;
+
+use App\Dto\Result;
+
+class Transformer
+{
+    /**
+     * @param callable(int): Result $mapper
+     * @param ?\Closure(string): int $scorer
+     */
+    public function run(
+        callable $mapper,
+        ?\Closure $scorer,
+        callable $pred,
+        callable $formatter,
+        $listGen,
+        string $kvPairs,
+        string $bracedCsv,
+        string $singleDelim,
+        string $affixed,
+    ): void {
+        if (!$pred(1)) {
+            return;
+        }
+        $len = strlen($formatter('hi'));
+        foreach ($listGen() as $row) {
+            $n = count($listGen());
+        }
+        $rows = explode(';', $kvPairs);
+        if (str_contains($kvPairs, '=')) {
+            $ok = true;
+        }
+        if (str_contains($bracedCsv, '{') && str_contains($bracedCsv, '}')) {
+            $parts = explode(',', $bracedCsv);
+        }
+        $segs = explode(':', $singleDelim);
+        if (str_starts_with($affixed, 'pre_') && str_ends_with($affixed, '.json') && strpos($affixed, '/') !== false) {
+            $ok = false;
+        }
+    }
+}
+"#;
+        let doc = PhpExtractor::extract_source("src/Transformer.php", code).unwrap();
+        let run = doc.targets.iter().find(|t| t.id == "Pipeline\\Transformer::run").unwrap();
+        let params = &run.signature.parameters;
+
+        assert!(params[0].constraints.contains(&"cb_return:App\\Dto\\Result".to_string()));
+        assert!(params[1].constraints.contains(&"cb_return:int".to_string()));
+        assert!(params[2].constraints.contains(&"cb_return:bool".to_string()));
+        assert!(params[3].constraints.contains(&"cb_return:string".to_string()));
+        assert!(params[4].constraints.contains(&"cb_return:array".to_string()));
+
+        assert!(params[5].constraints.contains(&"struct_sample:a=1;b=2".to_string()));
+        assert!(params[6].constraints.contains(&"struct_sample:{a,b}".to_string()));
+        assert!(params[7].constraints.contains(&"struct_sample:a:b".to_string()));
+        assert!(params[8].constraints.contains(&"struct_sample:pre_a/b.json".to_string()));
     }
 }
