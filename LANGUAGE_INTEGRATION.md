@@ -31,10 +31,10 @@ flowchart LR
 | --- | --- | --- | --- |
 | **IR & Schema** | `crates/autotest-core/src/ir.rs`, `schema/scenario.v1.schema.json` | No | Declarative JSON contract format (`ScenarioDocument`, `TargetDefinition`, `ScenarioDefinition`) |
 | **Cross-File Index** | `crates/autotest-core/src/project_index.rs` | Partial | Indexes classes, interfaces, method return types, mutators, and string constants |
-| **Symbolic Solver** | `crates/autotest-core/src/solver.rs` | No | Generates boundary, branch, static factory, higher-order, mock, metadata, and producer-chain scenarios |
+| **Symbolic Solver** | `crates/autotest-core/src/solver.rs` | No | Generates boundary, branch, static factory, higher-order, mock, metadata, seam, event, relational/MC-DC, and stateful/producer-chain scenarios |
 | **Merger & Cache** | `crates/autotest-core/src/merger.rs`, `cache.rs` | No | Preserves `locked: true` assertions, flags `stale: true` drift, computes Tarjan SCCs |
 | **Static Extractor** | `crates/autotest-<lang>-extractor/` or `adapters/extractors/<lang>-extractor/` | **Yes** | Parses source AST/types into `ScenarioDocument` targets, constraints, and side effects |
-| **Runtime Hydrator** | `adapters/hydrators/<runner>-autotest/` | **Yes** | Hydrates DTOs/mocks/callbacks, invokes target, records `.staging.json`, asserts outcomes |
+| **Runtime Hydrator** | `adapters/hydrators/<runner>-autotest/` | **Yes** | 8-module runtime (`Loader`, `DtoHydrator`, `MockBinder`, `TargetInvoker`, `OutcomeAsserter`, `RecorderHook`, `SeamController`, `AutotestHydrator`) |
 | **Bridge Scaffolder** | `crates/autotest-core/src/scaffolder.rs` | **Yes** | Emits native test runner entrypoint (`test.each`, `#[DataProvider]`, etc.) |
 | **CLI & Coverage Loop** | `crates/autotest-cli/src/config.rs`, `lib.rs`, `coverage_feedback.rs` | **Yes** (wiring) | Project auto-detection, extractor dispatch, sandboxed recording, coverage parsing |
 
@@ -71,9 +71,15 @@ Model your crate on `crates/autotest-php-extractor/src/lib.rs` or `crates/autote
      - `implements`: `Vec<String>` of implemented interfaces / traits / protocols or base classes.
      - `private_constructor`: `bool` (`true` if constructor is private/protected so the solver uses `static_factories`).
    - `detected_side_effects`: `Vec<DetectedSideEffect>`:
-     - **Mockable** (`mockable: true`): `"interface_call"`, `"service_call"` (format `target` as `"<depParamName>.<methodName>"`), `"clock_read"`, `"rng"`.
+     - **Mockable** (`mockable: true`): `"interface_call"`, `"service_call"` (format `target` as `"<depParamName>.<methodName>"`), `"clock_read"`, `"rng"`, `"fs_read"` (format target as `<path>` for `seams.fs_files`), `"http_call"` (for `seams.http_responses`).
      - **Unmockable** (`mockable: false`): `"unmockable_side_effect"` (e.g. `process.exit`, `eval`, destructive sync FS writes, raw socket `.listen()`). Targets with any `mockable: false` side effect are automatically skipped by `SymbolicSolver`.
    - `metadata_keys`: `Vec<String>` of reflection/decorator metadata keys read in the body (e.g. `PATH_METADATA`, `'roles'`).
+   - `relational_constraints`: `Vec<String>` for parameter-to-parameter comparisons (`rel:<lhs><op><rhs>`), nested/multi-clause MC/DC conditions (`compound:<expr>`), and linear arithmetic constraints (`arith:<expr>`).
+   - `mock_call_hints`: `Vec<MockCallHint>` describing observed dependency call sites (`target`, `literal_args`, `unconditional`, `mutate_arg_index`, `mutate_prop`) for automatic `when_args`, `expect_calls`, and `mutate_args` synthesis.
+   - `sequential_mock_targets`: `Vec<String>` for mocked dependency methods called multiple times or inside loops (triggers `_mock_seq_*` scenarios).
+   - `has_catch_block`: `bool` (`true` when body has a `try/catch`, triggering proactive `_mock_throws_*` exception scenarios).
+   - `emitted_events`: `Vec<String>` of dispatched/emitted event names or event class short names (triggers `_emits_events` scenarios).
+   - `reads_props` / `writes_props`: `Vec<String>` of non-dependency instance properties read or written by the method (enables property-flow `stateful_prop_chain` synthesis and ordered state-machine precondition planning).
 
 #### Parameter Constraints Understood by `SymbolicSolver`
 
@@ -81,8 +87,14 @@ Model your crate on `crates/autotest-php-extractor/src/lib.rs` or `crates/autote
 | --- | --- | --- |
 | `finite` | Numeric parameter | Enables numeric boundary handling |
 | `>= 0.0` / `> 0` | Non-negative / positive guard | Synthesizes `0`/`0.0` boundary + negative guard `*_throws` scenario |
+| `cmp:<op>:<n>` | Numeric predicate (`<`, `<=`, `>`, `>=`, `==`, `!=`) | Synthesizes exact boundary, adjacent value, and interval `mid`/`below`/`above` |
 | `non-empty-string` | Rejects empty string | Synthesizes `""` negative guard `*_throws` scenario |
 | `length == N` | Fixed string length | Synthesizes valid N-char nominal + `(N-1)`-char negative guard |
+| `regex:<pattern>` | Regular expression guard | Synthesizes matching sample + `*_invalid_regex` counter-example |
+| `valid:<sample>` | Pre-solved valid domain sample | Used as nominal input when present |
+| `lookup_key:<tbl>` | Static lookup-table / `Map` / `Set` key check | Resolves valid key from `ProjectIndex` (`lookup_keys_for_file`) |
+| `forward:<callee>:<idx>` | Inter-procedural argument forwarding | Transitive constraint resolution from callee parameter |
+| `loop_iter` | Parameter iterated in a loop | Triggers `*_loop_empty` and `*_loop_multi` collection sizing |
 | `variadic` | Rest/variadic parameter (`...args`) | Unpacks synthesized array items in builder/producer calls |
 | `eq:<lit>` | String equality / `match` / `switch` arm | Synthesizes `*_branch_<param>_<lit>` scenario |
 | `branch_num:<n>` | Numeric guard branch (`< 0`, `<= 0`) | Synthesizes `*_branch_<param>_<n>` scenario |
@@ -92,7 +104,7 @@ Model your crate on `crates/autotest-php-extractor/src/lib.rs` or `crates/autote
 
 ### Option B: External JSON-RPC 2.0 Worker
 
-Model your worker on `adapters/extractors/ts-extractor/src/Worker.js` and `adapters/extractors/phpstan-extractor/src/Worker.php`, using the protocol defined in `crates/autotest-proto/src/lib.rs`:
+Model your worker on `adapters/extractors/ts-extractor/src/Worker.js` and `adapters/extractors/phpstan-extractor/src/Worker.php`, using the protocol defined in `crates/autotest-proto/src/lib.rs`, and wire it via `crates/autotest-cli/src/external_extractor.rs` (`extractor = "rpc:<worker-cmd>"` / `"external:<worker-cmd>"`, with optional `fallback_extractor` in `autotest.toml`):
 
 - **Request** (`ping` and `extract_file`):
   ```json
@@ -137,7 +149,7 @@ In `crates/autotest-core/src/project_index.rs`, extend `ProjectIndex::index_sour
 
 ## Step 2: Runtime Hydrator Adapter
 
-Create `adapters/hydrators/<runner>-autotest/` with the standard 7-module architecture (modeled on `adapters/hydrators/jest-autotest/src/` and `adapters/hydrators/phpunit-autotest/src/`):
+Create `adapters/hydrators/<runner>-autotest/` with the standard 8-module architecture (modeled on `adapters/hydrators/jest-autotest/src/` and `adapters/hydrators/phpunit-autotest/src/`):
 
 1. **`Loader`**:
    - Reads `*.autotest.json` and recursively resolves `{"$ref": "#/fixtures/<key>"}` references against `doc.fixtures`.
@@ -183,12 +195,15 @@ Create `adapters/hydrators/<runner>-autotest/` with the standard 7-module archit
      ]
      ```
    - For non-deterministic targets (`rng`, `clock_read`), functions/closures, and opaque runtime/mock objects, record `{ "outcome": "return", "type": "<InterfaceOrClassOrObject>" }` **without** a volatile `value` so record → replay never flakes.
+   - If `outcome.events` were captured via mocked `emit`/`dispatch`/`trigger` calls, record `expected.expected_events: [{ "name": "..." }]`.
 6. **`OutcomeAsserter`**:
-   - `outcome: "return"`: assert exact hydrated `value` (or `type` / `instanceof` check when `value` is omitted).
+   - `outcome: "return"`: assert exact hydrated `value` (or `type` / `instanceof` check when `value` is omitted), plus any `expected_events` captured during invocation.
    - `outcome: "exception"`: assert `exception_type` and `message_contains`.
    - `outcome: "no_crash"`: assert no exception was thrown.
-7. **`AutotestHydrator` Entrypoint**:
-   - Coordinates `Loader`, `DtoHydrator`, `MockBinder`, `TargetInvoker`, `RecorderHook`, and `OutcomeAsserter`.
+7. **`SeamController`**:
+   - Applies deterministic runtime seams from `scenario.seams` (`clock_iso`, `rng_seed`, `http_responses`, `fs_files`) before target invocation and unconditionally restores globals/env in `finally`.
+8. **`AutotestHydrator` Entrypoint**:
+   - Coordinates `Loader`, `DtoHydrator`, `MockBinder`, `TargetInvoker`, `RecorderHook`, `OutcomeAsserter`, and `SeamController`.
 
 ---
 
@@ -233,7 +248,7 @@ Wire the new language into `crates/autotest-cli`:
 
 1. **Core & Extractor Tests**:
    - Add unit tests in `crates/autotest-<lang>-extractor` covering classes, standalone functions, constructors, static factories, variadics, constraints, and side-effect filtering.
-   - Verify `cargo test` passes all conformance tests (`conformance/core/01..25`).
+   - Verify `cargo test` passes all conformance tests (`conformance/core/01..30`).
    - Add language profile scenarios under `conformance/profiles/<lang>/`.
 2. **Hydrator Runtime Tests**:
    - Add a standalone runtime test script in `adapters/hydrators/<runner>-autotest/` testing `Loader`, `DtoHydrator` (all 4 tiers + codecs), `MockBinder` (matchers + recursive mocks), `TargetInvoker` (`factory`, `setup_calls`, `invoke_returned_args`), `RecorderHook`, and `OutcomeAsserter`.
