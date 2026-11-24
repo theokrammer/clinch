@@ -11,6 +11,19 @@ namespace App\Billing {
             return $this->taxRepo->getRate($country);
         }
     }
+    interface MagicCallClient {
+        public function __call(string $method, array $arguments);
+    }
+    class RefParamReceiver {
+        public array $captured = [];
+        public int $count = 0;
+        public function __construct(array &$arr, int &$count = 0) {
+            $arr['touched'] = true;
+            $count = 7;
+            $this->captured = $arr;
+            $this->count = $count;
+        }
+    }
 }
 
 namespace Tests\Autotest {
@@ -20,6 +33,7 @@ namespace Tests\Autotest {
     require_once __DIR__ . '/../src/TargetInvoker.php';
     require_once __DIR__ . '/../src/OutcomeAsserter.php';
     require_once __DIR__ . '/../src/RecorderHook.php';
+    require_once __DIR__ . '/../src/SeamController.php';
     require_once __DIR__ . '/../src/AutotestHydrator.php';
 
     use Autotest\Hydrator\AutotestHydrator;
@@ -28,6 +42,7 @@ namespace Tests\Autotest {
     use Autotest\Hydrator\MockBinder;
     use Autotest\Hydrator\OutcomeAsserter;
     use Autotest\Hydrator\RecorderHook;
+    use Autotest\Hydrator\SeamController;
     use Autotest\Hydrator\TargetInvoker;
 
     $errors = [];
@@ -44,6 +59,9 @@ namespace Tests\Autotest {
 
         $date = $dto->hydrate(['$type' => 'DateTimeImmutable', 'value' => '2024-01-01T00:00:00Z']);
         assert($date instanceof \DateTimeImmutable);
+        $dateMutable = $dto->hydrate(['$type' => 'DateTime', 'value' => '2024-01-01T00:00:00.000Z']);
+        assert($dateMutable instanceof \DateTime);
+        assert($dateMutable->format('Y-m-d') === '2024-01-01');
         echo "  DtoHydrator basic tests passed\n";
     } catch (\Throwable $e) {
         $errors[] = "DtoHydrator failed: " . $e->getMessage();
@@ -66,6 +84,10 @@ namespace Tests\Autotest {
 
     // 3. Test MockBinder dynamic interface mock
     echo "Testing MockBinder...\n";
+    interface EventBusInterface {
+        public function dispatch(object $event): object;
+    }
+    class OrderDispatchedEvent {}
     interface TestService {
         public function calculate(int $x): int;
         public function checkRegex(string $str): bool;
@@ -241,6 +263,127 @@ namespace Tests\Autotest {
         assert(!array_key_exists('value', $nonDetRec));
         $asserter->assertOutcome('different-random-token-456', null, $nonDetRec, $testCase);
         echo "  Special types, final methods, and non-deterministic record/assert passed\n";
+
+        // 11. Test SeamController + expected_events record/assert
+        SeamController::apply([
+            'clock_iso' => '2024-01-15T12:00:00+00:00',
+            'rng_seed' => 42,
+            'fs_files' => ['/etc/app.conf' => 'ok'],
+        ]);
+        try {
+            $frozenDt = $mockBinder->createMockForService(\DateTimeInterface::class, [], $dummyTestCase);
+            assert($frozenDt->format('Y-m-d') === '2024-01-15');
+            assert($_ENV['AUTOTEST_CLOCK_ISO'] === '2024-01-15T12:00:00+00:00');
+            assert(SeamController::$fsFiles['/etc/app.conf'] === 'ok');
+        } finally {
+            SeamController::restore();
+        }
+        assert(!isset($_ENV['AUTOTEST_CLOCK_ISO']));
+
+        $evRec = $recorder->recordOutcome('ok', null, false, [['name' => 'OrderPlaced']]);
+        assert($evRec['expected_events'] === [['name' => 'OrderPlaced']]);
+        $asserter->assertOutcome('ok', null, $evRec, $testCase, [['name' => 'OrderPlaced']]);
+
+        // 12. Sequential dynamic mock return progression & unconfigured dispatch capture
+        $seqMock = $mockBinder->createMockForService(TestService::class, [[
+            'target' => 'service.calculate',
+            'returns' => [['return' => 10], ['return' => 20], ['return' => 30]],
+        ]], $dummyTestCase);
+        assert($seqMock->calculate(1) === 10);
+        assert($seqMock->calculate(1) === 20);
+        assert($seqMock->calculate(1) === 30);
+        assert($seqMock->calculate(1) === 30);
+
+        $mockCapableTestCase = new class {
+            public function any(): string { return 'any'; }
+            public function exactly(int $n): string { return 'exactly_' . $n; }
+            public function createMock(string $iface): object {
+                return new class implements \Tests\Autotest\EventBusInterface {
+                    private array $callbacks = [];
+                    private ?string $pendingMethod = null;
+                    public function expects($m): self { return $this; }
+                    public function method(string $name): self { $this->pendingMethod = $name; return $this; }
+                    public function willReturnCallback(callable $cb): self {
+                        if ($this->pendingMethod !== null) { $this->callbacks[$this->pendingMethod] = $cb; }
+                        return $this;
+                    }
+                    public function willReturnSelf(): self { return $this; }
+                    public function willReturn($v): self { return $this; }
+                    public function dispatch(object $event): object {
+                        return isset($this->callbacks['dispatch'])
+                            ? ($this->callbacks['dispatch'])($event)
+                            : $event;
+                    }
+                };
+            }
+        };
+        $mockBinder->resetCapturedEvents();
+        $evBus = $mockBinder->createMockForService(EventBusInterface::class, [], $mockCapableTestCase);
+        $evObj = new OrderDispatchedEvent();
+        $retEv = $evBus->dispatch($evObj);
+        assert($retEv === $evObj);
+        assert($mockBinder->getCapturedEvents() === [['name' => 'OrderDispatchedEvent']]);
+        $mockBinder->resetCapturedEvents();
+
+        echo "  SeamController, sequential dynamic mock & expected_events tests passed\n";
+
+        // 13. Test SeamController stream wrappers, multi-spec when_args & event payloads
+        SeamController::apply([
+            'fs_files' => ['app.conf' => 'port=8080'],
+            'http_responses' => ['api/status' => ['status' => 200, 'body' => ['ok' => true]]],
+        ]);
+        try {
+            assert(file_exists('autotest-fs://app.conf'));
+            assert(file_get_contents('autotest-fs://app.conf') === 'port=8080');
+            assert(file_get_contents('autotest-http://api/status') === '{"ok":true}');
+        } finally {
+            SeamController::restore();
+        }
+        assert(!in_array('autotest-fs', stream_get_wrappers(), true));
+
+        $whenMock = $mockBinder->createMockForService(TestService::class, [
+            ['target' => 'svc.calculate', 'when_args' => [1], 'returns' => [['return' => 100]]],
+            ['target' => 'svc.calculate', 'when_args' => [2], 'returns' => [['return' => 200]]],
+        ], $dummyTestCase);
+        assert($whenMock->calculate(1) === 100);
+        assert($whenMock->calculate(2) === 200);
+
+        $evPayloadRec = $recorder->recordOutcome('ok', null, false, [['name' => 'OrderPaid', 'payload' => ['ORD-1', 50]]]);
+        assert($evPayloadRec['expected_events'][0]['payload'] === ['ORD-1', 50]);
+        $asserter->assertOutcome('ok', null, $evPayloadRec, $testCase, [['name' => 'OrderPaid', 'payload' => ['ORD-1', 50]]]);
+        $threwPayload = false;
+        try {
+            $asserter->assertOutcome('ok', null, $evPayloadRec, $testCase, [['name' => 'OrderPaid', 'payload' => ['WRONG']]]);
+        } catch (\AssertionError) {
+            $threwPayload = true;
+        }
+        assert($threwPayload);
+
+        // 14. Test MagicCallClient (__call redeclaration) and pass-by-reference constructor args
+        $magicMock = $mockBinder->createMockForService(\App\Billing\MagicCallClient::class, [
+            ['target' => 'client.ping', 'returns' => [['return' => 'pong']]],
+        ], $dummyTestCase);
+        assert($magicMock instanceof \App\Billing\MagicCallClient);
+        assert($magicMock->ping() === 'pong');
+
+        $refCls = new \ReflectionClass(\App\Billing\RefParamReceiver::class);
+        $prevErr = error_reporting(E_ALL);
+        $warns = [];
+        set_error_handler(static function (int $severity, string $msg) use (&$warns): bool {
+            $warns[] = $msg;
+            return true;
+        });
+        try {
+            $refArgs = $dto->hydrateMethodArgs($refCls->getConstructor(), [[]]);
+            $refObj = $refCls->newInstanceArgs($refArgs);
+        } finally {
+            restore_error_handler();
+            error_reporting($prevErr);
+        }
+        assert($warns === [], 'Unexpected warning during pass-by-reference hydration: ' . implode('; ', $warns));
+        assert($refObj->captured === ['touched' => true] && $refObj->count === 7);
+
+        echo "  PHP stream seams, multi-spec when_args, __call mock, ref params & event payload tests passed\n";
     } catch (\Throwable $e) {
         $errors[] = "AutotestHydrator end-to-end failed: " . $e->getMessage();
         echo "  AutotestHydrator end-to-end FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";

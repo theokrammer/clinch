@@ -5,8 +5,12 @@ namespace Autotest\Hydrator;
 
 final class RecorderHook
 {
-    public function recordOutcome(mixed $actualReturn, ?\Throwable $actualException, bool $nonDeterministic = false): array
-    {
+    public function recordOutcome(
+        mixed $actualReturn,
+        ?\Throwable $actualException,
+        bool $nonDeterministic = false,
+        array $events = []
+    ): array {
         if ($actualException !== null) {
             // Strip runner call-site file paths (", called in /tmp/autotest-php-runner-...") from TypeError/ArgumentCountError
             $msg = (string)preg_replace('/, called in .+$/s', '', $actualException->getMessage());
@@ -24,7 +28,7 @@ final class RecorderHook
             return [
                 'outcome' => 'return',
                 'type' => $type,
-                'expected_events' => [],
+                'expected_events' => $events,
             ];
         }
 
@@ -34,7 +38,7 @@ final class RecorderHook
                 return [
                     'outcome' => 'return',
                     'type' => $mockIface,
-                    'expected_events' => [],
+                    'expected_events' => $events,
                 ];
             }
         }
@@ -43,7 +47,7 @@ final class RecorderHook
             'outcome' => 'return',
             'type' => is_object($actualReturn) ? get_class($actualReturn) : gettype($actualReturn),
             'value' => $this->serializeValue($actualReturn),
-            'expected_events' => [],
+            'expected_events' => $events,
         ];
     }
 

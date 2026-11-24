@@ -117,6 +117,17 @@ final class AutotestHydrator
 
         $actualReturn = null;
         $actualException = null;
+        $seams = is_array($scenarioSpec['seams'] ?? null) ? $scenarioSpec['seams'] : [];
+        $this->mockBinder->resetCapturedEvents();
+        $initialObLevel = ob_get_level();
+        $staticClasses = [];
+        if ($targetClass !== '') {
+            $staticClasses[] = $targetClass;
+        }
+        $this->collectDtoTypes($inputs, $staticClasses);
+        $this->collectDtoTypes($constructorOverrides, $staticClasses);
+        $staticSnapshots = $this->captureStaticState(array_values(array_unique($staticClasses)));
+        SeamController::apply($seams);
 
         try {
             $mockInstances = [];
@@ -176,14 +187,17 @@ final class AutotestHydrator
         } catch (\Throwable $t) {
             $actualException = $t;
         } finally {
-            // Always reset static Request::$requestFactory if Request is loaded
-            if (class_exists('Symfony\\Component\\HttpFoundation\\Request', false)) {
-                \Symfony\Component\HttpFoundation\Request::setFactory(null);
+            SeamController::restore();
+            $this->restoreStaticState($staticSnapshots);
+            while (ob_get_level() < $initialObLevel) {
+                ob_start();
             }
         }
 
+        $capturedEvents = $this->mockBinder->getCapturedEvents();
+
         if (getenv('AUTOTEST_RECORD') !== false || !empty($options['record'])) {
-            $recorded = $this->recorderHook->recordOutcome($actualReturn, $actualException, $nonDeterministic);
+            $recorded = $this->recorderHook->recordOutcome($actualReturn, $actualException, $nonDeterministic, $capturedEvents);
             if (json_encode($recorded) === false) {
                 unset($recorded['value']);
             }
@@ -229,6 +243,83 @@ final class AutotestHydrator
         }
 
         // 5. Outcome assertion
-        $this->outcomeAsserter->assertOutcome($actualReturn, $actualException, $expected, $testCase);
+        $this->outcomeAsserter->assertOutcome($actualReturn, $actualException, $expected, $testCase, $capturedEvents);
+    }
+
+    /**
+     * @param list<string> $classes
+     */
+    private function collectDtoTypes(mixed $value, array &$classes): void
+    {
+        if (!is_array($value)) {
+            return;
+        }
+        if (isset($value['$type']) && is_string($value['$type']) && $value['$type'] !== '') {
+            $classes[] = $this->dtoHydrator->resolveTypeName($value['$type']);
+        }
+        foreach ($value as $item) {
+            if (is_array($item)) {
+                $this->collectDtoTypes($item, $classes);
+            }
+        }
+    }
+
+    /**
+     * @param list<string> $classes
+     * @return list<array{prop: \ReflectionProperty, initialized: bool, value: mixed}>
+     */
+    private function captureStaticState(array $classes): array
+    {
+        $snapshots = [];
+        $seen = [];
+        foreach ($classes as $cls) {
+            if ($cls === '' || !class_exists($cls)) {
+                continue;
+            }
+            try {
+                $refCls = new \ReflectionClass($cls);
+            } catch (\Throwable) {
+                continue;
+            }
+            if ($refCls->isEnum()) {
+                continue;
+            }
+            foreach ($refCls->getProperties(\ReflectionProperty::IS_STATIC) as $prop) {
+                if ($prop->isReadOnly()) {
+                    continue;
+                }
+                $declaring = $prop->getDeclaringClass()->getName();
+                $key = $declaring . '::' . $prop->getName();
+                if (isset($seen[$key])) {
+                    continue;
+                }
+                $seen[$key] = true;
+                try {
+                    $initialized = $prop->isInitialized();
+                    if (!$initialized) {
+                        continue;
+                    }
+                    $snapshots[] = [
+                        'prop' => $prop,
+                        'value' => $prop->getValue(),
+                    ];
+                } catch (\Throwable) {
+                }
+            }
+        }
+        return $snapshots;
+    }
+
+    /**
+     * @param list<array{prop: \ReflectionProperty, value: mixed}> $snapshots
+     */
+    private function restoreStaticState(array $snapshots): void
+    {
+        foreach ($snapshots as $entry) {
+            try {
+                $entry['prop']->setValue(null, $entry['value']);
+            } catch (\Throwable) {
+            }
+        }
     }
 }

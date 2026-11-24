@@ -89,6 +89,12 @@ final class DtoHydrator
             // AutoMock synthesis
             if ($rawType === 'AutoMock') {
                 $mockClass = $this->resolveTypeName((string)($value['class'] ?? 'stdClass'));
+                if (!class_exists($mockClass) && !interface_exists($mockClass) && !enum_exists($mockClass) && $expectedType !== null) {
+                    $fallback = $this->resolveSingleClassOrInterface($expectedType);
+                    if ($fallback !== null) {
+                        $mockClass = $fallback;
+                    }
+                }
                 if (($mockClass === 'BackedEnum' || $mockClass === 'UnitEnum' || enum_exists($mockClass)) && $this->mockBinder !== null) {
                     return $this->mockBinder->synthesizeDefaultForType($mockClass, 0, $this->testCase);
                 }
@@ -118,8 +124,12 @@ final class DtoHydrator
                 $returnSpec = $value['returns'] ?? null;
                 return fn(...$args) => $this->hydrate($returnSpec);
             }
-            if ($rawType === 'DateTimeImmutable' || $rawType === 'DateTimeInterface') {
+            if ($rawType === 'DateTimeImmutable' || $rawType === 'DateTimeInterface'
+                || $type === 'DateTimeImmutable' || $type === 'DateTimeInterface') {
                 return new \DateTimeImmutable($value['value'] ?? 'now');
+            }
+            if ($rawType === 'DateTime' || $type === 'DateTime') {
+                return new \DateTime($value['value'] ?? 'now');
             }
             if (enum_exists($type)) {
                 $caseName = $value['$props']['name'] ?? ($value['name'] ?? null);
@@ -233,6 +243,7 @@ final class DtoHydrator
     public function hydrateMethodArgs(\ReflectionFunctionAbstract $refMethod, array $rawArgs): array
     {
         $callArgs = [];
+        $refPool = [];
         $idx = 0;
         foreach ($refMethod->getParameters() as $param) {
             $name = $param->getName();
@@ -244,26 +255,46 @@ final class DtoHydrator
                 if ($hasNamed || $hasIdx) {
                     $rawVal = $hasNamed ? $rawArgs[$name] : $rawArgs[$idx];
                     if (is_array($rawVal) && array_is_list($rawVal) && !isset($rawVal['$type']) && !$this->typeAcceptsArray($param->getType())) {
-                        foreach ($rawVal as $item) {
-                            $callArgs[] = $this->hydrate($item, $typeStr);
+                        foreach ($rawVal as $vIdx => $item) {
+                            $val = $this->hydrate($item, $typeStr);
+                            if ($param->isPassedByReference()) {
+                                $refKey = "var_{$idx}_{$vIdx}";
+                                $refPool[$refKey] = $val;
+                                $callArgs[] = &$refPool[$refKey];
+                            } else {
+                                $callArgs[] = $val;
+                            }
                         }
                     } else {
-                        $callArgs[] = $this->hydrate($rawVal, $typeStr);
+                        $val = $this->hydrate($rawVal, $typeStr);
+                        if ($param->isPassedByReference()) {
+                            $refPool[$idx] = $val;
+                            $callArgs[] = &$refPool[$idx];
+                        } else {
+                            $callArgs[] = $val;
+                        }
                     }
                 }
                 break;
             }
 
             if ($hasNamed) {
-                $callArgs[] = $this->hydrate($rawArgs[$name], $typeStr);
+                $val = $this->hydrate($rawArgs[$name], $typeStr);
             } elseif ($hasIdx) {
-                $callArgs[] = $this->hydrate($rawArgs[$idx], $typeStr);
+                $val = $this->hydrate($rawArgs[$idx], $typeStr);
             } elseif ($param->isDefaultValueAvailable()) {
-                $callArgs[] = $param->getDefaultValue();
+                $val = $param->getDefaultValue();
             } elseif ($param->allowsNull()) {
-                $callArgs[] = null;
+                $val = null;
             } else {
-                $callArgs[] = $this->hydrate([], $typeStr);
+                $val = $this->hydrate([], $typeStr);
+            }
+
+            if ($param->isPassedByReference()) {
+                $refPool[$idx] = $val;
+                $callArgs[] = &$refPool[$idx];
+            } else {
+                $callArgs[] = $val;
             }
             $idx++;
         }

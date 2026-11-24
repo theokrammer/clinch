@@ -16,7 +16,8 @@ final class OutcomeAsserter
         mixed $actualReturn,
         ?\Throwable $actualException,
         array $expectedSpec,
-        object $testCase
+        object $testCase,
+        array $actualEvents = []
     ): void {
         $outcomeKind = $expectedSpec['outcome'] ?? 'return';
 
@@ -121,6 +122,45 @@ final class OutcomeAsserter
                     throw new \AssertionError("Expected no_crash, but caught exception: " . $actualException->getMessage());
                 }
                 break;
+        }
+
+        if (!empty($expectedSpec['expected_events']) && is_array($expectedSpec['expected_events'])) {
+            $actualNames = array_map(
+                static fn($ev) => is_string($ev) ? $ev : ($ev['name'] ?? ''),
+                $actualEvents
+            );
+            foreach ($expectedSpec['expected_events'] as $expEv) {
+                $expName = is_string($expEv) ? $expEv : ($expEv['name'] ?? '');
+                if ($expName === '') {
+                    continue;
+                }
+                if (method_exists($testCase, 'assertContains')) {
+                    $testCase->assertContains($expName, $actualNames);
+                } elseif (!in_array($expName, $actualNames, true)) {
+                    throw new \AssertionError(
+                        "Expected event '{$expName}', got [" . implode(', ', $actualNames) . "]"
+                    );
+                }
+                if (is_array($expEv) && array_key_exists('payload', $expEv)) {
+                    $expectedPayload = $this->dtoHydrator->hydrate($expEv['payload']);
+                    $matching = array_values(array_filter(
+                        $actualEvents,
+                        static fn($ev) => (is_string($ev) ? $ev : ($ev['name'] ?? '')) === $expName
+                    ));
+                    $matchedPayload = false;
+                    foreach ($matching as $mEv) {
+                        if (is_array($mEv) && array_key_exists('payload', $mEv) && $mEv['payload'] == $expectedPayload) {
+                            $matchedPayload = true;
+                            break;
+                        }
+                    }
+                    if (!$matchedPayload) {
+                        throw new \AssertionError(
+                            "Expected event '{$expName}' with payload " . json_encode($expectedPayload)
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -56,7 +56,9 @@ class RecorderHook {
       };
     } else if (this._isOpaqueRuntimeObject(outcome.result)) {
       const ctorName = outcome.result.constructor && outcome.result.constructor.name;
-      const safeType = (!ctorName || ctorName === 'Object' || /^[0-9a-f]{12,}$/i.test(ctorName)) ? 'object' : ctorName;
+      const safeType = Array.isArray(outcome.result)
+        ? 'Array'
+        : ((!ctorName || ctorName === 'Object' || /^[0-9a-f]{12,}$/i.test(ctorName)) ? 'object' : ctorName);
       entry.expected = {
         outcome: 'return',
         type: safeType,
@@ -66,6 +68,21 @@ class RecorderHook {
         outcome: 'return',
         value: this._serializeValue(outcome.result),
       };
+    }
+
+    if (Array.isArray(outcome.events) && outcome.events.length > 0 && entry.expected.outcome === 'return') {
+      entry.expected.expected_events = outcome.events.map(ev => {
+        const outEv = { name: ev.name || String(ev) };
+        if (
+          Array.isArray(ev.payload)
+          && ev.payload.length > 0
+          && !this._hasRecentTimestamp(ev.payload)
+          && !this._isOpaqueRuntimeObject(ev.payload)
+        ) {
+          outEv.payload = this._serializeValue(ev.payload);
+        }
+        return outEv;
+      });
     }
 
     this.stagingEntries.get(key).push(entry);
@@ -210,11 +227,10 @@ class RecorderHook {
     return false;
   }
 
-  _isOpaqueRuntimeObject(value) {
+  _isOpaqueRuntimeObject(value, depth = 0, seen = new WeakSet()) {
     if (
       !value
       || typeof value !== 'object'
-      || Array.isArray(value)
       || value instanceof Date
       || value instanceof RegExp
       || Buffer.isBuffer(value)
@@ -223,58 +239,136 @@ class RecorderHook {
     ) {
       return false;
     }
+    if (depth > 4 || seen.has(value)) {
+      return true;
+    }
     if (value === globalThis) {
       return true;
     }
     if (utilTypes.isProxy(value)) {
       return true;
     }
-    const HOST_CLASSES = new Set([
-      'URLSearchParams', 'URL', 'Request', 'Response', 'Headers', 'FormData', 'Blob', 'File',
-      'ReadableStream', 'WritableStream', 'TransformStream', 'ReadableStreamDefaultReader',
-      'WritableStreamDefaultWriter', 'AbortController', 'AbortSignal', 'EventTarget',
-    ]);
-    const ctorName = value.constructor && value.constructor.name;
-    if (ctorName && (HOST_CLASSES.has(ctorName) || /^[0-9a-f]{12,}$/i.test(ctorName))) {
-      return true;
-    }
-    if (Object.getOwnPropertySymbols(value).length > 0) {
-      return true;
-    }
-    if (ctorName === 'Object' || value.constructor === Map || value.constructor === Set) {
-      return false;
-    }
-    // Subclasses of Map/Set (e.g. NestJS ModulesContainer extends Map) are opaque runtime containers
-    if (value instanceof Map || value instanceof Set) {
-      return true;
-    }
-    const keys = Object.keys(value);
-    if (keys.length > 12) {
-      return true;
-    }
-    for (const key of keys) {
-      const prop = value[key];
-      if (
-        typeof prop === 'function'
-        || prop === value
-        || (prop instanceof Map && (prop.constructor !== Map || prop.size > 16))
-        || (prop instanceof Set && (prop.constructor !== Set || prop.size > 16))
-      ) {
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        const limit = Math.min(value.length, 16);
+        for (let i = 0; i < limit; i++) {
+          const el = value[i];
+          if (el && typeof el === 'object' && this._isOpaqueRuntimeObject(el, depth + 1, seen)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      const HOST_CLASSES = new Set([
+        'URLSearchParams', 'URL', 'Request', 'Response', 'Headers', 'FormData', 'Blob', 'File',
+        'ReadableStream', 'WritableStream', 'TransformStream', 'ReadableStreamDefaultReader',
+        'WritableStreamDefaultWriter', 'AbortController', 'AbortSignal', 'EventTarget',
+      ]);
+      const ctorName = value.constructor && value.constructor.name;
+      if (ctorName && (HOST_CLASSES.has(ctorName) || /^[0-9a-f]{12,}$/i.test(ctorName))) {
         return true;
       }
-      if (prop && typeof prop === 'object' && !Array.isArray(prop)) {
-        const pName = prop.constructor && prop.constructor.name;
-        if (pName && HOST_CLASSES.has(pName)) {
+      if (Object.getOwnPropertySymbols(value).length > 0) {
+        return true;
+      }
+      if (value.constructor === Map) {
+        if (value.size > 16) {
           return true;
         }
-        for (const subKey of Object.keys(prop)) {
-          if (typeof prop[subKey] === 'function') {
+        let count = 0;
+        for (const [k, v] of value.entries()) {
+          if (count++ >= 16) break;
+          if ((k && typeof k === 'object' && this._isOpaqueRuntimeObject(k, depth + 1, seen))
+            || (v && typeof v === 'object' && this._isOpaqueRuntimeObject(v, depth + 1, seen))) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (value.constructor === Set) {
+        if (value.size > 16) {
+          return true;
+        }
+        let count = 0;
+        for (const v of value.values()) {
+          if (count++ >= 16) break;
+          if (v && typeof v === 'object' && this._isOpaqueRuntimeObject(v, depth + 1, seen)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      // Subclasses of Map/Set (e.g. NestJS ModulesContainer extends Map) are opaque runtime containers
+      if (value instanceof Map || value instanceof Set) {
+        return true;
+      }
+
+      const keys = Object.keys(value);
+      if (ctorName === 'Object') {
+        const limit = Math.min(keys.length, 32);
+        for (let i = 0; i < limit; i++) {
+          const key = keys[i];
+          let prop;
+          try {
+            prop = value[key];
+          } catch (_) {
+            return true;
+          }
+          if ((key === 'name' || key === 'id' || key === '_id') && typeof prop === 'string' && /^[0-9a-f]{20,}$/i.test(prop)) {
+            return true;
+          }
+          if (prop && typeof prop === 'object' && this._isOpaqueRuntimeObject(prop, depth + 1, seen)) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      if (keys.length > 12) {
+        return true;
+      }
+      for (const key of keys) {
+        let prop;
+        try {
+          prop = value[key];
+        } catch (_) {
+          return true;
+        }
+        if (
+          typeof prop === 'function'
+          || prop === value
+          || (prop instanceof Map && (prop.constructor !== Map || prop.size > 16))
+          || (prop instanceof Set && (prop.constructor !== Set || prop.size > 16))
+        ) {
+          return true;
+        }
+        if (prop && typeof prop === 'object') {
+          if (!Array.isArray(prop)) {
+            const pName = prop.constructor && prop.constructor.name;
+            if (pName && HOST_CLASSES.has(pName)) {
+              return true;
+            }
+            for (const subKey of Object.keys(prop)) {
+              try {
+                if (typeof prop[subKey] === 'function') {
+                  return true;
+                }
+              } catch (_) {
+                return true;
+              }
+            }
+          }
+          if (this._isOpaqueRuntimeObject(prop, depth + 1, seen)) {
             return true;
           }
         }
       }
+      return false;
+    } finally {
+      seen.delete(value);
     }
-    return false;
   }
 
   _serializeValue(value, depth = 0, seen = new WeakSet()) {
@@ -341,14 +435,22 @@ class RecorderHook {
       if (value.constructor && value.constructor.name !== 'Object') {
         const obj = { $type: value.constructor.name, $props: {} };
         for (const key of Object.keys(value)) {
-          obj.$props[key] = this._serializeValue(value[key], depth + 1, seen);
+          try {
+            obj.$props[key] = this._serializeValue(value[key], depth + 1, seen);
+          } catch (_) {
+            obj.$props[key] = null;
+          }
         }
         return obj;
       }
 
       const plain = {};
       for (const key of Object.keys(value)) {
-        plain[key] = this._serializeValue(value[key], depth + 1, seen);
+        try {
+          plain[key] = this._serializeValue(value[key], depth + 1, seen);
+        } catch (_) {
+          plain[key] = null;
+        }
       }
       return plain;
     } finally {

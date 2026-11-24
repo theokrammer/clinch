@@ -7,6 +7,7 @@ const { MockBinder } = require('./MockBinder');
 const { TargetInvoker } = require('./TargetInvoker');
 const { OutcomeAsserter } = require('./OutcomeAsserter');
 const { RecorderHook } = require('./RecorderHook');
+const { SeamController } = require('./SeamController');
 
 /**
  * AutotestHydrator: main entry-point for @autotest/jest.
@@ -46,6 +47,7 @@ class AutotestHydrator {
     const ctorArgs = targetDef.signature.constructor_args || [];
 
     // Build mock instances & constructor_overrides keyed by constructor parameter name
+    const capturedEvents = [];
     const mockInstances = {};
     const ctorOverrides = scenarioSpec.constructor_overrides || {};
     const primitiveTypes = new Set(['string', 'number', 'boolean', 'any', 'unknown', 'object', 'void', 'null', 'undefined']);
@@ -67,27 +69,37 @@ class AutotestHydrator {
         && !primitiveTypes.has(paramType.toLowerCase());
 
       if (matchingMocks.length > 0 || needsAutoMock) {
-        const { mock, verify } = this.mockBinder.createMock(matchingMocks, classRegistry, { recursive: true });
+        const { mock, verify } = this.mockBinder.createMock(matchingMocks, classRegistry, {
+          recursive: true,
+          eventSink: capturedEvents,
+        });
         mockInstances[param.name] = mock;
         // Store verifier for post-invocation
         mockInstances[`__verify_${param.name}`] = verify;
       }
     }
 
-    // Invoke target
+    // Invoke target inside active runtime seams
+    const seams = scenarioSpec.seams || {};
+    const restoreSeams = SeamController.apply(seams);
     let outcome;
     try {
-      outcome = await this.targetInvoker.invoke(targetDef, scenarioSpec, mockInstances, classRegistry);
+      outcome = await this.targetInvoker.invoke(targetDef, scenarioSpec, mockInstances, classRegistry, {
+        eventSink: capturedEvents,
+      });
     } catch (invokeErr) {
-      outcome = { result: null, error: invokeErr };
+      outcome = { result: null, error: invokeErr, events: capturedEvents };
+    } finally {
+      restoreSeams();
     }
 
     // Record mode: stage the outcome and skip placeholder assertions
     if (options.record) {
       const effects = targetDef.detected_side_effects || [];
-      const nonDeterministic = effects.some(
-        e => e.type === 'rng' || e.effect_type === 'rng' || e.type === 'clock_read' || e.effect_type === 'clock_read'
-      ) || (Array.isArray(scenarioSpec.invoke_returned_args) && /random|alphabet|nanoid/i.test(targetDef.id || ''));
+      const hasRng = effects.some(e => e.type === 'rng' || e.effect_type === 'rng');
+      const hasUnseededClock = effects.some(e => (e.type === 'clock_read' || e.effect_type === 'clock_read') && !seams.clock_iso);
+      const nonDeterministic = hasRng || hasUnseededClock
+        || (Array.isArray(scenarioSpec.invoke_returned_args) && /random|alphabet|nanoid/i.test(targetDef.id || ''));
       this.recorderHook.recordOutcome(scenarioFilePath, targetDef.id, scenarioSpec.name, outcome, { nonDeterministic });
       return;
     }
@@ -351,4 +363,5 @@ module.exports = {
   TargetInvoker,
   OutcomeAsserter,
   RecorderHook,
+  SeamController,
 };

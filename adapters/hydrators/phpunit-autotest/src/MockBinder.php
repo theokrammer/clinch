@@ -6,10 +6,44 @@ namespace Autotest\Hydrator;
 final class MockBinder
 {
     private DtoHydrator $dtoHydrator;
+    private array $capturedEvents = [];
 
     public function __construct(DtoHydrator $dtoHydrator)
     {
         $this->dtoHydrator = $dtoHydrator;
+    }
+
+    public function resetCapturedEvents(): void
+    {
+        $this->capturedEvents = [];
+    }
+
+    public function getCapturedEvents(): array
+    {
+        return $this->capturedEvents;
+    }
+
+    private function maybeRecordEvent(string $methodName, array $args): void
+    {
+        if (in_array($methodName, ['dispatch', 'emit', 'trigger'], true) && !empty($args)) {
+            $first = $args[0];
+            $evName = is_string($first)
+                ? $first
+                : (is_object($first) ? (new \ReflectionClass($first))->getShortName() : (string)$first);
+            $entry = ['name' => $evName];
+            if (count($args) > 1) {
+                $payload = [];
+                foreach (array_slice($args, 1) as $extra) {
+                    if (is_scalar($extra) || $extra === null || is_array($extra)) {
+                        $payload[] = $extra;
+                    }
+                }
+                if (!empty($payload)) {
+                    $entry['payload'] = $payload;
+                }
+            }
+            $this->capturedEvents[] = $entry;
+        }
     }
 
     public function createMockForService(string $interfaceOrClass, array $mockSpecs, object $testCase, int $depth = 0): object
@@ -53,40 +87,66 @@ final class MockBinder
         }
 
         $configuredMethods = [];
+        $specsByMethod = [];
         foreach ($mockSpecs as $spec) {
             $target = $spec['target'] ?? '';
-            if (str_contains($target, '::')) {
-                $parts = explode('::', $target);
-            } else {
-                $parts = explode('.', $target);
-            }
+            $parts = str_contains($target, '::') ? explode('::', $target) : explode('.', $target);
             $methodName = end($parts);
+            $specsByMethod[$methodName][] = $spec;
+        }
+
+        foreach ($specsByMethod as $methodName => $methodSpecs) {
             $configuredMethods[$methodName] = true;
+            $singleSpec = count($methodSpecs) === 1;
+            $firstExpectCalls = $singleSpec ? ($methodSpecs[0]['expect_calls'] ?? null) : null;
+            $callIndices = array_fill(0, count($methodSpecs), 0);
 
-            $whenArgs = $spec['when_args'] ?? [];
-            $returns = $spec['returns'] ?? [];
-            $expectCalls = $spec['expect_calls'] ?? null;
-            $mutateArgs = $spec['mutate_args'] ?? [];
-
-            $callIndex = 0;
-            $invocation = $mock->expects($expectCalls !== null ? $testCase->exactly($expectCalls) : $testCase->any())
+            $invocation = $mock->expects($firstExpectCalls !== null ? $testCase->exactly($firstExpectCalls) : $testCase->any())
                 ->method($methodName);
 
-            $invocation->willReturnCallback(function (...$actualArgs) use ($whenArgs, $returns, $mutateArgs, &$callIndex) {
-                // Verify when_args matchers
-                foreach ($whenArgs as $idx => $matcherSpec) {
-                    if (isset($actualArgs[$idx])) {
-                        $this->assertArgumentMatches($matcherSpec, $actualArgs[$idx]);
+            $invocation->willReturnCallback(function (...$actualArgs) use ($methodName, $methodSpecs, $singleSpec, &$callIndices) {
+                $this->maybeRecordEvent($methodName, $actualArgs);
+
+                $chosenIdx = null;
+                if ($singleSpec) {
+                    $chosenIdx = 0;
+                    $whenArgs = $methodSpecs[0]['when_args'] ?? [];
+                    foreach ($whenArgs as $idx => $matcherSpec) {
+                        if (isset($actualArgs[$idx])) {
+                            $this->assertArgumentMatches($matcherSpec, $actualArgs[$idx]);
+                        }
+                    }
+                } else {
+                    foreach ($methodSpecs as $sIdx => $spec) {
+                        $whenArgs = $spec['when_args'] ?? [];
+                        if (!empty($whenArgs) && $this->matchesAllArguments($whenArgs, $actualArgs)) {
+                            $chosenIdx = $sIdx;
+                            break;
+                        }
+                    }
+                    if ($chosenIdx === null) {
+                        foreach ($methodSpecs as $sIdx => $spec) {
+                            if (empty($spec['when_args'])) {
+                                $chosenIdx = $sIdx;
+                                break;
+                            }
+                        }
                     }
                 }
 
-                // Apply mutate_args if configured
+                if ($chosenIdx === null) {
+                    return null;
+                }
+                $spec = $methodSpecs[$chosenIdx];
+                $returns = $spec['returns'] ?? [];
+                $mutateArgs = $spec['mutate_args'] ?? [];
+
                 foreach ($mutateArgs as $argIdx => $mutation) {
                     $idx = (int)$argIdx;
                     if (isset($actualArgs[$idx]) && is_object($actualArgs[$idx]) && is_array($mutation)) {
                         foreach ($mutation as $k => $v) {
                             if (property_exists($actualArgs[$idx], $k)) {
-                                $actualArgs[$idx]->$k = $v;
+                                $actualArgs[$idx]->$k = $this->dtoHydrator->hydrate($v);
                             }
                         }
                     }
@@ -96,8 +156,9 @@ final class MockBinder
                     return null;
                 }
 
-                $retSpec = $returns[$callIndex] ?? end($returns);
-                $callIndex++;
+                $cIdx = $callIndices[$chosenIdx];
+                $retSpec = $returns[$cIdx] ?? end($returns);
+                $callIndices[$chosenIdx] = $cIdx + 1;
 
                 if (isset($retSpec['exception'])) {
                     $excClass = $retSpec['exception']['type'] ?? 'Exception';
@@ -116,6 +177,48 @@ final class MockBinder
             foreach ($ref->getMethods(\ReflectionMethod::IS_PUBLIC) as $m) {
                 $mName = $m->getName();
                 if ($m->isConstructor() || $m->isDestructor() || $m->isStatic() || isset($configuredMethods[$mName])) {
+                    continue;
+                }
+                if (in_array($mName, ['dispatch', 'emit', 'trigger'], true)) {
+                    try {
+                        $rt = $m->getReturnType();
+                        $mock->method($mName)->willReturnCallback(
+                            function (...$actualArgs) use ($mName, $rt, $mock, $interfaceOrClass, $depth, $testCase) {
+                                $this->maybeRecordEvent($mName, $actualArgs);
+                                if ($rt instanceof \ReflectionNamedType) {
+                                    $rtName = $rt->getName();
+                                    if ($rtName === 'void' || $rtName === 'never') {
+                                        return;
+                                    }
+                                    if ($rtName === 'self' || $rtName === 'static' || ltrim($rtName, '\\') === ltrim($interfaceOrClass, '\\')) {
+                                        return $mock;
+                                    }
+                                    if ($rtName === 'object' && !empty($actualArgs) && is_object($actualArgs[0])) {
+                                        return $actualArgs[0];
+                                    }
+                                    if (!$rt->allowsNull()) {
+                                        if ($rt->isBuiltin()) {
+                                            return match ($rtName) {
+                                                'array', 'iterable' => [],
+                                                'string' => '',
+                                                'int' => 0,
+                                                'float' => 0.0,
+                                                'bool', 'false' => false,
+                                                'true' => true,
+                                                'object' => new \stdClass(),
+                                                default => null,
+                                            };
+                                        }
+                                        if (class_exists($rtName) || interface_exists($rtName) || enum_exists($rtName)) {
+                                            return $this->synthesizeDefaultForType($rtName, $depth + 1, $testCase);
+                                        }
+                                    }
+                                }
+                                return null;
+                            }
+                        );
+                    } catch (\Throwable) {
+                    }
                     continue;
                 }
                 if ($mName === 'generate') {
@@ -293,10 +396,10 @@ final class MockBinder
             return $cases[0] ?? null;
         }
         if (strcasecmp($clean, 'DateTimeInterface') === 0 || strcasecmp($clean, 'DateTimeImmutable') === 0) {
-            return new \DateTimeImmutable('2024-01-01T00:00:00+00:00');
+            return new \DateTimeImmutable(SeamController::$clockIso ?? '2024-01-01T00:00:00+00:00');
         }
         if (strcasecmp($clean, 'DateTime') === 0) {
-            return new \DateTime('2024-01-01T00:00:00+00:00');
+            return new \DateTime(SeamController::$clockIso ?? '2024-01-01T00:00:00+00:00');
         }
         if (strcasecmp($clean, 'DateInterval') === 0) {
             return new \DateInterval('P0D');
@@ -306,6 +409,9 @@ final class MockBinder
         }
         if (strcasecmp($clean, 'Throwable') === 0) {
             return new \RuntimeException('autotest');
+        }
+        if (strcasecmp($clean, 'Traversable') === 0) {
+            return new \ArrayIterator([]);
         }
         return null;
     }
@@ -395,63 +501,69 @@ final class MockBinder
         }
     }
 
-    public function dispatchDynamicCall(array $specs, string $name, array $args): mixed
+    private function matchesAllArguments(array $whenArgs, array $actualArgs): bool
     {
+        foreach ($whenArgs as $idx => $matcherSpec) {
+            if (!array_key_exists($idx, $actualArgs)) {
+                return false;
+            }
+            try {
+                $this->assertArgumentMatches($matcherSpec, $actualArgs[$idx]);
+            } catch (\AssertionError) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public function dispatchDynamicCall(array $specs, string $name, array $args, int $callIndex = 0): mixed
+    {
+        $this->maybeRecordEvent($name, $args);
+        $matchingSpecs = [];
         foreach ($specs as $spec) {
             $target = $spec['target'] ?? '';
-            if (str_contains($target, '::')) {
-                $parts = explode('::', $target);
-            } else {
-                $parts = explode('.', $target);
+            $parts = str_contains($target, '::') ? explode('::', $target) : explode('.', $target);
+            if (end($parts) === $name) {
+                $matchingSpecs[] = $spec;
             }
-            $targetMethod = end($parts);
-            if ($targetMethod === $name) {
-                $whenArgs = $spec['when_args'] ?? [];
-                $mutateArgs = $spec['mutate_args'] ?? [];
-                $returns = $spec['returns'] ?? [];
+        }
+        $orderedSpecs = array_merge(
+            array_filter($matchingSpecs, static fn($s) => !empty($s['when_args'])),
+            array_filter($matchingSpecs, static fn($s) => empty($s['when_args']))
+        );
+        foreach ($orderedSpecs as $spec) {
+            $whenArgs = $spec['when_args'] ?? [];
+            $mutateArgs = $spec['mutate_args'] ?? [];
+            $returns = $spec['returns'] ?? [];
 
-                // Check when_args
-                $matched = true;
-                foreach ($whenArgs as $idx => $matcherSpec) {
-                    if (isset($args[$idx])) {
-                        try {
-                            $this->assertArgumentMatches($matcherSpec, $args[$idx]);
-                        } catch (\AssertionError $e) {
-                            $matched = false;
-                            break;
+            if (!$this->matchesAllArguments($whenArgs, $args)) {
+                continue;
+            }
+
+            foreach ($mutateArgs as $argIdx => $mutation) {
+                $idx = (int)$argIdx;
+                if (isset($args[$idx]) && is_object($args[$idx]) && is_array($mutation)) {
+                    foreach ($mutation as $k => $v) {
+                        if (property_exists($args[$idx], $k)) {
+                            $args[$idx]->$k = $this->dtoHydrator->hydrate($v);
                         }
                     }
                 }
-                if (!$matched) {
-                    continue;
-                }
-
-                // Apply mutate_args
-                foreach ($mutateArgs as $argIdx => $mutation) {
-                    $idx = (int)$argIdx;
-                    if (isset($args[$idx]) && is_object($args[$idx]) && is_array($mutation)) {
-                        foreach ($mutation as $k => $v) {
-                            if (property_exists($args[$idx], $k)) {
-                                $args[$idx]->$k = $this->dtoHydrator->hydrate($v);
-                            }
-                        }
-                    }
-                }
-
-                if (empty($returns)) {
-                    return null;
-                }
-
-                $retSpec = $returns[0];
-                if (isset($retSpec['exception'])) {
-                    $excClass = $retSpec['exception']['type'] ?? 'Exception';
-                    $excMsg = $retSpec['exception']['message'] ?? '';
-                    throw new $excClass($excMsg);
-                }
-
-                $retVal = $retSpec['return'] ?? ($retSpec['value'] ?? null);
-                return $this->dtoHydrator->hydrate($retVal);
             }
+
+            if (empty($returns)) {
+                return null;
+            }
+
+            $retSpec = $returns[$callIndex] ?? end($returns);
+            if (isset($retSpec['exception'])) {
+                $excClass = $retSpec['exception']['type'] ?? 'Exception';
+                $excMsg = $retSpec['exception']['message'] ?? '';
+                throw new $excClass($excMsg);
+            }
+
+            $retVal = $retSpec['return'] ?? ($retSpec['value'] ?? null);
+            return $this->dtoHydrator->hydrate($retVal);
         }
         return null;
     }
@@ -462,12 +574,15 @@ final class MockBinder
             return new class($mockSpecs, $this) {
                 private array $specs;
                 private MockBinder $binder;
+                private array $callCounts = [];
                 public function __construct(array $specs, MockBinder $binder) {
                     $this->specs = $specs;
                     $this->binder = $binder;
                 }
                 public function __call(string $name, array $args): mixed {
-                    return $this->binder->dispatchDynamicCall($this->specs, $name, $args);
+                    $idx = $this->callCounts[$name] ?? 0;
+                    $this->callCounts[$name] = $idx + 1;
+                    return $this->binder->dispatchDynamicCall($this->specs, $name, $args, $idx);
                 }
             };
         }
@@ -489,6 +604,7 @@ final class MockBinder
         if (!class_exists($className, false)) {
             $ref = new \ReflectionClass($interfaceOrClass);
             $methodsCode = [];
+            $hasCall = false;
             foreach ($ref->getMethods(\ReflectionMethod::IS_PUBLIC | \ReflectionMethod::IS_PROTECTED) as $m) {
                 if ($m->isConstructor() || $m->isDestructor() || $m->isFinal()) {
                     continue;
@@ -498,6 +614,10 @@ final class MockBinder
                     continue;
                 }
                 $mName = $m->getName();
+                $lowerName = strtolower($mName);
+                if ($lowerName === '__dispatch') {
+                    continue;
+                }
                 $params = [];
                 foreach ($m->getParameters() as $p) {
                     $pStr = '';
@@ -533,7 +653,14 @@ final class MockBinder
                     }
                 }
                 $vis = $m->isProtected() ? 'protected' : 'public';
-                if ($m->isStatic()) {
+                if ($lowerName === '__call' && !$m->isStatic()) {
+                    $hasCall = true;
+                    if ($isVoid) {
+                        $methodsCode[] = "{$vis} function {$mName}({$paramList}){$retType} { \$a = func_get_args(); \$this->__dispatch((string)(\$a[0] ?? '__call'), is_array(\$a[1] ?? null) ? \$a[1] : []); return; }";
+                    } else {
+                        $methodsCode[] = "{$vis} function {$mName}({$paramList}){$retType} { \$a = func_get_args(); return \$this->__dispatch((string)(\$a[0] ?? '__call'), is_array(\$a[1] ?? null) ? \$a[1] : []); }";
+                    }
+                } elseif ($m->isStatic()) {
                     if ($isVoid) {
                         $methodsCode[] = "{$vis} static function {$mName}({$paramList}){$retType} { return; }";
                     } else {
@@ -549,23 +676,27 @@ final class MockBinder
                     $methodsCode[] = "{$vis} function {$mName}({$paramList}){$retType} { \$r = \$this->__dispatch('{$mName}', func_get_args()); return \$r !== null ? \$r : {$fallbackExpr}; }";
                 }
             }
+            $defaultCallMethod = $hasCall
+                ? ''
+                : "public function __call(string \$name, array \$args): mixed {\n                    return \$this->__dispatch(\$name, \$args);\n                }";
             $methodsStr = implode("\n", $methodsCode);
             $implementsOrExtends = $ref->isInterface() ? "implements \\{$interfaceOrClass}" : "extends \\{$interfaceOrClass}";
             $code = "class {$className} {$implementsOrExtends} {
                 private array \$__specs;
                 private \\Autotest\\Hydrator\\MockBinder \$__binder;
                 private int \$__depth;
+                private array \$__callCounts = [];
                 public function __construct(array \$specs, \\Autotest\\Hydrator\\MockBinder \$binder, int \$depth = 0) {
                     \$this->__specs = \$specs;
                     \$this->__binder = \$binder;
                     \$this->__depth = \$depth;
                 }
                 public function __dispatch(string \$name, array \$args): mixed {
-                    return \$this->__binder->dispatchDynamicCall(\$this->__specs, \$name, \$args);
+                    \$idx = \$this->__callCounts[\$name] ?? 0;
+                    \$this->__callCounts[\$name] = \$idx + 1;
+                    return \$this->__binder->dispatchDynamicCall(\$this->__specs, \$name, \$args, \$idx);
                 }
-                public function __call(string \$name, array \$args): mixed {
-                    return \$this->__dispatch(\$name, \$args);
-                }
+                {$defaultCallMethod}
                 {$methodsStr}
             }";
             eval($code);

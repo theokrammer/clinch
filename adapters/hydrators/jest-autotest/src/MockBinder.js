@@ -17,59 +17,49 @@ class MockBinder {
     const mock = {};
     const verifiers = [];
 
+    // Group specs by methodName so multiple `when_args` fixtures on the same method dispatch cleanly
+    const byMethod = new Map();
     for (const spec of mockSpecs) {
       const target = spec.target || '';
       const parts = target.includes('::') ? target.split('::') : target.split('.');
       const methodName = parts[parts.length - 1];
+      if (!byMethod.has(methodName)) {
+        byMethod.set(methodName, []);
+      }
+      byMethod.get(methodName).push(spec);
+    }
 
-      const whenArgs = spec.when_args || [];
-      const returns = spec.returns || [];
-      const expectCalls = spec.expect_calls !== undefined ? spec.expect_calls : null;
+    for (const [methodName, specsForMethod] of byMethod.entries()) {
+      const perSpecState = specsForMethod.map(() => ({ callIndex: 0, calls: 0 }));
+      const allCallLog = [];
 
-      let callIndex = 0;
-      const callLog = [];
-
-      // Create the mock function - works with both jest.fn() and vi.fn()
-      const mockFn = (...actualArgs) => {
-        callLog.push(actualArgs);
-
-        // Verify when_args matchers
-        for (let i = 0; i < whenArgs.length; i++) {
-          if (actualArgs[i] !== undefined) {
-            this._assertArgMatch(whenArgs[i], actualArgs[i]);
-          }
-        }
-
-        // Apply mutate_args if configured
+      const invokeSpec = (spec, state, actualArgs) => {
+        state.calls += 1;
         if (spec.mutate_args) {
           for (const [idxStr, mutation] of Object.entries(spec.mutate_args)) {
             const idx = parseInt(idxStr, 10);
             if (actualArgs[idx] && typeof actualArgs[idx] === 'object' && typeof mutation === 'object') {
-              Object.assign(actualArgs[idx], mutation);
+              Object.assign(actualArgs[idx], this.dtoHydrator.hydrate(mutation, classRegistry));
             }
           }
         }
 
+        const returns = spec.returns || [];
         if (returns.length === 0) {
           return undefined;
         }
+        const retSpec = state.callIndex < returns.length ? returns[state.callIndex] : returns[returns.length - 1];
+        state.callIndex++;
 
-        const retSpec = callIndex < returns.length ? returns[callIndex] : returns[returns.length - 1];
-        callIndex++;
-
-        // Handle exception returns
         if (retSpec && retSpec.exception) {
           const ErrorClass = classRegistry[retSpec.exception.type] || Error;
           throw new ErrorClass(retSpec.exception.message || '');
         }
-
-        // Handle promise rejection
         if (retSpec && retSpec.reject) {
           const ErrorClass = classRegistry[retSpec.reject.type] || Error;
           return Promise.reject(new ErrorClass(retSpec.reject.message || ''));
         }
 
-        // Handle value returns (supports both schema v1 'return' and legacy 'value')
         let value;
         if (retSpec && retSpec.return !== undefined) {
           value = retSpec.return;
@@ -81,26 +71,76 @@ class MockBinder {
         return this.dtoHydrator.hydrate(value, classRegistry);
       };
 
-      // Attach metadata for inspection
-      mockFn._autotestCallLog = callLog;
-      mockFn._autotestSpec = spec;
+      const mockFn = (...actualArgs) => {
+        allCallLog.push(actualArgs);
 
+        if (specsForMethod.length === 1) {
+          const spec = specsForMethod[0];
+          const whenArgs = spec.when_args || [];
+          for (let i = 0; i < whenArgs.length; i++) {
+            if (actualArgs[i] !== undefined) {
+              this._assertArgMatch(whenArgs[i], actualArgs[i]);
+            }
+          }
+          return invokeSpec(spec, perSpecState[0], actualArgs);
+        }
+
+        // Multiple specs on same method: try `when_args` specs first without throwing, then catch-all
+        for (let sIdx = 0; sIdx < specsForMethod.length; sIdx++) {
+          const spec = specsForMethod[sIdx];
+          const whenArgs = spec.when_args || [];
+          if (whenArgs.length > 0 && this._matchesAllArgs(whenArgs, actualArgs)) {
+            return invokeSpec(spec, perSpecState[sIdx], actualArgs);
+          }
+        }
+        for (let sIdx = 0; sIdx < specsForMethod.length; sIdx++) {
+          const spec = specsForMethod[sIdx];
+          if (!spec.when_args || spec.when_args.length === 0) {
+            return invokeSpec(spec, perSpecState[sIdx], actualArgs);
+          }
+        }
+        return undefined;
+      };
+
+      mockFn._autotestCallLog = allCallLog;
+      mockFn._autotestSpec = specsForMethod[0];
       mock[methodName] = mockFn;
 
-      // Build verifier for call count
-      if (expectCalls !== null) {
-        verifiers.push(() => {
-          const actual = callLog.length;
-          if (actual !== expectCalls) {
-            throw new Error(
-              `Mock ${target}: expected ${expectCalls} call(s) but got ${actual}`
-            );
-          }
-        });
-      }
+      specsForMethod.forEach((spec, sIdx) => {
+        const expectCalls = spec.expect_calls !== undefined ? spec.expect_calls : null;
+        if (expectCalls !== null) {
+          verifiers.push(() => {
+            const actual = specsForMethod.length === 1 ? allCallLog.length : perSpecState[sIdx].calls;
+            if (actual !== expectCalls) {
+              throw new Error(
+                `Mock ${spec.target || methodName}: expected ${expectCalls} call(s) but got ${actual}`
+              );
+            }
+          });
+        }
+      });
     }
 
-    const finalMock = options.recursive ? this._createRecursiveProxy(mock, 0, 4) : mock;
+    const finalMock = options.recursive
+      ? this._createRecursiveProxy(mock, 0, 4, options.eventSink || null)
+      : mock;
+
+    if (Array.isArray(options.eventSink)) {
+      for (const evMethod of ['emit', 'dispatch', 'trigger']) {
+        if (typeof mock[evMethod] === 'function') {
+          const origFn = mock[evMethod];
+          mock[evMethod] = (...args) => {
+            if (args.length > 0 && args[0] !== undefined && args[0] !== null) {
+              const evName = typeof args[0] === 'string'
+                ? args[0]
+                : (args[0] && args[0].constructor ? args[0].constructor.name : String(args[0]));
+              options.eventSink.push({ name: evName, payload: args.slice(1) });
+            }
+            return origFn(...args);
+          };
+        }
+      }
+    }
 
     return {
       mock: finalMock,
@@ -112,7 +152,7 @@ class MockBinder {
     };
   }
 
-  _createRecursiveProxy(baseTarget = {}, depth = 0, maxDepth = 4) {
+  _createRecursiveProxy(baseTarget = {}, depth = 0, maxDepth = 4, eventSink = null) {
     const stubCache = new Map();
     const ignoredKeys = new Set([
       'then', 'catch', 'finally', '$$typeof', 'asymmetricMatch', 'nodeType',
@@ -156,7 +196,17 @@ class MockBinder {
           if (key === 'set' || key === 'add') {
             return proxy;
           }
-          if (/^(set|add|with|use|register|pipe|on|once|off|emit|subscribe|unsubscribe|append|prepend|push|configure|enable|disable)[A-Z_]?/.test(key)) {
+          if (/^(set|add|with|use|register|pipe|on|once|off|emit|dispatch|trigger|subscribe|unsubscribe|append|prepend|push|configure|enable|disable)[A-Z_]?/.test(key)) {
+            if ((key === 'emit' || key === 'dispatch' || key === 'trigger') && Array.isArray(eventSink) && _args.length > 0) {
+              const evName = typeof _args[0] === 'string'
+                ? _args[0]
+                : (_args[0] && _args[0].constructor ? _args[0].constructor.name : String(_args[0]));
+              const evEntry = { name: evName };
+              if (_args.length > 1) {
+                evEntry.payload = _args.slice(1);
+              }
+              eventSink.push(evEntry);
+            }
             return proxy;
           }
           if (/^(is|has|can|should|supports|contains|includes|exists)[A-Z]/.test(key)) {
@@ -176,7 +226,7 @@ class MockBinder {
             return '';
           }
           if (depth < maxDepth) {
-            return this._createRecursiveProxy({}, depth + 1, maxDepth);
+            return this._createRecursiveProxy({}, depth + 1, maxDepth, eventSink);
           }
           return {};
         };
@@ -253,6 +303,20 @@ class MockBinder {
     if (actual !== matcher) {
       throw new Error(`Argument mismatch: expected ${JSON.stringify(matcher)}, got ${JSON.stringify(actual)}`);
     }
+  }
+
+  _matchesAllArgs(whenArgs, actualArgs) {
+    for (let i = 0; i < whenArgs.length; i++) {
+      if (actualArgs[i] === undefined && whenArgs[i] !== undefined) {
+        return false;
+      }
+      try {
+        this._assertArgMatch(whenArgs[i], actualArgs[i]);
+      } catch (_) {
+        return false;
+      }
+    }
+    return true;
   }
 }
 

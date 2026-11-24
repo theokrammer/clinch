@@ -148,6 +148,45 @@ class OutcomeAsserter {
     if (expected.falsy === true) {
       this._assert(!actual, `Expected falsy value, got ${actual}`);
     }
+
+    // Check expected_events
+    if (Array.isArray(expected.expected_events) && expected.expected_events.length > 0) {
+      const actualEvents = Array.isArray(outcome.events) ? outcome.events : [];
+      const actualNames = actualEvents.map(ev => (typeof ev === 'string' ? ev : ev.name));
+      for (const expEv of expected.expected_events) {
+        const expName = typeof expEv === 'string' ? expEv : expEv.name;
+        if (expect) {
+          expect(actualNames).toContain(expName);
+        } else {
+          this._assert(
+            actualNames.includes(expName),
+            `Expected event "${expName}", got [${actualNames.join(', ')}]`
+          );
+        }
+        if (expEv && typeof expEv === 'object' && expEv.payload !== undefined) {
+          const matching = actualEvents.filter(ev => (typeof ev === 'string' ? ev : ev.name) === expName);
+          const expectedPayload = this._hydrateExpectedForActual(expEv.payload, undefined, classRegistry, expect);
+          const payloadMatched = matching.some(ev => {
+            if (!ev || typeof ev !== 'object' || ev.payload === undefined) return false;
+            try {
+              this._assertDeepEqual(ev.payload, expectedPayload);
+              return true;
+            } catch (_) {
+              return false;
+            }
+          });
+          if (!payloadMatched) {
+            if (expect && matching[0] && matching[0].payload !== undefined) {
+              expect(matching[0].payload).toEqual(expectedPayload);
+            } else {
+              throw new Error(
+                `Expected event "${expName}" with payload ${JSON.stringify(expectedPayload)}, got ${JSON.stringify(matching.map(e => e && e.payload))}`
+              );
+            }
+          }
+        }
+      }
+    }
   }
 
   _hydrateExpectedForActual(rawExpected, actual, classRegistry, expect) {

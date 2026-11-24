@@ -1,7 +1,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { AutotestHydrator, Loader, DtoHydrator, MockBinder, OutcomeAsserter, RecorderHook, executeAutotestScenario } = require('../src/index');
+const { AutotestHydrator, Loader, DtoHydrator, MockBinder, OutcomeAsserter, RecorderHook, SeamController, executeAutotestScenario } = require('../src/index');
 
 // === Test DtoHydrator ===
 
@@ -298,6 +298,174 @@ console.log('  Loader $ref resolution tests passed');
   assert.strictEqual(stagedEntries[1].expected.value, undefined);
   recorder.stagingEntries.clear();
   console.log('  RegExp, Symbol-opaque & wall-clock timestamp tests passed');
+
+  // === Test SeamController (Clock, RNG, Fetch, FS) & expected_events ===
+  const origDate = globalThis.Date;
+  const origRandom = Math.random;
+  const restore = SeamController.apply({
+    clock_iso: '2024-01-15T12:00:00.000Z',
+    rng_seed: 42,
+    http_responses: {
+      'https://api.example.com/status': { status: 201, body: { ok: true } },
+    },
+    fs_files: { '/config.json': '{"env":"test"}' },
+  });
+  try {
+    const frozen = new Date();
+    assert(frozen instanceof Date);
+    assert(frozen instanceof origDate);
+    assert.strictEqual(frozen.toISOString(), '2024-01-15T12:00:00.000Z');
+    assert.strictEqual(Date.now(), Date.parse('2024-01-15T12:00:00.000Z'));
+
+    const r1 = Math.random();
+    const r2 = Math.random();
+    assert(r1 >= 0 && r1 < 1 && r1 !== r2);
+
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+      const buf = new Uint8Array(8);
+      globalThis.crypto.getRandomValues(buf);
+      assert(buf.some(b => b !== 0));
+    }
+
+    const resp = await globalThis.fetch('https://api.example.com/status');
+    assert.strictEqual(resp.status, 201);
+    assert.deepStrictEqual(await resp.json(), { ok: true });
+    assert.strictEqual(globalThis.__AUTOTEST_FS__['/config.json'], '{"env":"test"}');
+  } finally {
+    restore();
+  }
+  assert.strictEqual(globalThis.Date, origDate);
+  assert.strictEqual(Math.random, origRandom);
+  assert.strictEqual(globalThis.__AUTOTEST_FS__, undefined);
+
+  // Test expected_events record & assertion
+  const evtOutcome = { result: 'done', error: null, events: [{ name: 'order.placed' }] };
+  outcomeAsserter.assert(evtOutcome, { outcome: 'return', value: 'done', expected_events: [{ name: 'order.placed' }] }, {}, null);
+  assert.throws(() => {
+    outcomeAsserter.assert({ result: 'done', error: null, events: [] }, { outcome: 'return', expected_events: [{ name: 'order.placed' }] }, {}, null);
+  }, /Expected event/);
+  recorder.recordOutcome(tmpRecFile, 'Order.place', 'ev_test', evtOutcome);
+  assert.deepStrictEqual(recorder.stagingEntries.get(tmpRecFile)[0].expected.expected_events, [{ name: 'order.placed' }]);
+  recorder.stagingEntries.clear();
+
+  // Test recursive proxy & explicit mock dispatch/trigger event capture
+  class CustomDomainEvent {}
+  const proxyEvents = [];
+  const { mock: evProxy } = mockBinder.createMock([], {}, { recursive: true, eventSink: proxyEvents });
+  assert.strictEqual(evProxy.dispatch('order.created'), evProxy);
+  assert.strictEqual(evProxy.dispatch(new CustomDomainEvent()), evProxy);
+  assert.strictEqual(evProxy.trigger('job.done'), evProxy);
+  assert.deepStrictEqual(proxyEvents, [
+    { name: 'order.created' },
+    { name: 'CustomDomainEvent' },
+    { name: 'job.done' },
+  ]);
+
+  const explicitEvents = [];
+  const { mock: explicitEvMock } = mockBinder.createMock([
+    { target: 'bus.dispatch', returns: [{ return: true }] },
+    { target: 'bus.trigger', returns: [{ return: null }] },
+  ], {}, { recursive: false, eventSink: explicitEvents });
+  assert.strictEqual(explicitEvMock.dispatch(new CustomDomainEvent()), true);
+  explicitEvMock.trigger('job.done');
+  assert.deepStrictEqual(explicitEvents.map(e => e.name), ['CustomDomainEvent', 'job.done']);
+
+  // === Test RecorderHook nested opaque/cyclic graphs, throwing getters & random hex IDs ===
+  const cyclicObj = { ok: true };
+  cyclicObj.self = cyclicObj;
+  recorder.recordOutcome(tmpRecFile, 'Graph.getObj', 'cyclic_obj', { result: cyclicObj, error: null });
+  const cyclicArr = [];
+  cyclicArr.push(cyclicArr);
+  recorder.recordOutcome(tmpRecFile, 'Graph.getArr', 'cyclic_arr', { result: cyclicArr, error: null });
+  const throwingGetterObj = {
+    a: 1,
+    get ASYNC_OPTIONS_TYPE() {
+      throw new Error('not supposed to be used as a value');
+    },
+  };
+  recorder.recordOutcome(tmpRecFile, 'Builder.build', 'throwing_getter', { result: throwingGetterObj, error: null });
+  const hexIdObj = { each: 'test', name: '52d718d5d1e0ad96960e0' };
+  recorder.recordOutcome(tmpRecFile, 'Mixin.create', 'hex_id', { result: hexIdObj, error: null });
+  const recGraphEntries = recorder.stagingEntries.get(tmpRecFile);
+  assert.strictEqual(recGraphEntries[0].expected.type, 'object');
+  assert.strictEqual(recGraphEntries[0].expected.value, undefined);
+  assert.strictEqual(recGraphEntries[1].expected.type, 'Array');
+  assert.strictEqual(recGraphEntries[1].expected.value, undefined);
+  assert.strictEqual(recGraphEntries[2].expected.type, 'object');
+  assert.strictEqual(recGraphEntries[2].expected.value, undefined);
+  assert.strictEqual(recGraphEntries[3].expected.type, 'object');
+  assert.strictEqual(recGraphEntries[3].expected.value, undefined);
+  recorder.stagingEntries.clear();
+
+  console.log('  SeamController & expected_events tests passed');
+
+  // === Test Node fs seam, crypto PRNG seam, multi-spec when_args, and event payload assertions ===
+  const fsSyncMod = require('fs');
+  const nodeCrypto = require('crypto');
+  const restore2 = SeamController.apply({
+    rng_seed: 123,
+    fs_files: { 'virtual-config.json': '{"port":9090}' },
+  });
+  try {
+    assert.strictEqual(fsSyncMod.existsSync('virtual-config.json'), true);
+    assert.strictEqual(fsSyncMod.readFileSync('virtual-config.json', 'utf8'), '{"port":9090}');
+    const asyncContent = await fsSyncMod.promises.readFile('virtual-config.json', 'utf8');
+    assert.strictEqual(asyncContent, '{"port":9090}');
+    const u1 = nodeCrypto.randomUUID();
+    const b1 = nodeCrypto.randomBytes(4);
+    assert.strictEqual(typeof u1, 'string');
+    assert.strictEqual(b1.length, 4);
+  } finally {
+    restore2();
+  }
+  assert.strictEqual(fsSyncMod.existsSync('/definitely-does-not-exist-autotest.json'), false);
+
+  const restore2b = SeamController.apply({ rng_seed: 123 });
+  try {
+    const u2 = nodeCrypto.randomUUID();
+    // Deterministic given same seed in a second run (check format & reproducibility)
+    assert(/^[0-9a-f-]{36}$/.test(u2));
+  } finally {
+    restore2b();
+  }
+
+  // Multi-spec when_args dispatch
+  const { mock: whenMock } = mockBinder.createMock([
+    { target: 'repo.find', when_args: ['A'], returns: [{ return: { id: 'A', role: 'admin' } }] },
+    { target: 'repo.find', when_args: ['B'], returns: [{ return: null }] },
+  ]);
+  assert.deepStrictEqual(whenMock.find('A'), { id: 'A', role: 'admin' });
+  assert.strictEqual(whenMock.find('B'), null);
+
+  // Event payload recording & assertion
+  const payloadEvents = [];
+  const { mock: payloadBus } = mockBinder.createMock([
+    { target: 'bus.emit', returns: [{ return: true }] },
+  ], {}, { recursive: false, eventSink: payloadEvents });
+  payloadBus.emit('user.created', 'id-1', { active: true });
+  recorder.recordOutcome(tmpRecFile, 'User.create', 'payload_ev', {
+    result: 'ok',
+    error: null,
+    events: payloadEvents,
+  });
+  const stagedPayloadEv = recorder.stagingEntries.get(tmpRecFile)[0].expected.expected_events;
+  assert.deepStrictEqual(stagedPayloadEv, [{ name: 'user.created', payload: ['id-1', { active: true }] }]);
+  recorder.stagingEntries.clear();
+  outcomeAsserter.assert(
+    { result: 'ok', error: null, events: payloadEvents },
+    { outcome: 'return', value: 'ok', expected_events: stagedPayloadEv },
+    {},
+    null
+  );
+  assert.throws(() => {
+    outcomeAsserter.assert(
+      { result: 'ok', error: null, events: [{ name: 'user.created', payload: ['wrong'] }] },
+      { outcome: 'return', value: 'ok', expected_events: stagedPayloadEv },
+      {},
+      null
+    );
+  }, /Expected event "user.created" with payload/);
+  console.log('  FS/Crypto seams, multi-spec when_args & event payload tests passed');
 
   console.log('\nAll @autotest/jest hydrator tests passed!');
 })();

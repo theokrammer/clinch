@@ -13,11 +13,12 @@ class TargetInvoker {
    * @param {object} classRegistry - Map of type names to constructors
    * @returns {Promise<{ result: any, error: any }>}
    */
-  async invoke(targetDef, scenarioSpec, mockInstances, classRegistry) {
+  async invoke(targetDef, scenarioSpec, mockInstances, classRegistry, options = {}) {
     const targetId = targetDef.id;
     const parts = targetId.split('.');
     const className = parts[0];
     const methodName = parts[1];
+    const capturedEvents = Array.isArray(options.eventSink) ? options.eventSink : [];
 
     const TargetClass = classRegistry[className];
     if (!TargetClass) {
@@ -107,12 +108,34 @@ class TargetInvoker {
         if (typeof instance[methodName] !== 'function') {
           throw new Error(`Method ${methodName} not found on ${className}`);
         }
-        result = instance[methodName](...inputs);
+        const origSpies = [];
+        for (const evFn of ['emit', 'dispatch']) {
+          if (typeof instance[evFn] === 'function') {
+            const orig = instance[evFn];
+            origSpies.push([evFn, orig]);
+            instance[evFn] = (...evArgs) => {
+              if (evArgs.length > 0) {
+                const evName = typeof evArgs[0] === 'string'
+                  ? evArgs[0]
+                  : (evArgs[0] && evArgs[0].constructor ? evArgs[0].constructor.name : String(evArgs[0]));
+                capturedEvents.push({ name: evName });
+              }
+              return orig.apply(instance, evArgs);
+            };
+          }
+        }
+        try {
+          result = instance[methodName](...inputs);
+        } finally {
+          for (const [evFn, orig] of origSpies) {
+            instance[evFn] = orig;
+          }
+        }
       }
 
       // Await if result is a promise (with fast timeout guard for unresolving stub callbacks)
       if (result && typeof result.then === 'function') {
-        result = await this._awaitWithTimeout(result, 250);
+        result = await this._awaitWithTimeout(result, 750);
       }
 
       // Higher-order function invocation (e.g. factory/decorator/middleware creators)
@@ -128,13 +151,13 @@ class TargetInvoker {
           }
         }
         if (result && typeof result.then === 'function') {
-          result = await this._awaitWithTimeout(result, 250);
+          result = await this._awaitWithTimeout(result, 750);
         }
       }
 
-      return { result, error: null };
+      return { result, error: null, events: capturedEvents };
     } catch (error) {
-      return { result: null, error };
+      return { result: null, error, events: capturedEvents };
     } finally {
       if (typeof Reflect !== 'undefined' && typeof Reflect.deleteMetadata === 'function') {
         for (const [k, tgt] of seededTargets) {
