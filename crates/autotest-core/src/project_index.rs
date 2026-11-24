@@ -2,6 +2,21 @@ use std::collections::{BTreeMap, HashMap};
 use regex::Regex;
 use crate::ir::{FactorySignature, ParameterDefinition, ScenarioDocument, TargetKind};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumCaseEntry {
+    pub case_name: String,
+    pub value: Option<serde_json::Value>,
+    pub is_php_enum: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassPropMethodEntry {
+    pub method: String,
+    pub parameters: Vec<ParameterDefinition>,
+    pub reads_props: Vec<String>,
+    pub writes_props: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ClassIndexEntry {
     pub name: String,
@@ -13,6 +28,7 @@ pub struct ClassIndexEntry {
     pub static_factories: Vec<FactorySignature>,
     pub mutators: Vec<(String, Vec<ParameterDefinition>)>,
     pub method_return_types: BTreeMap<String, String>,
+    pub prop_methods: Vec<ClassPropMethodEntry>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +39,14 @@ pub struct ProjectIndex {
     pub interface_methods: BTreeMap<String, BTreeMap<String, String>>,
     pub string_constants: BTreeMap<String, String>,
     pub lookup_table_keys: BTreeMap<String, Vec<String>>,
+    pub scoped_lookup_table_keys: BTreeMap<(String, String), Vec<String>>,
+    pub enum_cases: BTreeMap<String, Vec<EnumCaseEntry>>,
+    pub literal_type_aliases: BTreeMap<String, Vec<serde_json::Value>>,
+    pub const_object_values: BTreeMap<String, Vec<serde_json::Value>>,
+    pub const_object_keys: BTreeMap<String, Vec<serde_json::Value>>,
+    pub const_union_refs: BTreeMap<String, (String, bool)>,
+    pub discriminated_unions: BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>>,
+    pub class_extends: BTreeMap<String, String>,
     pub method_param_constraints: BTreeMap<String, Vec<Vec<String>>>,
 }
 
@@ -95,6 +119,7 @@ impl ProjectIndex {
                 static_factories: target.signature.static_factories.clone(),
                 mutators: Vec::new(),
                 method_return_types: BTreeMap::new(),
+                prop_methods: Vec::new(),
             });
 
             if entry.source_file.is_empty() {
@@ -121,6 +146,20 @@ impl ProjectIndex {
                 && !entry.mutators.iter().any(|(m, _)| m == method_name)
             {
                 entry.mutators.push((method_name.to_string(), target.signature.parameters.clone()));
+            }
+
+            let has_unmockable = target.detected_side_effects.iter().any(|e| !e.mockable);
+            if target.kind == TargetKind::Method
+                && !has_unmockable
+                && (!target.reads_props.is_empty() || !target.writes_props.is_empty())
+                && !entry.prop_methods.iter().any(|pm| pm.method == method_name)
+            {
+                entry.prop_methods.push(ClassPropMethodEntry {
+                    method: method_name.to_string(),
+                    parameters: target.signature.parameters.clone(),
+                    reads_props: target.reads_props.clone(),
+                    writes_props: target.writes_props.clone(),
+                });
             }
 
             self.short_name_map.entry(short).or_insert_with(|| class_name.to_string());
@@ -152,10 +191,12 @@ impl ProjectIndex {
     ) {
         if is_php {
             self.index_php_interfaces(content);
+            self.index_php_enums(content);
             self.index_php_lookup_tables(project_dir, source_file, content);
         } else {
             self.index_ts_constants_and_interfaces(content);
-            self.index_ts_lookup_tables(content);
+            self.index_ts_enums_and_literals(content);
+            self.index_ts_lookup_tables(source_file, content);
         }
     }
 
@@ -177,6 +218,25 @@ impl ProjectIndex {
     }
 
     pub fn resolve_dynamic_constraints(&self, constraints: &[String], depth: usize) -> Vec<String> {
+        self.resolve_dynamic_constraints_for_file("", constraints, depth)
+    }
+
+    pub fn lookup_keys_for_file(&self, source_file: &str, table: &str) -> Option<&[String]> {
+        let norm_file = source_file.replace('\\', "/");
+        if !norm_file.is_empty() {
+            if let Some(keys) = self.scoped_lookup_table_keys.get(&(norm_file, table.to_string())) {
+                return Some(keys.as_slice());
+            }
+        }
+        self.lookup_table_keys.get(table).map(|v| v.as_slice())
+    }
+
+    pub fn resolve_dynamic_constraints_for_file(
+        &self,
+        source_file: &str,
+        constraints: &[String],
+        depth: usize,
+    ) -> Vec<String> {
         let mut out = Vec::new();
         for c in constraints {
             if !c.starts_with("lookup_key:") && !c.starts_with("forward:") && !out.contains(c) {
@@ -188,7 +248,7 @@ impl ProjectIndex {
         }
         for c in constraints {
             if let Some(table) = c.strip_prefix("lookup_key:") {
-                if let Some(keys) = self.lookup_table_keys.get(table) {
+                if let Some(keys) = self.lookup_keys_for_file(source_file, table) {
                     if let Some(first) = keys.first() {
                         let v = format!("valid:{}", first);
                         if !out.contains(&v) {
@@ -207,7 +267,8 @@ impl ProjectIndex {
                     if let Ok(arg_idx) = idx_str.parse::<usize>() {
                         if let Some(callee_params) = self.method_param_constraints.get(callee) {
                             if let Some(target_c) = callee_params.get(arg_idx) {
-                                let resolved = self.resolve_dynamic_constraints(target_c, depth + 1);
+                                let resolved =
+                                    self.resolve_dynamic_constraints_for_file(source_file, target_c, depth + 1);
                                 for rc in resolved {
                                     if !rc.starts_with("forward:")
                                         && !rc.starts_with("lookup_key:")
@@ -256,6 +317,8 @@ impl ProjectIndex {
                 }
             }
             if !name.is_empty() && !keys.is_empty() {
+                self.scoped_lookup_table_keys
+                    .insert((source_file.replace('\\', "/"), name.clone()), keys.clone());
                 self.lookup_table_keys.insert(name, keys);
             }
         }
@@ -286,6 +349,8 @@ impl ProjectIndex {
                         }
                     }
                     if !keys.is_empty() {
+                        self.scoped_lookup_table_keys
+                            .insert((source_file.replace('\\', "/"), var_name.clone()), keys.clone());
                         self.lookup_table_keys.insert(var_name.clone(), keys.clone());
                         // Also check if `$this->prop = $varName;` assigns it to a property
                         let assign_re = Regex::new(&format!(
@@ -294,8 +359,10 @@ impl ProjectIndex {
                         ))
                         .unwrap();
                         for a_cap in assign_re.captures_iter(content) {
-                            self.lookup_table_keys
-                                .insert(a_cap[1].to_string(), keys.clone());
+                            let prop_name = a_cap[1].to_string();
+                            self.scoped_lookup_table_keys
+                                .insert((source_file.replace('\\', "/"), prop_name.clone()), keys.clone());
+                            self.lookup_table_keys.insert(prop_name, keys.clone());
                         }
                     }
                 }
@@ -303,7 +370,8 @@ impl ProjectIndex {
         }
     }
 
-    fn index_ts_lookup_tables(&mut self, content: &str) {
+    fn index_ts_lookup_tables(&mut self, source_file: &str, content: &str) {
+        let norm_file = source_file.replace('\\', "/");
         let obj_re = Regex::new(
             r"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_]+)(?:\s*:[^=]+)?\s*=\s*\{"
         ).unwrap();
@@ -325,8 +393,252 @@ impl ProjectIndex {
                     }
                 }
                 if !keys.is_empty() {
+                    self.scoped_lookup_table_keys
+                        .insert((norm_file.clone(), name.clone()), keys.clone());
                     self.lookup_table_keys.insert(name, keys);
                 }
+            }
+        }
+
+        // Map/Set literals: const TBL = new Map([['k1', v1], ...]) or new Set(['k1', 'k2'])
+        let map_re = Regex::new(
+            r"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_]+)(?:\s*:[^=]+)?\s*=\s*new\s+(Map|Set)(?:<[^>]+>)?\s*\(\s*\["
+        ).unwrap();
+        let set_item_re = Regex::new(r#"['"]([A-Za-z0-9_./:-]{1,32})['"]"#).unwrap();
+        let map_entry_re = Regex::new(r#"\[\s*['"]([A-Za-z0-9_./:-]{1,32})['"]\s*,"#).unwrap();
+        for cap in map_re.captures_iter(content) {
+            let name = cap[1].to_string();
+            let kind = &cap[2];
+            let bracket_pos = cap.get(0).unwrap().end() - 1;
+            if let Some(body) = extract_bracketed_block(&content[bracket_pos..]) {
+                let mut keys = Vec::new();
+                let item_re = if kind == "Map" { &map_entry_re } else { &set_item_re };
+                for k_cap in item_re.captures_iter(&body) {
+                    let ks = k_cap[1].to_string();
+                    if !keys.contains(&ks) {
+                        keys.push(ks);
+                        if keys.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+                if !keys.is_empty() {
+                    self.scoped_lookup_table_keys
+                        .insert((norm_file.clone(), name.clone()), keys.clone());
+                    self.lookup_table_keys.insert(name, keys);
+                }
+            }
+        }
+    }
+
+    fn index_php_enums(&mut self, content: &str) {
+        let ns_re = Regex::new(r"namespace\s+([^;{\s]+);").unwrap();
+        let namespace = ns_re
+            .captures(content)
+            .map(|c| c[1].trim().to_string())
+            .unwrap_or_default();
+
+        let enum_re = Regex::new(
+            r"(?m)^\s*enum\s+([A-Za-z0-9_]+)(?:\s*:\s*(?:string|int))?(?:\s+implements\s+[^{]+)?\s*\{"
+        ).unwrap();
+        let case_re = Regex::new(
+            r#"(?m)^\s*case\s+([A-Za-z0-9_]+)(?:\s*=\s*(?:'([^']*)'|"([^"]*)"|(-?\d+)))?\s*;"#
+        ).unwrap();
+
+        for cap in enum_re.captures_iter(content) {
+            let short = cap[1].to_string();
+            let full = if namespace.is_empty() {
+                short.clone()
+            } else {
+                format!("{}\\{}", namespace, short)
+            };
+            let start = cap.get(0).unwrap().end() - 1;
+            let body = extract_braced_block(&content[start..]).unwrap_or_default();
+
+            let mut entries = Vec::new();
+            for c_cap in case_re.captures_iter(&body) {
+                let case_name = c_cap[1].to_string();
+                let value = if let Some(s) = c_cap.get(2).or_else(|| c_cap.get(3)) {
+                    Some(serde_json::json!(s.as_str()))
+                } else if let Some(n) = c_cap.get(4) {
+                    n.as_str().parse::<i64>().ok().map(|v| serde_json::json!(v))
+                } else {
+                    None
+                };
+                entries.push(EnumCaseEntry {
+                    case_name,
+                    value,
+                    is_php_enum: true,
+                });
+                if entries.len() >= 6 {
+                    break;
+                }
+            }
+            if !entries.is_empty() {
+                self.enum_cases.insert(full, entries);
+            }
+        }
+    }
+
+    fn index_ts_enums_and_literals(&mut self, content: &str) {
+        let enum_re = Regex::new(
+            r"(?m)^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z0-9_]+)\s*\{"
+        ).unwrap();
+        let member_re = Regex::new(
+            r#"^\s*([A-Za-z0-9_]+)(?:\s*=\s*(?:'([^']*)'|"([^"]*)"|(-?\d+)))?\s*$"#
+        ).unwrap();
+
+        for cap in enum_re.captures_iter(content) {
+            let enum_name = cap[1].to_string();
+            let start = cap.get(0).unwrap().end() - 1;
+            let body = extract_braced_block(&content[start..]).unwrap_or_default();
+
+            let mut entries = Vec::new();
+            let mut next_num: i64 = 0;
+            for raw_member in body.split([',', '\n']) {
+                let cleaned = raw_member.split("//").next().unwrap_or("").trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if let Some(m_cap) = member_re.captures(cleaned) {
+                    let case_name = m_cap[1].to_string();
+                    let value = if let Some(s) = m_cap.get(2).or_else(|| m_cap.get(3)) {
+                        serde_json::json!(s.as_str())
+                    } else if let Some(n) = m_cap.get(4) {
+                        let parsed = n.as_str().parse::<i64>().unwrap_or(next_num);
+                        next_num = parsed + 1;
+                        serde_json::json!(parsed)
+                    } else {
+                        let v = serde_json::json!(next_num);
+                        next_num += 1;
+                        v
+                    };
+                    entries.push(EnumCaseEntry {
+                        case_name,
+                        value: Some(value),
+                        is_php_enum: false,
+                    });
+                    if entries.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+            if !entries.is_empty() {
+                self.enum_cases.insert(enum_name, entries);
+            }
+        }
+
+        // `as const` objects: export const ROLES = { ADMIN: 'admin', USER: 'user' } as const
+        let as_const_re = Regex::new(
+            r"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_]+)\s*=\s*\{"
+        ).unwrap();
+        let kv_re = Regex::new(
+            r#"(?m)(?:['"]([A-Za-z0-9_./:-]{1,32})['"]|([A-Za-z_][A-Za-z0-9_]{0,31}))\s*:\s*(?:'([^']*)'|"([^"]*)"|(-?\d+))"#
+        ).unwrap();
+        for cap in as_const_re.captures_iter(content) {
+            let name = cap[1].to_string();
+            let start = cap.get(0).unwrap().end() - 1;
+            if let Some(block) = extract_braced_block(&content[start..]) {
+                let after_block = content.get(start + block.len() + 2..).unwrap_or("").trim_start();
+                if after_block.starts_with("as const") {
+                    let mut keys = Vec::new();
+                    let mut vals = Vec::new();
+                    for kv_cap in kv_re.captures_iter(&block) {
+                        if let Some(k) = kv_cap.get(1).or_else(|| kv_cap.get(2)) {
+                            keys.push(serde_json::json!(k.as_str()));
+                        }
+                        if let Some(s) = kv_cap.get(3).or_else(|| kv_cap.get(4)) {
+                            let v = serde_json::json!(s.as_str());
+                            if !vals.contains(&v) {
+                                vals.push(v);
+                            }
+                        } else if let Some(n) = kv_cap.get(5) {
+                            if let Ok(num) = n.as_str().parse::<i64>() {
+                                let v = serde_json::json!(num);
+                                if !vals.contains(&v) {
+                                    vals.push(v);
+                                }
+                            }
+                        }
+                        if keys.len() >= 6 && vals.len() >= 6 {
+                            break;
+                        }
+                    }
+                    keys.truncate(6);
+                    vals.truncate(6);
+                    if vals.len() >= 2 {
+                        self.const_object_values.insert(name.clone(), vals);
+                    }
+                    if keys.len() >= 2 {
+                        self.const_object_keys.insert(name, keys);
+                    }
+                }
+            }
+        }
+
+        // Type aliases: literal unions, `as const` value/key unions, and discriminated tagged unions
+        let type_decl_re = Regex::new(r"(?m)^\s*(?:export\s+)?type\s+([A-Za-z0-9_]+)\s*=").unwrap();
+        let typeof_val_re = Regex::new(
+            r"^\(?\s*typeof\s+([A-Za-z0-9_]+)\s*\)?\[\s*keyof\s+typeof\s+([A-Za-z0-9_]+)\s*\]$"
+        ).unwrap();
+        let keyof_re = Regex::new(r"^keyof\s+typeof\s+([A-Za-z0-9_]+)$").unwrap();
+        for cap in type_decl_re.captures_iter(content) {
+            let alias_name = cap[1].to_string();
+            let after_eq = &content[cap.get(0).unwrap().end()..];
+            let Some(rhs_raw) = extract_ts_type_alias_rhs(after_eq) else {
+                continue;
+            };
+            let rhs = rhs_raw.trim();
+
+            if let Some(tv_cap) = typeof_val_re.captures(rhs) {
+                let obj_name = tv_cap[1].to_string();
+                if obj_name == tv_cap[2].trim() {
+                    self.const_union_refs.insert(alias_name.clone(), (obj_name.clone(), false));
+                    if let Some(vals) = self.const_object_values.get(&obj_name) {
+                        self.literal_type_aliases.insert(alias_name, vals.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(ko_cap) = keyof_re.captures(rhs) {
+                let obj_name = ko_cap[1].to_string();
+                self.const_union_refs.insert(alias_name.clone(), (obj_name.clone(), true));
+                if let Some(keys) = self.const_object_keys.get(&obj_name) {
+                    self.literal_type_aliases.insert(alias_name, keys.clone());
+                }
+                continue;
+            }
+
+            if rhs.contains('{') && !rhs.contains("=>") {
+                if let Some(arms) = parse_discriminated_union_arms(rhs) {
+                    self.discriminated_unions.insert(alias_name, arms);
+                }
+                continue;
+            }
+            if rhs.contains('{') || rhs.contains("=>") {
+                continue;
+            }
+            let mut vals = Vec::new();
+            let mut all_literals = true;
+            for raw_part in rhs.split('|') {
+                let p = raw_part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                if (p.starts_with('\'') && p.ends_with('\'') && p.len() >= 2)
+                    || (p.starts_with('"') && p.ends_with('"') && p.len() >= 2)
+                {
+                    vals.push(serde_json::json!(&p[1..p.len() - 1]));
+                } else if let Ok(n) = p.parse::<i64>() {
+                    vals.push(serde_json::json!(n));
+                } else {
+                    all_literals = false;
+                    break;
+                }
+            }
+            if all_literals && vals.len() >= 2 {
+                vals.truncate(6);
+                self.literal_type_aliases.insert(alias_name, vals);
             }
         }
     }
@@ -387,6 +699,21 @@ impl ProjectIndex {
                 self.interface_methods.entry(iface_short).or_insert(methods);
             }
         }
+
+        let ext_re = Regex::new(
+            r"(?m)^\s*(?:final\s+|readonly\s+|abstract\s+)*class\s+([A-Za-z0-9_]+)\s+extends\s+([A-Za-z0-9_\\]+)"
+        ).unwrap();
+        for cap in ext_re.captures_iter(content) {
+            let sub_short = cap[1].to_string();
+            let sub_full = if namespace.is_empty() {
+                sub_short.clone()
+            } else {
+                format!("{}\\{}", namespace, sub_short)
+            };
+            let sup_full = resolve_php_type_str(cap[2].trim(), &namespace, &use_map);
+            self.class_extends.insert(sub_full, sup_full.clone());
+            self.class_extends.entry(sub_short).or_insert(sup_full);
+        }
     }
 
     fn index_ts_constants_and_interfaces(&mut self, content: &str) {
@@ -429,6 +756,79 @@ impl ProjectIndex {
                 self.interface_methods.insert(iface_name, methods);
             }
         }
+
+        let ext_re = Regex::new(
+            r"(?m)^\s*(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z0-9_]+)(?:<[^>]+>)?\s+extends\s+([A-Za-z0-9_.]+)"
+        ).unwrap();
+        for cap in ext_re.captures_iter(content) {
+            self.class_extends.insert(cap[1].to_string(), cap[2].to_string());
+        }
+    }
+
+    pub fn resolve_enum(&self, type_name: &str) -> Option<(String, &[EnumCaseEntry])> {
+        let clean = clean_type_token(type_name);
+        if let Some(cases) = self.enum_cases.get(clean) {
+            return Some((clean.to_string(), cases.as_slice()));
+        }
+        let short = short_name_of(clean);
+        for (fqcn, cases) in &self.enum_cases {
+            if short_name_of(fqcn) == short {
+                return Some((fqcn.clone(), cases.as_slice()));
+            }
+        }
+        None
+    }
+
+    pub fn resolve_literal_alias(&self, type_name: &str) -> Option<&[serde_json::Value]> {
+        let clean = clean_type_token(type_name);
+        if let Some(vals) = self.literal_type_aliases.get(clean) {
+            return Some(vals.as_slice());
+        }
+        if let Some((obj_name, is_keyof)) = self.const_union_refs.get(clean) {
+            let map = if *is_keyof {
+                &self.const_object_keys
+            } else {
+                &self.const_object_values
+            };
+            if let Some(vals) = map.get(obj_name) {
+                return Some(vals.as_slice());
+            }
+        }
+        None
+    }
+
+    pub fn resolve_discriminated_union(&self, type_name: &str) -> Option<&[serde_json::Map<String, serde_json::Value>]> {
+        let clean = clean_type_token(type_name);
+        self.discriminated_unions.get(clean).map(|v| v.as_slice())
+    }
+
+    pub fn collect_inherited_prop_methods(&self, class_name: &str) -> Vec<ClassPropMethodEntry> {
+        let mut out: Vec<ClassPropMethodEntry> = Vec::new();
+        let mut seen_methods = std::collections::HashSet::new();
+        let mut visited_classes = std::collections::HashSet::new();
+        let mut cur = Some(clean_type_token(class_name).to_string());
+        let mut depth = 0usize;
+
+        while let Some(cname) = cur {
+            if depth >= 5 || !visited_classes.insert(cname.clone()) {
+                break;
+            }
+            if let Some(cls) = self.resolve_class(&cname) {
+                for pm in &cls.prop_methods {
+                    if seen_methods.insert(pm.method.clone()) {
+                        out.push(pm.clone());
+                    }
+                }
+            }
+            let next = self
+                .class_extends
+                .get(&cname)
+                .or_else(|| self.class_extends.get(short_name_of(&cname)))
+                .cloned();
+            cur = next;
+            depth += 1;
+        }
+        out
     }
 
     pub fn resolve_class(&self, type_name: &str) -> Option<&ClassIndexEntry> {
@@ -546,6 +946,27 @@ fn is_mutator_method_name(method: &str) -> bool {
         || m == "action"
 }
 
+fn extract_bracketed_block(source: &str) -> Option<String> {
+    let mut depth = 0usize;
+    let mut started = false;
+    let mut start_idx = 0usize;
+    for (i, c) in source.char_indices() {
+        if c == '[' {
+            if !started {
+                started = true;
+                start_idx = i;
+            }
+            depth += 1;
+        } else if c == ']' && started {
+            depth -= 1;
+            if depth == 0 {
+                return Some(source[start_idx + 1..i].to_string());
+            }
+        }
+    }
+    None
+}
+
 fn extract_braced_block(source: &str) -> Option<String> {
     let mut depth = 0usize;
     let mut started = false;
@@ -618,6 +1039,195 @@ fn resolve_php_type_str(raw: &str, namespace: &str, use_map: &HashMap<String, St
         })
         .collect();
     parts.join("|")
+}
+
+/// Synthesize a counter-example string that is guaranteed NOT to match `raw_pattern` (when possible).
+pub fn invalid_sample_from_regex(raw_pattern: &str) -> Option<String> {
+    let trimmed = raw_pattern.trim().trim_matches('\'').trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (body, flags) = unwrap_regex_delimiters(trimmed);
+    let extended = flags.contains('x') || (body.contains('\n') && body.contains('#'));
+    let cleaned = if extended {
+        strip_extended_regex_whitespace_and_comments(body)
+    } else {
+        body.to_string()
+    };
+
+    let compiled_str = if flags.contains('i') {
+        format!("(?i){}", cleaned)
+    } else {
+        cleaned
+    };
+
+    let static_candidates = ["!!!INVALID!!!", "___", "0", ""];
+    match Regex::new(&compiled_str) {
+        Ok(re) => {
+            if let Some(hit) = static_candidates.into_iter().find(|c| !re.is_match(c)) {
+                return Some(hit.to_string());
+            }
+            // Generative structural counter-example synthesis when all static candidates match
+            let mut gen_candidates: Vec<String> = vec![" ".to_string()];
+            if let Some(base) = sample_from_regex(raw_pattern) {
+                if base.len() > 1 {
+                    gen_candidates.push(base[..base.len() - 1].to_string());
+                    gen_candidates.push(base[1..].to_string());
+                }
+                let flip_char = |c: char| -> char {
+                    if c.is_ascii_uppercase() {
+                        c.to_ascii_lowercase()
+                    } else if c.is_ascii_lowercase() {
+                        '9'
+                    } else if c.is_ascii_digit() {
+                        'z'
+                    } else {
+                        'a'
+                    }
+                };
+                if let Some(first) = base.chars().next() {
+                    let tail: String = base.chars().skip(1).collect();
+                    gen_candidates.push(format!("{}{}", flip_char(first), tail));
+                }
+                let flipped_all: String = base.chars().map(flip_char).collect();
+                gen_candidates.push(flipped_all);
+                gen_candidates.push(format!("{} ", base));
+                gen_candidates.push(format!(" {}", base));
+                gen_candidates.push(format!("@{}@", base));
+                gen_candidates.push(format!("{}{}XYZ!@#999", base, base));
+            }
+            gen_candidates.into_iter().find(|c| !re.is_match(c))
+        }
+        Err(_) => Some("!!!INVALID!!!".to_string()),
+    }
+}
+
+fn extract_ts_type_alias_rhs(after_eq: &str) -> Option<&str> {
+    let mut depth_brace = 0usize;
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, ch) in after_eq.char_indices() {
+        if i > 2000 {
+            return None;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '{' if !in_single && !in_double => depth_brace += 1,
+            '}' if !in_single && !in_double => depth_brace = depth_brace.saturating_sub(1),
+            '(' if !in_single && !in_double => depth_paren += 1,
+            ')' if !in_single && !in_double => depth_paren = depth_paren.saturating_sub(1),
+            '[' if !in_single && !in_double => depth_bracket += 1,
+            ']' if !in_single && !in_double => depth_bracket = depth_bracket.saturating_sub(1),
+            ';' if !in_single && !in_double && depth_brace == 0 && depth_paren == 0 && depth_bracket == 0 => {
+                return Some(&after_eq[..i]);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_union_arms(rhs: &str) -> Vec<String> {
+    let mut arms = Vec::new();
+    let mut cur = String::new();
+    let mut depth_brace = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    for ch in rhs.chars() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '{' if !in_single && !in_double => {
+                depth_brace += 1;
+                cur.push(ch);
+            }
+            '}' if !in_single && !in_double => {
+                depth_brace = depth_brace.saturating_sub(1);
+                cur.push(ch);
+            }
+            '|' if depth_brace == 0 && !in_single && !in_double => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    arms.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        arms.push(t.to_string());
+    }
+    arms
+}
+
+fn parse_discriminated_union_arms(rhs: &str) -> Option<Vec<serde_json::Map<String, serde_json::Value>>> {
+    let arms_raw = split_top_level_union_arms(rhs);
+    if arms_raw.len() < 2 {
+        return None;
+    }
+    let field_re = Regex::new(
+        r#"([A-Za-z_][A-Za-z0-9_]*)\??\s*:\s*([^;,\n}]+)"#
+    ).ok()?;
+    let mut parsed_arms = Vec::new();
+    let mut has_discriminant = false;
+
+    for arm in arms_raw.into_iter().take(4) {
+        let trimmed = arm.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            return None;
+        }
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut obj = serde_json::Map::new();
+        for cap in field_re.captures_iter(inner) {
+            let fname = cap[1].to_string();
+            let fty = cap[2].trim();
+            let val = if (fty.starts_with('\'') && fty.ends_with('\'') && fty.len() >= 2)
+                || (fty.starts_with('"') && fty.ends_with('"') && fty.len() >= 2)
+            {
+                has_discriminant = true;
+                serde_json::json!(&fty[1..fty.len() - 1])
+            } else if let Ok(n) = fty.parse::<i64>() {
+                has_discriminant = true;
+                serde_json::json!(n)
+            } else if fty == "true" || fty == "false" {
+                has_discriminant = true;
+                serde_json::json!(fty == "true")
+            } else if fty == "number" {
+                serde_json::json!(1)
+            } else if fty == "string" {
+                serde_json::json!("test")
+            } else if fty == "boolean" {
+                serde_json::json!(true)
+            } else if fty.ends_with("[]") {
+                serde_json::json!(["test"])
+            } else {
+                serde_json::json!({})
+            };
+            obj.insert(fname, val);
+        }
+        if obj.is_empty() {
+            return None;
+        }
+        parsed_arms.push(obj);
+    }
+
+    if has_discriminant && parsed_arms.len() >= 2 {
+        Some(parsed_arms)
+    } else {
+        None
+    }
 }
 
 /// Deterministic Regex-to-Sample String Generator.
@@ -1054,5 +1664,152 @@ mod tests {
 
         let iso_currency = "/^[A-Z]{3}$/";
         assert_eq!(sample_from_regex(iso_currency).as_deref(), Some("AAA"));
+    }
+
+    #[test]
+    fn test_enums_literal_unions_scoped_tables_and_invalid_regex() {
+        let mut idx = ProjectIndex::new();
+        idx.index_source_metadata_with_dir(
+            None,
+            "src/Enums.php",
+            r#"<?php
+            namespace Billing;
+            enum Currency: string {
+                case EUR = 'EUR';
+                case USD = 'USD';
+            }
+            const RATES = ['EUR' => 1, 'GBP' => 2];
+            "#,
+            true,
+        );
+        idx.index_source_metadata_with_dir(
+            None,
+            "src/other.php",
+            "<?php\nconst RATES = ['JPY' => 150];\n",
+            true,
+        );
+        idx.index_source_metadata_with_dir(
+            None,
+            "src/types.ts",
+            r#"
+            export enum Status { Active = 'active', Disabled = 'disabled' }
+            export type SortDir = 'asc' | 'desc';
+            export const ALLOWED = new Set(['read', 'write']);
+            export const ALGS = new Map([['HS256', 1], ['RS256', 2]]);
+            "#,
+            false,
+        );
+
+        let (fqcn, php_cases) = idx.resolve_enum("Currency").unwrap();
+        assert_eq!(fqcn, "Billing\\Currency");
+        assert_eq!(php_cases.len(), 2);
+        assert!(php_cases[0].is_php_enum);
+        assert_eq!(php_cases[0].case_name, "EUR");
+
+        let (_, ts_cases) = idx.resolve_enum("Status").unwrap();
+        assert_eq!(ts_cases.len(), 2);
+        assert!(!ts_cases[0].is_php_enum);
+        assert_eq!(ts_cases[1].value, Some(serde_json::json!("disabled")));
+
+        let alias_vals = idx.resolve_literal_alias("SortDir").unwrap();
+        assert_eq!(alias_vals, &[serde_json::json!("asc"), serde_json::json!("desc")]);
+
+        assert_eq!(idx.lookup_keys_for_file("src/Enums.php", "RATES").unwrap(), &["EUR", "GBP"]);
+        assert_eq!(idx.lookup_keys_for_file("src/other.php", "RATES").unwrap(), &["JPY"]);
+        assert_eq!(idx.lookup_keys_for_file("src/types.ts", "ALLOWED").unwrap(), &["read", "write"]);
+        assert_eq!(idx.lookup_keys_for_file("src/types.ts", "ALGS").unwrap(), &["HS256", "RS256"]);
+
+        assert_eq!(invalid_sample_from_regex("/^[A-Z]{3}$/").as_deref(), Some("!!!INVALID!!!"));
+        assert_eq!(invalid_sample_from_regex("/.*/"), None);
+    }
+
+    #[test]
+    fn test_generative_regex_as_const_discriminated_union_and_inheritance() {
+        // 1. Generative regex counter-examples for permissive patterns
+        let non_ws = invalid_sample_from_regex(r"/^\S+$/").unwrap();
+        assert!(!Regex::new(r"^\S+$").unwrap().is_match(&non_ws));
+
+        let min_len = invalid_sample_from_regex(r"/^.{3,}$/").unwrap();
+        assert!(!Regex::new(r"^.{3,}$").unwrap().is_match(&min_len));
+
+        let four_digits = invalid_sample_from_regex(r"/^\d{4}$/").unwrap();
+        assert!(!Regex::new(r"^\d{4}$").unwrap().is_match(&four_digits));
+
+        // 2. TS `as const` unions (same-file + cross-file) & discriminated tagged unions
+        let mut idx = ProjectIndex::new();
+        idx.index_source_metadata_with_dir(
+            None,
+            "src/consts.ts",
+            r#"
+            export const ROLES = {
+              ADMIN: 'admin',
+              EDITOR: 'editor',
+              VIEWER: 'viewer',
+            } as const;
+            export type Role = typeof ROLES[keyof typeof ROLES];
+            "#,
+            false,
+        );
+        idx.index_source_metadata_with_dir(
+            None,
+            "src/shapes.ts",
+            r#"
+            export type RoleFromOther = (typeof ROLES)[keyof typeof ROLES];
+            export type RoleKey = keyof typeof ROLES;
+            export type Shape =
+              | { kind: 'circle'; radius: number }
+              | { kind: 'rect'; width: number; height: number };
+            "#,
+            false,
+        );
+
+        let role_vals = idx.resolve_literal_alias("Role").unwrap();
+        assert_eq!(role_vals.len(), 3);
+        assert_eq!(role_vals[0], serde_json::json!("admin"));
+        let cross_vals = idx.resolve_literal_alias("RoleFromOther").unwrap();
+        assert_eq!(cross_vals[1], serde_json::json!("editor"));
+        let key_vals = idx.resolve_literal_alias("RoleKey").unwrap();
+        assert_eq!(key_vals[0], serde_json::json!("ADMIN"));
+
+        let arms = idx.resolve_discriminated_union("Shape").unwrap();
+        assert_eq!(arms.len(), 2);
+        assert_eq!(arms[0].get("kind").unwrap(), &serde_json::json!("circle"));
+        assert_eq!(arms[1].get("kind").unwrap(), &serde_json::json!("rect"));
+        assert_eq!(arms[1].get("width").unwrap(), &serde_json::json!(1));
+
+        // 3. Cross-file class inheritance & inherited prop_methods lookup
+        idx.index_source_metadata_with_dir(
+            None,
+            "src/BaseConn.ts",
+            "export class BaseConn { open() {} }\n",
+            false,
+        );
+        idx.index_source_metadata_with_dir(
+            None,
+            "src/SecureConn.ts",
+            "export class SecureConn extends BaseConn { send() {} }\n",
+            false,
+        );
+        let mut base_doc = ScenarioDocument::default();
+        base_doc.source.file = "src/BaseConn.ts".to_string();
+        base_doc.targets.push(crate::ir::TargetDefinition {
+            id: "BaseConn.open".to_string(),
+            kind: TargetKind::Method,
+            signature: Default::default(),
+            detected_side_effects: vec![],
+            metadata_keys: vec![],
+            relational_constraints: vec![],
+            sequential_mock_targets: vec![],
+            has_catch_block: false,
+            emitted_events: vec![],
+            reads_props: vec![],
+            writes_props: vec!["connected".to_string()],
+            mock_call_hints: vec![],
+            scenarios: vec![],
+        });
+        idx.index_document(&base_doc);
+
+        let inherited = idx.collect_inherited_prop_methods("SecureConn");
+        assert!(inherited.iter().any(|m| m.method == "open" && m.writes_props.contains(&"connected".to_string())));
     }
 }
