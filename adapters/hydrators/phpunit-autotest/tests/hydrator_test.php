@@ -713,6 +713,45 @@ namespace Tests\Autotest {
             fclose($stream2);
         }
         echo "  PHP resource record/assert tests passed\n";
+
+        // 20. PHPDoc array ctor arg fallback + internal-final class guard
+        if (class_exists('Uri\\WhatWg\\Url')) {
+            $u1 = $mockBinder->synthesizeDefaultForType('Uri\\WhatWg\\Url');
+            $u2 = $dto->hydrate(['$type' => 'Uri\\WhatWg\\Url']);
+            assert($u1 instanceof \Uri\WhatWg\Url);
+            assert($u2 instanceof \Uri\WhatWg\Url);
+        }
+        $phpdocArrCls = new class(['GET']) {
+            public array $methods;
+            public function __construct(array $methods) { $this->methods = $methods; }
+            public function getMethods(): array { return $this->methods; }
+        };
+        $clsName = get_class($phpdocArrCls);
+        $tempPhpdocFile = tempnam(sys_get_temp_dir(), 'autotest_phpdoc_') . '.json';
+        file_put_contents($tempPhpdocFile, json_encode([
+            'version' => '1.0',
+            'language' => 'php',
+            'targets' => [[
+                'id' => $clsName . '::getMethods',
+                'type' => 'method',
+                'signature' => [
+                    'constructor_args' => [['name' => 'methods', 'type' => 'string[]']],
+                    'params' => [],
+                    'return_type' => 'array',
+                ],
+                'scenarios' => [[
+                    'name' => 'phpdoc_string_arr_ctor',
+                    'inputs' => [],
+                    'expected' => ['outcome' => 'return', 'value' => ['GET']],
+                ]],
+            ]],
+        ]));
+        try {
+            $hydrator->executeScenario($tempPhpdocFile, ['name' => 'phpdoc_string_arr_ctor'], $testCase);
+        } finally {
+            @unlink($tempPhpdocFile);
+        }
+        echo "  PHPDoc array ctor fallback & internal-final guard tests passed\n";
     } catch (\Throwable $e) {
         $errors[] = "AutotestHydrator end-to-end failed: " . $e->getMessage();
         echo "  AutotestHydrator end-to-end FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";

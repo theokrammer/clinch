@@ -351,6 +351,10 @@ final class MockBinder
             return $this->createDynamicMockInterface($clean, [], $depth + 1);
         }
 
+        if ($ref->isInternal() && $ref->isFinal()) {
+            return null;
+        }
+
         $inst = $ref->newInstanceWithoutConstructor();
         try {
             $ctor->invokeArgs($inst, $cArgs);
@@ -418,6 +422,12 @@ final class MockBinder
         }
         if (strcasecmp($clean, 'Traversable') === 0) {
             return new \ArrayIterator([]);
+        }
+        if ((strcasecmp($clean, 'Uri\\WhatWg\\Url') === 0 || strcasecmp($clean, 'Uri\\Rfc3986\\Uri') === 0) && class_exists($clean)) {
+            try {
+                return $clean::parse('https://example.com');
+            } catch (\Throwable) {
+            }
         }
         return null;
     }

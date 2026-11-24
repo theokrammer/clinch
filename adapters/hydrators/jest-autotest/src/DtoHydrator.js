@@ -33,6 +33,13 @@ class DtoHydrator {
 
         // Built-in codecs
         if (type === 'AutoMock') {
+          if ((!value.methods || Object.keys(value.methods).length === 0) && !value.props) {
+            if (value.class === 'RequestInit') return {};
+            if (value.class === 'URL') return new URL('https://example.com');
+            if (value.class === 'Headers' && typeof globalThis.Headers === 'function') return new globalThis.Headers();
+            if (value.class === 'Request' && typeof globalThis.Request === 'function') return new globalThis.Request('https://example.com');
+            if (value.class === 'Response' && typeof globalThis.Response === 'function') return new globalThis.Response('ok');
+          }
           if (!this.mockBinder) {
             const { MockBinder } = require('./MockBinder');
             this.mockBinder = new MockBinder(this);
@@ -120,6 +127,21 @@ class DtoHydrator {
             ? value.values.map(v => this.hydrate(v, classRegistry))
             : [];
           return new Set(vals);
+        }
+        if (type === 'URL') {
+          return new URL(value.value || 'https://example.com');
+        }
+        if (type === 'Headers' && typeof globalThis.Headers === 'function') {
+          return new globalThis.Headers(value.entries || {});
+        }
+        if (type === 'Request' && typeof globalThis.Request === 'function') {
+          return new globalThis.Request(value.url || 'https://example.com');
+        }
+        if (type === 'Response' && typeof globalThis.Response === 'function') {
+          return new globalThis.Response(value.body !== undefined ? value.body : 'ok');
+        }
+        if (type === 'RequestInit') {
+          return {};
         }
 
         const TargetClass = classRegistry[type];

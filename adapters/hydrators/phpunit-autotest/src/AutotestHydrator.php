@@ -200,10 +200,24 @@ final class AutotestHydrator
                     $mockInstances[] = $this->dtoHydrator->hydrate($ctorParam['default_value'], $paramType);
                 } else {
                     $cleanType = ltrim($paramType, '?');
+                    $nativeType = ltrim((string)($refCtorParams[$paramName] ?? ''), '?');
+                    $effectiveType = $cleanType !== '' ? $cleanType : $nativeType;
                     if (str_starts_with($paramType, '?') || str_contains($paramType, 'null')) {
                         $mockInstances[] = null;
+                    } elseif (
+                        $nativeType === 'array'
+                        || $nativeType === 'iterable'
+                        || str_ends_with($effectiveType, '[]')
+                        || str_starts_with($effectiveType, 'array<')
+                        || str_starts_with($effectiveType, 'list<')
+                    ) {
+                        $mockInstances[] = ['GET'];
                     } else {
-                        $mockInstances[] = match ($cleanType) {
+                        $scalarKey = match ($effectiveType) {
+                            'string', 'int', 'float', 'bool', 'array', 'iterable' => $effectiveType,
+                            default => $nativeType,
+                        };
+                        $mockInstances[] = match ($scalarKey) {
                             'string' => '/test',
                             'int' => 1,
                             'float' => 1.0,

@@ -165,10 +165,26 @@ final class DtoHydrator
                         ? $this->hydrateMethodArgs($ctor, $value['$ctor'])
                         : $this->hydrateArgs($value['$ctor']);
                     if ($ctor !== null && !$ctor->isPublic()) {
+                        if ($refClass->isInternal() && $refClass->isFinal()) {
+                            return null;
+                        }
                         $instance = $refClass->newInstanceWithoutConstructor();
                         $ctor->invokeArgs($instance, $ctorArgs);
                     } else {
                         $instance = $refClass->newInstanceArgs($ctorArgs);
+                    }
+                } elseif ($refClass->isInternal() && $refClass->isFinal()) {
+                    $ctor = $refClass->getConstructor();
+                    if ($ctor === null || $ctor->getNumberOfRequiredParameters() === 0) {
+                        $instance = $refClass->newInstance();
+                    } elseif ($refClass->hasMethod('parse')) {
+                        try {
+                            $instance = $type::parse('https://example.com');
+                        } catch (\Throwable) {
+                            return null;
+                        }
+                    } else {
+                        return null;
                     }
                 } else {
                     $instance = $refClass->newInstanceWithoutConstructor();

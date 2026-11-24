@@ -364,18 +364,21 @@ class OutcomeAsserter {
       return val;
     }
     if (Array.isArray(val)) {
+      const hasMatchMeta =
+        Object.prototype.hasOwnProperty.call(val, 'index')
+        || Object.prototype.hasOwnProperty.call(val, 'input')
+        || Object.prototype.hasOwnProperty.call(val, 'groups');
+      if (hasMatchMeta) {
+        return Array.from(val, item => this._normalizeNegativeZero(item, depth + 1));
+      }
       for (let i = 0; i < val.length; i++) {
-        if (typeof val[i] === 'number' && Object.is(val[i], -0)) {
-          val[i] = 0;
-        }
+        val[i] = this._normalizeNegativeZero(val[i], depth + 1);
       }
       return val;
     }
     if (val.constructor === Object) {
       for (const k of Object.keys(val)) {
-        if (typeof val[k] === 'number' && Object.is(val[k], -0)) {
-          val[k] = 0;
-        }
+        val[k] = this._normalizeNegativeZero(val[k], depth + 1);
       }
     }
     return val;

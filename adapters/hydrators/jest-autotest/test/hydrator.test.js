@@ -910,6 +910,24 @@ console.log('  Loader $ref resolution tests passed');
     boxedUndef.isEscaped = true;
     boxedUndef.callbacks = undefined;
     asserter.assert({ outcome: 'return', result: boxedUndef }, { outcome: 'return', value: hook._serializeValue(boxedUndef) }, {}, mockExpect);
+
+    // Web Fetch API codecs & AutoMock fallbacks
+    const dtoFetch = new DtoHydrator();
+    assert.strictEqual(dtoFetch.hydrate({ $type: 'AutoMock', class: 'URL' }).href, 'https://example.com/');
+    assert.deepStrictEqual(dtoFetch.hydrate({ $type: 'AutoMock', class: 'RequestInit' }), {});
+    if (typeof globalThis.Request === 'function') {
+      const req = dtoFetch.hydrate({ $type: 'AutoMock', class: 'Request' });
+      assert(req instanceof globalThis.Request);
+      assert.strictEqual(req.url, 'https://example.com/');
+    }
+    if (typeof globalThis.Headers === 'function') {
+      const hdrs = dtoFetch.hydrate({ $type: 'Headers', entries: { 'x-test': '1' } });
+      assert.strictEqual(hdrs.get('x-test'), '1');
+    }
+
+    // RegExpMatchArray normalization matches recorded plain array
+    const matchRes = { rawMatches: ''.match(/^$/i) };
+    asserter.assert({ outcome: 'return', result: matchRes }, { outcome: 'return', value: hook._serializeValue(matchRes) }, {}, mockExpect);
   }
   console.log('  Boxed String / Boolean record/hydrate test passed');
 
