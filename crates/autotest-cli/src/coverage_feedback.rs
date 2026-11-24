@@ -1128,7 +1128,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
     let type_fn_re = Regex::new(
-        r#"(?:typeof\s+([A-Za-z_][A-Za-z0-9_]*)\s*===?\s*['"]([a-z]+)['"]|(Array\.isArray|is_array|is_string|is_int|is_bool)\s*\(\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\))"#
+        r#"(?:typeof\s+([A-Za-z_][A-Za-z0-9_]*)\s*===?\s*['"]([a-z]+)['"]|(Array\.isArray|is_array|is_string|is_int|is_float|is_bool|is_callable|is_numeric|is_object)\s*\(\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\))"#
     ).unwrap();
     if let Some(cap) = type_fn_re.captures(snippet) {
         let (pname, val) = if let (Some(p), Some(t)) = (cap.get(1), cap.get(2)) {
@@ -1137,6 +1137,7 @@ fn synthesize_scenario_for_snippet(
                 "number" => json!(1),
                 "boolean" => json!(true),
                 "object" => json!({}),
+                "function" => json!({ "$type": "Callback", "returns": null }),
                 _ => Value::Null,
             };
             (p.as_str(), v)
@@ -1145,7 +1146,11 @@ fn synthesize_scenario_for_snippet(
                 "Array.isArray" | "is_array" => json!(["test"]),
                 "is_string" => json!("test"),
                 "is_int" => json!(1),
+                "is_float" => json!(1.5),
                 "is_bool" => json!(true),
+                "is_callable" => json!({ "$type": "Callback", "returns": null }),
+                "is_numeric" => json!("42"),
+                "is_object" => json!({}),
                 _ => Value::Null,
             };
             (p.as_str(), v)
@@ -1160,6 +1165,57 @@ fn synthesize_scenario_for_snippet(
                 sc.locked = false;
                 sc.stale = false;
                 sc.tags = vec!["coverage_guided".to_string(), "type_guard".to_string()];
+                sc.inputs = Value::Object(map);
+                return Some(sc);
+            }
+        }
+    }
+
+    // 5b. Collection / string length guards (`count($p) > N`, `p.length === N`)
+    let len_cmp_re = Regex::new(
+        r"(?:count\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\)|\b([A-Za-z_][A-Za-z0-9_]*)\.length)\s*(===|!==|<=|>=|==|!=|<|>)\s*(\d+)"
+    ).unwrap();
+    if let Some(cap) = len_cmp_re.captures(snippet) {
+        let pname = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+        let op = &cap[3];
+        if let (Some(param), Ok(n)) = (
+            target.signature.parameters.iter().find(|p| p.name == pname),
+            cap[4].parse::<usize>(),
+        ) {
+            let k = if (matches!(op, "===" | "==") && n == 0)
+                || (op == "<=" && n == 0)
+                || (op == "<" && n <= 1)
+            {
+                0
+            } else if matches!(op, ">" | "!=" | "!==") {
+                (n + 1).min(8)
+            } else if matches!(op, ">=" | "===" | "==" | "<=") {
+                n.min(8)
+            } else {
+                // `<` with n > 1
+                n.saturating_sub(1).min(8)
+            };
+            let pt_lower = param.param_type.to_lowercase();
+            let is_string = pt_lower.contains("string")
+                && !pt_lower.contains("[]")
+                && !pt_lower.contains("array<");
+            let val = if is_string {
+                json!("a".repeat(k))
+            } else {
+                let elem = if pt_lower.contains("number") || pt_lower.contains("int") {
+                    json!(1)
+                } else {
+                    json!("test")
+                };
+                Value::Array(vec![elem; k])
+            };
+            if let Value::Object(mut map) = base.inputs.clone() {
+                map.insert(pname.to_string(), val);
+                let mut sc = base.clone();
+                sc.name = format!("{}_cov_len_{}_{}_L{}", target_prefix, pname, k, line_num);
+                sc.locked = false;
+                sc.stale = false;
+                sc.tags = vec!["coverage_guided".to_string(), "length_branch".to_string()];
                 sc.inputs = Value::Object(map);
                 return Some(sc);
             }
@@ -1188,6 +1244,71 @@ fn synthesize_scenario_for_snippet(
                     sc.locked = false;
                     sc.stale = false;
                     sc.tags = vec!["coverage_guided".to_string(), "numeric_branch".to_string()];
+                    sc.inputs = Value::Object(map);
+                    return Some(sc);
+                }
+            }
+        }
+    }
+
+    // 6b. Cross-parameter equality / inequality (`$p1 === $p2`, `p1 !== p2`)
+    let peq_re = Regex::new(
+        r"(?:^|[^A-Za-z0-9_.>])\$?([A-Za-z_][A-Za-z0-9_]*)\s*(===|!==|==|!=)\s*\$?([A-Za-z_][A-Za-z0-9_]*)\b"
+    ).unwrap();
+    for cap in peq_re.captures_iter(snippet) {
+        let p1 = &cap[1];
+        let op = &cap[2];
+        let p2 = &cap[3];
+        if p1 != p2
+            && target.signature.parameters.iter().any(|p| p.name == p1)
+            && target.signature.parameters.iter().any(|p| p.name == p2)
+        {
+            if let Value::Object(mut map) = base.inputs.clone() {
+                let updated = if op == "===" || op == "==" {
+                    if let Some(v1) = map.get(p1).cloned() {
+                        if !v1.is_null() || map.get(p2) != Some(&v1) {
+                            map.insert(p2.to_string(), v1);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    let v1 = map.get(p1).cloned();
+                    let v2 = map.get(p2).cloned();
+                    if v1 == v2 {
+                        let diff = match v1 {
+                            Some(Value::String(s)) => json!(format!("{}_diff", s)),
+                            Some(Value::Number(n)) => {
+                                if let Some(i) = n.as_i64() {
+                                    json!(i + 1)
+                                } else if let Some(f) = n.as_f64() {
+                                    json!(f + 1.0)
+                                } else {
+                                    json!("diff")
+                                }
+                            }
+                            Some(Value::Bool(b)) => json!(!b),
+                            Some(Value::Array(mut arr)) => {
+                                arr.push(json!("diff"));
+                                Value::Array(arr)
+                            }
+                            _ => json!("diff"),
+                        };
+                        map.insert(p2.to_string(), diff);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    let mut sc = base.clone();
+                    sc.name = format!("{}_cov_peq_{}_{}_L{}", target_prefix, p1, p2, line_num);
+                    sc.locked = false;
+                    sc.stale = false;
+                    sc.tags = vec!["coverage_guided".to_string(), "param_eq_branch".to_string()];
                     sc.inputs = Value::Object(map);
                     return Some(sc);
                 }
@@ -1342,8 +1463,10 @@ fn coverage_scenario_fingerprint(sc: &ScenarioDefinition) -> String {
         &sc.inputs,
         &sc.mocks,
         &sc.setup_calls,
+        &sc.post_calls,
         &sc.constructor_overrides,
         &sc.seams,
+        &sc.concrete_class,
     ))
     .unwrap_or_default()
 }
@@ -1378,6 +1501,8 @@ mod tests {
                 static_factories: vec![],
                 implements: vec![],
                 private_constructor: false,
+                is_abstract: false,
+                returned_callable_params: vec![],
             },
             detected_side_effects: vec![],
             metadata_keys: vec![],
@@ -1396,8 +1521,11 @@ mod tests {
                 tags: vec![],
                 mocks: vec![],
                 setup_calls: vec![],
+                post_calls: vec![],
                 invoke_returned_args: None,
                 factory: None,
+                concrete_class: None,
+                concrete_source_file: None,
                 constructor_overrides: BTreeMap::new(),
                 metadata_seeds: vec![],
                 seams: SeamConfig::default(),
@@ -1603,5 +1731,258 @@ export function check(a: number, b: number): number {
         let a_v = sc_else.inputs["a"].as_i64().unwrap_or(0);
         let b_v = sc_else.inputs["b"].as_i64().unwrap_or(0);
         assert!(!(a_v > 0 && b_v < 5), "Else scenario must falsify (a > 0 && b < 5), got a={}, b={}", a_v, b_v);
+    }
+
+    #[test]
+    fn test_stage7_length_cross_param_type_guards_and_fingerprint() {
+        let empty_enc = EnclosingCondition::default();
+        let idx = ProjectIndex::default();
+
+        // 1. Gap A: Collection / string length guards (`count($arr) > 2`, `items.length === 3`)
+        let mut len_tgt = sample_target(
+            "lenCheck",
+            vec![
+                ParameterDefinition { name: "arr".to_string(), param_type: "array".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "items".to_string(), param_type: "number[]".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "text".to_string(), param_type: "string".to_string(), constraints: vec![], default_value: None },
+            ],
+        );
+        len_tgt.scenarios[0].inputs = json!({ "arr": [], "items": [], "text": "" });
+
+        let sc_php_len = synthesize_scenario_for_snippet(
+            &len_tgt,
+            "src/Len.php",
+            "if (count($arr) > 2) {",
+            &empty_enc,
+            "",
+            10,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_php_len.inputs["arr"], json!(["test", "test", "test"]));
+        assert!(sc_php_len.tags.contains(&"length_branch".to_string()));
+        assert!(sc_php_len.name.ends_with("_cov_len_arr_3_L10"));
+
+        let sc_js_len = synthesize_scenario_for_snippet(
+            &len_tgt,
+            "src/len.ts",
+            "if (items.length === 3) {",
+            &empty_enc,
+            "",
+            12,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_js_len.inputs["items"], json!([1, 1, 1]));
+        assert!(sc_js_len.name.ends_with("_cov_len_items_3_L12"));
+
+        let sc_str_len = synthesize_scenario_for_snippet(
+            &len_tgt,
+            "src/len.ts",
+            "if (text.length >= 4) {",
+            &empty_enc,
+            "",
+            14,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_str_len.inputs["text"], json!("aaaa"));
+
+        let sc_zero_len = synthesize_scenario_for_snippet(
+            &len_tgt,
+            "src/len.ts",
+            "if (items.length < 1) {",
+            &empty_enc,
+            "",
+            16,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_zero_len.inputs["items"], json!([]));
+
+        let sc_cap_len = synthesize_scenario_for_snippet(
+            &len_tgt,
+            "src/len.ts",
+            "if (text.length > 20) {",
+            &empty_enc,
+            "",
+            18,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_cap_len.inputs["text"], json!("aaaaaaaa"));
+
+        // 2. Gap B: Cross-parameter equality / inequality (`$a === $b`, `$a !== $b`)
+        let mut peq_tgt = sample_target(
+            "compareParams",
+            vec![
+                ParameterDefinition { name: "a".to_string(), param_type: "string".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "b".to_string(), param_type: "string".to_string(), constraints: vec![], default_value: None },
+            ],
+        );
+        peq_tgt.scenarios[0].inputs = json!({ "a": "alpha", "b": "beta" });
+
+        let sc_eq = synthesize_scenario_for_snippet(
+            &peq_tgt,
+            "src/Cmp.php",
+            "if ($a === $b) {",
+            &empty_enc,
+            "",
+            20,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_eq.inputs["a"], json!("alpha"));
+        assert_eq!(sc_eq.inputs["b"], json!("alpha"));
+        assert!(sc_eq.tags.contains(&"param_eq_branch".to_string()));
+        assert!(sc_eq.name.ends_with("_cov_peq_a_b_L20"));
+
+        peq_tgt.scenarios[0].inputs = json!({ "a": "same", "b": "same" });
+        let sc_neq_str = synthesize_scenario_for_snippet(
+            &peq_tgt,
+            "src/Cmp.php",
+            "if ($a !== $b) {",
+            &empty_enc,
+            "",
+            22,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_neq_str.inputs["a"], json!("same"));
+        assert_eq!(sc_neq_str.inputs["b"], json!("same_diff"));
+
+        peq_tgt.scenarios[0].inputs = json!({ "a": 7, "b": 7 });
+        let sc_neq_num = synthesize_scenario_for_snippet(
+            &peq_tgt,
+            "src/Cmp.php",
+            "if ($a !== $b) {",
+            &empty_enc,
+            "",
+            24,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_neq_num.inputs["b"], json!(8));
+
+        peq_tgt.scenarios[0].inputs = json!({ "a": true, "b": true });
+        let sc_neq_bool = synthesize_scenario_for_snippet(
+            &peq_tgt,
+            "src/Cmp.php",
+            "if ($a !== $b) {",
+            &empty_enc,
+            "",
+            26,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_neq_bool.inputs["b"], json!(false));
+
+        peq_tgt.scenarios[0].inputs = json!({ "a": ["x"], "b": ["x"] });
+        let sc_neq_arr = synthesize_scenario_for_snippet(
+            &peq_tgt,
+            "src/Cmp.php",
+            "if ($a !== $b) {",
+            &empty_enc,
+            "",
+            28,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_neq_arr.inputs["b"], json!(["x", "diff"]));
+
+        // 3. Gap C: Runtime type-guard completeness (`typeof fn === 'function'`, `is_callable($cb)`, `is_float($x)`, `is_numeric`, `is_object`)
+        let mut guard_tgt = sample_target(
+            "guardCheck",
+            vec![
+                ParameterDefinition { name: "fn".to_string(), param_type: "any".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "cb".to_string(), param_type: "mixed".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "x".to_string(), param_type: "mixed".to_string(), constraints: vec![], default_value: None },
+            ],
+        );
+        guard_tgt.scenarios[0].inputs = json!({ "fn": null, "cb": null, "x": null });
+
+        let sc_fn = synthesize_scenario_for_snippet(
+            &guard_tgt,
+            "src/guard.ts",
+            "if (typeof fn === 'function') {",
+            &empty_enc,
+            "",
+            30,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_fn.inputs["fn"], json!({ "$type": "Callback", "returns": null }));
+        assert!(sc_fn.tags.contains(&"type_guard".to_string()));
+
+        let sc_callable = synthesize_scenario_for_snippet(
+            &guard_tgt,
+            "src/Guard.php",
+            "if (is_callable($cb)) {",
+            &empty_enc,
+            "",
+            32,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_callable.inputs["cb"], json!({ "$type": "Callback", "returns": null }));
+
+        let sc_float = synthesize_scenario_for_snippet(
+            &guard_tgt,
+            "src/Guard.php",
+            "if (is_float($x)) {",
+            &empty_enc,
+            "",
+            34,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_float.inputs["x"], json!(1.5));
+
+        let sc_numeric = synthesize_scenario_for_snippet(
+            &guard_tgt,
+            "src/Guard.php",
+            "if (is_numeric($x)) {",
+            &empty_enc,
+            "",
+            36,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_numeric.inputs["x"], json!("42"));
+
+        let sc_object = synthesize_scenario_for_snippet(
+            &guard_tgt,
+            "src/Guard.php",
+            "if (is_object($x)) {",
+            &empty_enc,
+            "",
+            38,
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_object.inputs["x"], json!({}));
+
+        // 4. Fingerprint includes `post_calls` and `concrete_class`
+        let base_sc = guard_tgt.scenarios[0].clone();
+        let fp_base = coverage_scenario_fingerprint(&base_sc);
+
+        let mut sc_with_post = base_sc.clone();
+        sc_with_post.post_calls.push(SetupCall {
+            method: "flush".to_string(),
+            args: vec![],
+        });
+        assert_ne!(
+            fp_base,
+            coverage_scenario_fingerprint(&sc_with_post),
+            "Fingerprint must include post_calls"
+        );
+
+        let mut sc_with_concrete = base_sc;
+        sc_with_concrete.concrete_class = Some("ConcreteHandler".to_string());
+        assert_ne!(
+            fp_base,
+            coverage_scenario_fingerprint(&sc_with_concrete),
+            "Fingerprint must include concrete_class"
+        );
     }
 }
