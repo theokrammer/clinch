@@ -84,6 +84,14 @@ final class RecorderHook
             ) {
                 return true;
             }
+            $now = time();
+            if (preg_match_all('/\b(1[7-9]\d{8})(?:\.\d+)?\b/', $val, $matches)) {
+                foreach ($matches[1] as $numStr) {
+                    if (abs($now - (int)$numStr) < 600) {
+                        return true;
+                    }
+                }
+            }
         }
         if (is_object($val) || is_array($val)) {
             $json = @json_encode($this->serializeValue($val), JSON_UNESCAPED_SLASHES);
@@ -187,7 +195,6 @@ final class RecorderHook
             $skipProps = ['__specs' => true, '__binder' => true, '__depth' => true];
             if ($val instanceof \Throwable) {
                 $skipProps['trace'] = true;
-                $skipProps['previous'] = true;
                 $skipProps['file'] = true;
                 $skipProps['line'] = true;
             }

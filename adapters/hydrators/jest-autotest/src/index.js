@@ -248,6 +248,14 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
   collectSourceRefs(scenarioSpec.setup_calls);
   collectSourceRefs(scenarioSpec.constructor_overrides);
   collectSourceRefs(scenarioSpec.factory);
+  collectSourceRefs(scenarioSpec.post_calls);
+  if (
+    typeof scenarioSpec.concrete_class === 'string'
+    && typeof scenarioSpec.concrete_source_file === 'string'
+    && !classRegistry[scenarioSpec.concrete_class]
+  ) {
+    sourceDeps.set(scenarioSpec.concrete_class, scenarioSpec.concrete_source_file);
+  }
 
   for (const [depType, depFile] of sourceDeps.entries()) {
     const depCandidates = Array.from(new Set([
@@ -282,57 +290,66 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
 
   const parts = matchedTarget.id.split('.');
   const className = parts[0];
+  const concreteClassName = typeof scenarioSpec.concrete_class === 'string' ? scenarioSpec.concrete_class : null;
 
-  if (!classRegistry[className]) {
-    if (typeof globalThis !== 'undefined' && globalThis[className]) {
-      classRegistry[className] = globalThis[className];
-    } else if (doc.source && doc.source.file) {
-      const candidates = Array.from(new Set([
-        path.resolve(process.cwd(), doc.source.file),
-        path.resolve(path.dirname(resolvedPath), doc.source.file),
-        path.resolve(process.cwd(), doc.source.file.replace(/\.tsx?$/, '.js')),
-      ]));
-      let lastLoadError = null;
-      for (const candidate of candidates) {
-        if (!fs.existsSync(candidate)) {
-          continue;
-        }
-        try {
-          let mod = moduleCache.get(candidate);
-          if (!mod) {
-            if (typeof options.loadModule === 'function') {
-              mod = await options.loadModule(candidate);
-            } else {
-              try {
-                mod = require(candidate);
-              } catch (reqErr) {
-                mod = await import(pathToFileURL(candidate).href);
-              }
-            }
-            if (mod) {
-              moduleCache.set(candidate, mod);
+  if (!classRegistry[className] && typeof globalThis !== 'undefined' && globalThis[className]) {
+    classRegistry[className] = globalThis[className];
+  }
+  if (concreteClassName && !classRegistry[concreteClassName] && typeof globalThis !== 'undefined' && globalThis[concreteClassName]) {
+    classRegistry[concreteClassName] = globalThis[concreteClassName];
+  }
+
+  if ((!classRegistry[className] || (concreteClassName && !classRegistry[concreteClassName])) && doc.source && doc.source.file) {
+    const candidates = Array.from(new Set([
+      path.resolve(process.cwd(), doc.source.file),
+      path.resolve(path.dirname(resolvedPath), doc.source.file),
+      path.resolve(process.cwd(), doc.source.file.replace(/\.tsx?$/, '.js')),
+    ]));
+    let lastLoadError = null;
+    for (const candidate of candidates) {
+      if (!fs.existsSync(candidate)) {
+        continue;
+      }
+      try {
+        let mod = moduleCache.get(candidate);
+        if (!mod) {
+          if (typeof options.loadModule === 'function') {
+            mod = await options.loadModule(candidate);
+          } else {
+            try {
+              mod = require(candidate);
+            } catch (reqErr) {
+              mod = await import(pathToFileURL(candidate).href);
             }
           }
-          if (!mod) continue;
+          if (mod) {
+            moduleCache.set(candidate, mod);
+          }
+        }
+        if (!mod) continue;
+        if (!classRegistry[className]) {
           if (mod[className]) {
             classRegistry[className] = mod[className];
-            break;
           } else if (typeof mod === 'function' && (mod.name === className || parts.length === 1)) {
             classRegistry[className] = mod;
-            break;
           } else if (mod.default && (mod.default.name === className || typeof mod.default === 'function')) {
             classRegistry[className] = mod.default;
-            break;
           }
-        } catch (err) {
-          lastLoadError = err;
         }
+        if (concreteClassName && !classRegistry[concreteClassName] && mod[concreteClassName]) {
+          classRegistry[concreteClassName] = mod[concreteClassName];
+        }
+        if (classRegistry[className] && (!concreteClassName || classRegistry[concreteClassName])) {
+          break;
+        }
+      } catch (err) {
+        lastLoadError = err;
       }
-      if (!classRegistry[className] && lastLoadError) {
-        throw new Error(
-          `Failed to load target "${className}" from ${doc.source.file}: ${lastLoadError.message}`
-        );
-      }
+    }
+    if (!classRegistry[className] && lastLoadError) {
+      throw new Error(
+        `Failed to load target "${className}" from ${doc.source.file}: ${lastLoadError.message}`
+      );
     }
   }
 

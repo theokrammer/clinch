@@ -71,12 +71,20 @@ class TargetInvoker {
           throw new Error(`Function or static method ${targetId} not found in registry`);
         }
       } else {
+        const ConcreteClass = scenarioSpec.concrete_class ? classRegistry[scenarioSpec.concrete_class] : null;
+        const InstClass = typeof ConcreteClass === 'function' ? ConcreteClass : TargetClass;
         let instance;
-        if (scenarioSpec.factory && scenarioSpec.factory.method && typeof TargetClass[scenarioSpec.factory.method] === 'function') {
+        const factoryMethod = scenarioSpec.factory && scenarioSpec.factory.method;
+        const factoryOwner = factoryMethod && (
+          typeof InstClass[factoryMethod] === 'function'
+            ? InstClass
+            : (typeof TargetClass[factoryMethod] === 'function' ? TargetClass : null)
+        );
+        if (factoryOwner) {
           const factoryArgs = Array.isArray(scenarioSpec.factory.args)
             ? scenarioSpec.factory.args.map(a => this.dtoHydrator.hydrate(a, classRegistry))
             : [];
-          instance = TargetClass[scenarioSpec.factory.method](...factoryArgs);
+          instance = factoryOwner[factoryMethod](...factoryArgs);
         } else {
           // Instance method - construct with mocks or constructor_overrides
           const ctorArgs = (targetDef.signature.constructor_args || []).map(param => {
@@ -89,7 +97,7 @@ class TargetInvoker {
             }
             return undefined;
           });
-          instance = new TargetClass(...ctorArgs);
+          instance = new InstClass(...ctorArgs);
         }
 
         if (Array.isArray(scenarioSpec.setup_calls)) {
@@ -99,7 +107,7 @@ class TargetInvoker {
                 ? call.args.map(a => this.dtoHydrator.hydrate(a, classRegistry))
                 : [];
               const setupRes = await instance[call.method](...callArgs);
-              if (setupRes instanceof TargetClass) {
+              if (setupRes instanceof InstClass || setupRes instanceof TargetClass) {
                 instance = setupRes;
               }
             }
@@ -152,6 +160,23 @@ class TargetInvoker {
         }
         if (result && typeof result.then === 'function') {
           result = await this._awaitWithTimeout(result, 750);
+        }
+      }
+
+      // Post-invocation method chaining (e.g. fluent builders / query objects)
+      if (Array.isArray(scenarioSpec.post_calls) && scenarioSpec.post_calls.length > 0) {
+        for (const call of scenarioSpec.post_calls) {
+          if (result && (typeof result === 'object' || typeof result === 'function') && call && call.method && typeof result[call.method] === 'function') {
+            const callArgs = Array.isArray(call.args)
+              ? call.args.map(a => this.dtoHydrator.hydrate(a, classRegistry))
+              : [];
+            result = result[call.method](...callArgs);
+            if (result && typeof result.then === 'function') {
+              result = await this._awaitWithTimeout(result, 750);
+            }
+          } else {
+            break;
+          }
         }
       }
 

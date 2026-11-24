@@ -17,7 +17,7 @@ final class AutotestHydrator
         $this->loader = new Loader();
         $this->dtoHydrator = new DtoHydrator();
         $this->mockBinder = new MockBinder($this->dtoHydrator);
-        $this->targetInvoker = new TargetInvoker($this->dtoHydrator);
+        $this->targetInvoker = new TargetInvoker($this->dtoHydrator, $this->mockBinder);
         $this->outcomeAsserter = new OutcomeAsserter($this->dtoHydrator);
         $this->recorderHook = new RecorderHook();
     }
@@ -94,10 +94,48 @@ final class AutotestHydrator
         }
         $this->dtoHydrator->setTargetNamespace($targetNamespace);
 
+        $constructorOverrides = $scenarioSpec['constructor_overrides'] ?? [];
+        $setupCalls = $scenarioSpec['setup_calls'] ?? [];
+        $postCalls = $scenarioSpec['post_calls'] ?? [];
+        $invokeReturnedArgs = array_key_exists('invoke_returned_args', $scenarioSpec)
+            ? $scenarioSpec['invoke_returned_args']
+            : null;
+        $factorySpec = $scenarioSpec['factory'] ?? null;
+        $concreteClass = is_string($scenarioSpec['concrete_class'] ?? null) ? $scenarioSpec['concrete_class'] : null;
+        if (is_array($factorySpec) && !empty($factorySpec['method']) && preg_match('/random|uuid/i', (string)$factorySpec['method'])) {
+            $nonDeterministic = true;
+        }
+        if (!empty($postCalls)) {
+            $postJson = (string)json_encode($postCalls);
+            if (preg_match('/random|uuid/i', $postJson) || str_contains($targetClass, 'Random')) {
+                $nonDeterministic = true;
+            }
+        }
+        if (!empty($constructorOverrides)) {
+            $overrideJson = (string)json_encode($constructorOverrides);
+            if (str_contains($overrideJson, 'Random') || str_contains($overrideJson, 'TimeGenerator') || str_contains($overrideJson, 'TimeProvider')) {
+                $nonDeterministic = true;
+            }
+        }
+
         // Prefer live PHP reflection types for constructor params so FQCNs match
         $refCtorParams = [];
-        if ($targetClass !== '' && class_exists($targetClass)) {
-            $refCls = new \ReflectionClass($targetClass);
+        $ctorClass = $targetClass;
+        if ($concreteClass !== null && $concreteClass !== '') {
+            $resolvedConcrete = $this->dtoHydrator->resolveTypeName($concreteClass);
+            if ($resolvedConcrete !== '' && class_exists($resolvedConcrete)) {
+                $targetNeedsConcrete = $targetClass === '' || !class_exists($targetClass);
+                if (!$targetNeedsConcrete) {
+                    $targetRef = new \ReflectionClass($targetClass);
+                    $targetNeedsConcrete = $targetRef->isAbstract() || $targetRef->getConstructor() === null;
+                }
+                if ($targetNeedsConcrete) {
+                    $ctorClass = $resolvedConcrete;
+                }
+            }
+        }
+        if ($ctorClass !== '' && class_exists($ctorClass)) {
+            $refCls = new \ReflectionClass($ctorClass);
             $refCtor = $refCls->getConstructor();
             if ($refCtor !== null) {
                 foreach ($refCtor->getParameters() as $rp) {
@@ -108,13 +146,6 @@ final class AutotestHydrator
             }
         }
 
-        $constructorOverrides = $scenarioSpec['constructor_overrides'] ?? [];
-        $setupCalls = $scenarioSpec['setup_calls'] ?? [];
-        $invokeReturnedArgs = array_key_exists('invoke_returned_args', $scenarioSpec)
-            ? $scenarioSpec['invoke_returned_args']
-            : null;
-        $factorySpec = $scenarioSpec['factory'] ?? null;
-
         $actualReturn = null;
         $actualException = null;
         $seams = is_array($scenarioSpec['seams'] ?? null) ? $scenarioSpec['seams'] : [];
@@ -124,9 +155,17 @@ final class AutotestHydrator
         if ($targetClass !== '') {
             $staticClasses[] = $targetClass;
         }
+        if ($ctorClass !== '' && $ctorClass !== $targetClass) {
+            $staticClasses[] = $ctorClass;
+        }
         $this->collectDtoTypes($inputs, $staticClasses);
         $this->collectDtoTypes($constructorOverrides, $staticClasses);
+        $this->collectDtoTypes($postCalls, $staticClasses);
         $staticSnapshots = $this->captureStaticState(array_values(array_unique($staticClasses)));
+        $prevSessionName = function_exists('session_name') ? @session_name() : false;
+        $prevUseCookies = ini_get('session.use_cookies');
+        $prevSaveHandler = ini_get('session.save_handler');
+        $prevSavePath = ini_get('session.save_path');
         SeamController::apply($seams);
 
         try {
@@ -182,13 +221,35 @@ final class AutotestHydrator
                 $inputs,
                 $setupCalls,
                 $invokeReturnedArgs,
-                $factorySpec
+                $factorySpec,
+                $postCalls,
+                $concreteClass
             );
         } catch (\Throwable $t) {
             $actualException = $t;
         } finally {
             SeamController::restore();
             $this->restoreStaticState($staticSnapshots);
+            if (function_exists('session_status') && session_status() === \PHP_SESSION_ACTIVE) {
+                @session_write_close();
+            }
+            if (!headers_sent()) {
+                if (isset($prevSessionName) && is_string($prevSessionName) && $prevSessionName !== '') {
+                    @session_name($prevSessionName);
+                }
+                if (isset($prevSaveHandler) && is_string($prevSaveHandler) && $prevSaveHandler !== '') {
+                    @ini_set('session.save_handler', $prevSaveHandler);
+                }
+                if (isset($prevSavePath) && is_string($prevSavePath)) {
+                    @ini_set('session.save_path', $prevSavePath);
+                }
+                if (function_exists('session_set_save_handler')) {
+                    @session_set_save_handler(new \SessionHandler(), false);
+                }
+            }
+            if (isset($prevUseCookies) && is_string($prevUseCookies)) {
+                @ini_set('session.use_cookies', $prevUseCookies);
+            }
             while (ob_get_level() < $initialObLevel) {
                 ob_start();
             }

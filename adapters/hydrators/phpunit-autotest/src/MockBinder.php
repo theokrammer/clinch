@@ -5,12 +5,18 @@ namespace Autotest\Hydrator;
 
 final class MockBinder
 {
+    private static ?self $activeInstance = null;
     private DtoHydrator $dtoHydrator;
     private array $capturedEvents = [];
 
     public function __construct(DtoHydrator $dtoHydrator)
     {
         $this->dtoHydrator = $dtoHydrator;
+    }
+
+    public static function getActiveInstance(): ?self
+    {
+        return self::$activeInstance;
     }
 
     public function resetCapturedEvents(): void
@@ -618,28 +624,7 @@ final class MockBinder
                 if ($lowerName === '__dispatch') {
                     continue;
                 }
-                $params = [];
-                foreach ($m->getParameters() as $p) {
-                    $pStr = '';
-                    if ($p->hasType()) {
-                        $typeStr = $this->formatReflectionType($p->getType(), $interfaceOrClass);
-                        if ($typeStr !== '') {
-                            $pStr .= $typeStr . ' ';
-                        }
-                    }
-                    if ($p->isPassedByReference()) {
-                        $pStr .= '&';
-                    }
-                    if ($p->isVariadic()) {
-                        $pStr .= '...';
-                    }
-                    $pStr .= '$' . $p->getName();
-                    if ($p->isDefaultValueAvailable()) {
-                        $pStr .= ' = ' . var_export($p->getDefaultValue(), true);
-                    }
-                    $params[] = $pStr;
-                }
-                $paramList = implode(', ', $params);
+                $paramList = $this->formatMethodParams($m, $m->getDeclaringClass()->getName());
                 $retType = '';
                 $isVoid = false;
                 if ($m->hasReturnType()) {
@@ -705,6 +690,236 @@ final class MockBinder
         return new $className($mockSpecs, $this, $depth);
     }
 
+    public function createConcreteAbstractInstance(string $abstractClass, array $constructorArgs = []): object
+    {
+        if (!class_exists($abstractClass)) {
+            throw new \RuntimeException("Target class not found: {$abstractClass}");
+        }
+
+        self::$activeInstance = $this;
+        $ref = new \ReflectionClass($abstractClass);
+        if (!$ref->isAbstract()) {
+            return $this->instantiateConcreteClass($ref, $constructorArgs);
+        }
+
+        $trimmed = trim($abstractClass, '\\');
+        $clean = str_replace('\\', '_', $trimmed);
+        $className = 'AutotestConcrete_' . $clean . '_' . substr(md5($abstractClass), 0, 8);
+
+        if (!class_exists($className, false)) {
+            $methodsCode = [];
+            foreach ($ref->getMethods(\ReflectionMethod::IS_PUBLIC | \ReflectionMethod::IS_PROTECTED) as $m) {
+                if (!$m->isAbstract()) {
+                    continue;
+                }
+                $mName = $m->getName();
+                $declaringOwner = $m->getDeclaringClass()->getName();
+                $paramList = $this->formatMethodParams($m, $declaringOwner);
+                $retType = '';
+                $isVoid = false;
+                $isNever = false;
+                if ($m->hasReturnType()) {
+                    $rt = $m->getReturnType();
+                    $rtStr = $this->formatReflectionType($rt, $declaringOwner);
+                    if ($rtStr === 'void') {
+                        $isVoid = true;
+                    } elseif ($rtStr === 'never') {
+                        $isNever = true;
+                    }
+                    if ($rtStr !== '') {
+                        $retType = ': ' . $rtStr;
+                    }
+                }
+                $vis = $m->isProtected() ? 'protected' : 'public';
+                if ($m->isConstructor()) {
+                    $methodsCode[] = "{$vis} function {$mName}({$paramList}) {}";
+                } elseif ($isNever) {
+                    $staticKw = $m->isStatic() ? 'static ' : '';
+                    $methodsCode[] = "{$vis} {$staticKw}function {$mName}({$paramList}){$retType} { throw new \\RuntimeException('Abstract method {$mName} has never return type'); }";
+                } elseif ($isVoid) {
+                    $staticKw = $m->isStatic() ? 'static ' : '';
+                    $methodsCode[] = "{$vis} {$staticKw}function {$mName}({$paramList}){$retType} { return; }";
+                } elseif ($m->isStatic()) {
+                    $fallbackExpr = $this->concreteDefaultReturnExpr($m->getReturnType(), $declaringOwner, true);
+                    $methodsCode[] = "{$vis} static function {$mName}({$paramList}){$retType} { return {$fallbackExpr}; }";
+                } else {
+                    $fallbackExpr = $this->concreteDefaultReturnExpr($m->getReturnType(), $declaringOwner, false);
+                    $methodsCode[] = "{$vis} function {$mName}({$paramList}){$retType} { return {$fallbackExpr}; }";
+                }
+            }
+
+            $readonlyPrefix = $ref->isReadOnly() ? 'readonly ' : '';
+            $methodsStr = implode("\n", $methodsCode);
+            $code = "{$readonlyPrefix}class {$className} extends \\{$trimmed} {\n{$methodsStr}\n}";
+            eval($code);
+        }
+
+        return $this->instantiateConcreteClass(new \ReflectionClass($className), $constructorArgs);
+    }
+
+    private function instantiateConcreteClass(\ReflectionClass $refClass, array $constructorArgs): object
+    {
+        $ctor = $refClass->getConstructor();
+        if ($ctor === null || $ctor->isAbstract()) {
+            return $refClass->newInstance();
+        }
+
+        $resolvedArgs = [];
+        $refPool = [];
+        $idx = 0;
+        foreach ($ctor->getParameters() as $param) {
+            if ($param->isVariadic()) {
+                if (array_key_exists($idx, $constructorArgs)) {
+                    $val = $constructorArgs[$idx];
+                    if ($param->isPassedByReference()) {
+                        $refPool[$idx] = $val;
+                        $resolvedArgs[] = &$refPool[$idx];
+                    } else {
+                        $resolvedArgs[] = $val;
+                    }
+                }
+                break;
+            }
+            if (array_key_exists($idx, $constructorArgs)) {
+                $val = $constructorArgs[$idx];
+            } else {
+                $val = $this->defaultArgForReflectionParam($param, 0, null);
+            }
+            if ($param->isPassedByReference()) {
+                $refPool[$idx] = $val;
+                $resolvedArgs[] = &$refPool[$idx];
+            } else {
+                $resolvedArgs[] = $val;
+            }
+            $idx++;
+        }
+
+        if ($ctor->isPublic()) {
+            return $refClass->newInstanceArgs($resolvedArgs);
+        }
+
+        $instance = $refClass->newInstanceWithoutConstructor();
+        $ctor->invokeArgs($instance, $resolvedArgs);
+        return $instance;
+    }
+
+    private function formatMethodParams(\ReflectionMethod $m, string $ownerClass): string
+    {
+        $params = [];
+        foreach ($m->getParameters() as $p) {
+            $pStr = '';
+            if ($p->hasType()) {
+                $typeStr = $this->formatReflectionType($p->getType(), $ownerClass);
+                if ($typeStr !== '') {
+                    $pStr .= $typeStr . ' ';
+                }
+            }
+            if ($p->isPassedByReference()) {
+                $pStr .= '&';
+            }
+            if ($p->isVariadic()) {
+                $pStr .= '...';
+            }
+            $pStr .= '$' . $p->getName();
+            if (!$p->isVariadic()) {
+                $defaultExpr = $this->formatParamDefaultValue($p);
+                if ($defaultExpr !== null) {
+                    $pStr .= ' = ' . $defaultExpr;
+                }
+            }
+            $params[] = $pStr;
+        }
+        return implode(', ', $params);
+    }
+
+    private function formatParamDefaultValue(\ReflectionParameter $p): ?string
+    {
+        try {
+            if ($p->isDefaultValueAvailable()) {
+                $def = $p->getDefaultValue();
+                if (is_object($def) && !($def instanceof \UnitEnum)) {
+                    if ($p->allowsNull()) {
+                        return 'null';
+                    }
+                    $cls = get_class($def);
+                    $rc = new \ReflectionClass($cls);
+                    $ctor = $rc->getConstructor();
+                    if ($ctor === null || $ctor->getNumberOfRequiredParameters() === 0) {
+                        return 'new \\' . ltrim($cls, '\\') . '()';
+                    }
+                    return null;
+                }
+                return var_export($def, true);
+            }
+        } catch (\Throwable) {
+        }
+
+        if ($p->isOptional()) {
+            if ($p->allowsNull()) {
+                return 'null';
+            }
+            $type = $p->getType();
+            if ($type instanceof \ReflectionNamedType) {
+                return match ($type->getName()) {
+                    'string' => "''",
+                    'int' => '0',
+                    'float' => '0.0',
+                    'bool', 'false' => 'false',
+                    'true' => 'true',
+                    'array', 'iterable' => '[]',
+                    default => null,
+                };
+            }
+        }
+        return null;
+    }
+
+    private function concreteDefaultReturnExpr(?\ReflectionType $type, string $ownerClass, bool $isStatic): string
+    {
+        if ($type === null) {
+            return 'null';
+        }
+        if ($type instanceof \ReflectionUnionType) {
+            if ($type->allowsNull()) {
+                return 'null';
+            }
+            foreach ($type->getTypes() as $sub) {
+                $expr = $this->concreteDefaultReturnExpr($sub, $ownerClass, $isStatic);
+                if ($expr !== 'null') {
+                    return $expr;
+                }
+            }
+            return 'null';
+        }
+        if ($type instanceof \ReflectionNamedType && !$type->allowsNull()) {
+            $name = $type->getName();
+            if (!$isStatic && ($name === 'self' || $name === 'static' || ($ownerClass !== '' && ltrim($name, '\\') === ltrim($ownerClass, '\\')))) {
+                return '$this';
+            }
+            if ($type->isBuiltin()) {
+                return match ($name) {
+                    'array', 'iterable' => '[]',
+                    'string' => "''",
+                    'int' => '0',
+                    'float' => '0.0',
+                    'bool', 'false' => 'false',
+                    'true' => 'true',
+                    'object' => 'new \stdClass()',
+                    'callable' => 'static fn() => null',
+                    default => 'null',
+                };
+            }
+            if (enum_exists($name)) {
+                return '\\' . ltrim($name, '\\') . '::cases()[0]';
+            }
+            if (class_exists($name) || interface_exists($name)) {
+                $escaped = var_export($name, true);
+                return "\\Autotest\\Hydrator\\MockBinder::getActiveInstance()?->synthesizeDefaultForType({$escaped}, 1)";
+            }
+        }
+        return 'null';
+    }
+
     private function formatReflectionType(?\ReflectionType $type, string $ownerClass): string
     {
         if ($type === null) {
@@ -728,7 +943,13 @@ final class MockBinder
         }
 
         if ($type instanceof \ReflectionUnionType) {
-            $parts = array_map(fn($t) => $this->formatReflectionType($t, $ownerClass), $type->getTypes());
+            $parts = array_map(function ($t) use ($ownerClass) {
+                $formatted = $this->formatReflectionType($t, $ownerClass);
+                if ($t instanceof \ReflectionIntersectionType && $formatted !== '') {
+                    return '(' . $formatted . ')';
+                }
+                return $formatted;
+            }, $type->getTypes());
             return implode('|', array_filter($parts, fn($p) => $p !== ''));
         }
 

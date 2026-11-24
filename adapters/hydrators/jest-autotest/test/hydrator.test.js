@@ -1,7 +1,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { AutotestHydrator, Loader, DtoHydrator, MockBinder, OutcomeAsserter, RecorderHook, SeamController, executeAutotestScenario } = require('../src/index');
+const { AutotestHydrator, Loader, DtoHydrator, MockBinder, TargetInvoker, OutcomeAsserter, RecorderHook, SeamController, executeAutotestScenario } = require('../src/index');
 
 // === Test DtoHydrator ===
 
@@ -466,6 +466,262 @@ console.log('  Loader $ref resolution tests passed');
     );
   }, /Expected event "user.created" with payload/);
   console.log('  FS/Crypto seams, multi-spec when_args & event payload tests passed');
+
+  // === Test Stage 1: post_calls (sync, async promise chaining, timeout, and $source_file hydration) ===
+  const targetInvoker = new TargetInvoker(dtoHydrator);
+  class FluentQueryBuilder {
+    constructor(base) {
+      this.items = [base];
+    }
+    add(v) {
+      this.items.push(v);
+      return this;
+    }
+    async addAsync(v) {
+      await Promise.resolve();
+      this.items.push(v);
+      return this;
+    }
+    build() {
+      return this.items.join('-');
+    }
+    async buildAsync() {
+      await Promise.resolve();
+      return this.items.join(':');
+    }
+    hangAsync() {
+      return new Promise(() => {});
+    }
+  }
+  const builderTarget = {
+    id: 'FluentFactory.create',
+    kind: 'function',
+    signature: { constructor_args: [], parameters: [{ name: 'seed', type: 'string' }], return_type: 'FluentQueryBuilder' },
+  };
+  const FluentFactory = {
+    create(seed) {
+      return new FluentQueryBuilder(seed);
+    },
+  };
+
+  // Sync post_calls chaining
+  const syncPostOutcome = await targetInvoker.invoke(
+    builderTarget,
+    {
+      name: 'post_calls_sync',
+      inputs: ['a'],
+      post_calls: [
+        { method: 'add', args: ['b'] },
+        { method: 'add', args: ['c'] },
+        { method: 'build', args: [] },
+      ],
+    },
+    {},
+    { FluentFactory }
+  );
+  assert.strictEqual(syncPostOutcome.error, null);
+  assert.strictEqual(syncPostOutcome.result, 'a-b-c');
+
+  // Async promise post_calls chaining + early break on missing method
+  const asyncPostOutcome = await targetInvoker.invoke(
+    builderTarget,
+    {
+      name: 'post_calls_async',
+      inputs: ['x'],
+      post_calls: [
+        { method: 'addAsync', args: ['y'] },
+        { method: 'buildAsync', args: [] },
+        { method: 'nonExistentOnString', args: [] },
+      ],
+    },
+    {},
+    { FluentFactory }
+  );
+  assert.strictEqual(asyncPostOutcome.error, null);
+  assert.strictEqual(asyncPostOutcome.result, 'x:y');
+
+  // Hanging promise in post_calls hits 750ms _awaitWithTimeout guard
+  const hangPostOutcome = await targetInvoker.invoke(
+    builderTarget,
+    {
+      name: 'post_calls_hang',
+      inputs: ['z'],
+      post_calls: [{ method: 'hangAsync', args: [] }],
+    },
+    {},
+    { FluentFactory }
+  );
+  assert(hangPostOutcome.error instanceof Error);
+  assert(/Autotest async timeout after 750ms/.test(hangPostOutcome.error.message));
+
+  // post_calls $source_file dependency resolution via executeAutotestScenario
+  const tmpDirPost = fs.mkdtempSync(path.join(require('os').tmpdir(), 'autotest-post-'));
+  try {
+    const dtoFile = path.join(tmpDirPost, 'TagDto.js');
+    fs.writeFileSync(dtoFile, 'class TagDto { constructor(label) { this.label = label; } }\nmodule.exports = { TagDto };\n');
+    const svcFile = path.join(tmpDirPost, 'TagPipeline.js');
+    fs.writeFileSync(
+      svcFile,
+      'class TagPipeline {\n'
+      + '  start(prefix) { return { prefix, apply(tag) { return `${this.prefix}:${tag.label}`; } }; }\n'
+      + '}\nmodule.exports = { TagPipeline };\n'
+    );
+    const postScPath = path.join(tmpDirPost, 'TagPipeline.autotest.json');
+    const postScSpec = {
+      name: 'post_calls_source_ref',
+      inputs: ['env'],
+      post_calls: [{ method: 'apply', args: [{ $type: 'TagDto', $source_file: 'TagDto.js', $ctor: ['prod'] }] }],
+      expected: { outcome: 'return', value: 'env:prod' },
+    };
+    fs.writeFileSync(postScPath, JSON.stringify({
+      schema_version: '1.0',
+      source: { file: 'TagPipeline.js', content_hash: 'sha256:post', analyzer: 'test', dependencies: {} },
+      fixtures: {},
+      targets: [{
+        id: 'TagPipeline.start',
+        kind: 'method',
+        signature: { constructor_args: [], parameters: [{ name: 'prefix', type: 'string' }], return_type: 'object' },
+        detected_side_effects: [],
+        scenarios: [postScSpec],
+      }],
+    }, null, 2));
+    await executeAutotestScenario(postScPath, postScSpec);
+  } finally {
+    fs.rmSync(tmpDirPost, { recursive: true, force: true });
+  }
+  console.log('  Stage 1 post_calls tests passed');
+
+  // === Test Stage 2: concrete_class + concrete_source_file ===
+  // 1) Same-registry concrete subclass instantiating abstract base class method (+ setup_calls & factory)
+  class AbstractGreeter {
+    constructor(prefix) {
+      if (new.target === AbstractGreeter) {
+        throw new Error('Cannot instantiate abstract class AbstractGreeter');
+      }
+      this.prefix = prefix;
+    }
+    static createBase(prefix) {
+      return new ConcreteGreeter(prefix);
+    }
+    setSuffix(suffix) {
+      return new ConcreteGreeter(`${this.prefix}${suffix}`);
+    }
+    greet(name) {
+      return `${this.prefix} ${name}`;
+    }
+  }
+  class ConcreteGreeter extends AbstractGreeter {}
+
+  const greeterTarget = {
+    id: 'AbstractGreeter.greet',
+    kind: 'method',
+    signature: {
+      constructor_args: [{ name: 'prefix', type: 'string', default_value: 'Hello' }],
+      parameters: [{ name: 'name', type: 'string' }],
+      return_type: 'string',
+    },
+  };
+
+  // Direct constructor instantiation via concrete_class + setup_calls instanceof InstClass
+  const concreteDirectOutcome = await targetInvoker.invoke(
+    greeterTarget,
+    {
+      name: 'concrete_direct',
+      concrete_class: 'ConcreteGreeter',
+      setup_calls: [{ method: 'setSuffix', args: ['!'] }],
+      inputs: ['World'],
+    },
+    {},
+    { AbstractGreeter, ConcreteGreeter }
+  );
+  assert.strictEqual(concreteDirectOutcome.error, null);
+  assert.strictEqual(concreteDirectOutcome.result, 'Hello! World');
+
+  // Factory lookup falling back to TargetClass when InstClass inherits/does not override, or using InstClass factory
+  const concreteFactoryOutcome = await targetInvoker.invoke(
+    greeterTarget,
+    {
+      name: 'concrete_factory',
+      concrete_class: 'ConcreteGreeter',
+      factory: { method: 'createBase', args: ['Hi'] },
+      inputs: ['Alice'],
+    },
+    {},
+    { AbstractGreeter, ConcreteGreeter }
+  );
+  assert.strictEqual(concreteFactoryOutcome.error, null);
+  assert.strictEqual(concreteFactoryOutcome.result, 'Hi Alice');
+
+  // 2) Cross-file concrete_class + concrete_source_file and same-file concrete_class via executeAutotestScenario
+  const tmpDirConcrete = fs.mkdtempSync(path.join(require('os').tmpdir(), 'autotest-concrete-'));
+  try {
+    const baseFile = path.join(tmpDirConcrete, 'AbstractWorker.js');
+    fs.writeFileSync(
+      baseFile,
+      'class AbstractWorker {\n'
+      + '  constructor(tag) {\n'
+      + '    if (new.target === AbstractWorker) throw new Error("abstract");\n'
+      + '    this.tag = tag;\n'
+      + '  }\n'
+      + '  run(item) { return `${this.tag}:${item}`; }\n'
+      + '}\n'
+      + 'class InlineWorker extends AbstractWorker {}\n'
+      + 'module.exports = { AbstractWorker, InlineWorker };\n'
+    );
+    const subFile = path.join(tmpDirConcrete, 'ConcreteWorker.js');
+    fs.writeFileSync(
+      subFile,
+      'const { AbstractWorker } = require("./AbstractWorker");\n'
+      + 'class ConcreteWorker extends AbstractWorker {\n'
+      + '  static make(tag) { return new ConcreteWorker(`fac:${tag}`); }\n'
+      + '}\n'
+      + 'module.exports = { ConcreteWorker };\n'
+    );
+
+    const scCrossSpec = {
+      name: 'cross_file_concrete',
+      concrete_class: 'ConcreteWorker',
+      concrete_source_file: 'ConcreteWorker.js',
+      factory: { method: 'make', args: ['v1'] },
+      inputs: ['job'],
+      expected: { outcome: 'return', value: 'fac:v1:job' },
+    };
+    const scSameFileSpec = {
+      name: 'same_file_concrete_preloaded_base',
+      concrete_class: 'InlineWorker',
+      inputs: ['task'],
+      expected: { outcome: 'return', value: 'base:task' },
+    };
+
+    const workerScPath = path.join(tmpDirConcrete, 'AbstractWorker.autotest.json');
+    fs.writeFileSync(workerScPath, JSON.stringify({
+      schema_version: '1.0',
+      source: { file: 'AbstractWorker.js', content_hash: 'sha256:abs', analyzer: 'test', dependencies: {} },
+      fixtures: {},
+      targets: [{
+        id: 'AbstractWorker.run',
+        kind: 'method',
+        signature: {
+          constructor_args: [{ name: 'tag', type: 'string', default_value: 'base' }],
+          parameters: [{ name: 'item', type: 'string' }],
+          return_type: 'string',
+        },
+        detected_side_effects: [],
+        scenarios: [scCrossSpec, scSameFileSpec],
+      }],
+    }, null, 2));
+
+    await executeAutotestScenario(workerScPath, scCrossSpec);
+
+    // Also verify same-file concrete_class loading even when AbstractWorker is already in classRegistry
+    const { AbstractWorker } = require(baseFile);
+    await executeAutotestScenario(workerScPath, scSameFileSpec, {
+      classRegistry: { AbstractWorker },
+    });
+  } finally {
+    fs.rmSync(tmpDirConcrete, { recursive: true, force: true });
+  }
+  console.log('  Stage 2 concrete_class & concrete_source_file tests passed');
 
   console.log('\nAll @autotest/jest hydrator tests passed!');
 })();

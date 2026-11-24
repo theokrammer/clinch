@@ -24,6 +24,98 @@ namespace App\Billing {
             $this->count = $count;
         }
     }
+
+    class QueryBuilder {
+        public array $steps = [];
+        public function __construct(string $table) {
+            $this->steps[] = "from:{$table}";
+        }
+        public static function table(string $table): self {
+            return new self($table);
+        }
+        public function where(string $col, int $val): self {
+            $this->steps[] = "where:{$col}={$val}";
+            return $this;
+        }
+        public function limit(int $n): self {
+            $this->steps[] = "limit:{$n}";
+            return $this;
+        }
+        public function build(): string {
+            return implode('|', $this->steps);
+        }
+    }
+
+    class MagicPostTarget {
+        public static function create(): self {
+            return new self();
+        }
+        public function __call(string $name, array $args): string {
+            return $name . ':' . implode(',', $args);
+        }
+    }
+
+    function makeQueryBuilder(string $table): QueryBuilder {
+        return new QueryBuilder($table);
+    }
+
+    enum CalcMode: string {
+        case STANDARD = 'std';
+        case FAST = 'fast';
+    }
+
+    abstract class AbstractCalculator {
+        protected function __construct(protected int $base = 5) {}
+        public static function fromBase(int $base): static {
+            return new ConcreteCalculator($base, 2);
+        }
+        abstract protected function factor(): int;
+        abstract public function label(string $prefix): string;
+        public function compute(int $x): int {
+            return ($x + $this->base) * $this->factor();
+        }
+    }
+
+    class ConcreteCalculator extends AbstractCalculator {
+        public function __construct(int $base = 10, private int $mult = 3) {
+            parent::__construct($base);
+        }
+        public static function createWithMult(int $base, int $mult): self {
+            return new self($base, $mult);
+        }
+        protected function factor(): int {
+            return $this->mult;
+        }
+        public function label(string $prefix): string {
+            return "{$prefix}:{$this->base}x{$this->mult}";
+        }
+    }
+
+    abstract class AbstractTemplateWorker {
+        protected string $tag;
+        protected function __construct(string $tag = 'worker') {
+            $this->tag = $tag;
+        }
+        abstract protected function computeBonus(int $x, string $mode = 'std'): int;
+        abstract public static function kind(): string;
+        abstract public function getSelf(): self;
+        abstract public function getRepo(): TaxRepo;
+        abstract public function getMode(): CalcMode;
+        abstract public function notify(string $msg): void;
+        abstract public function failHard(): never;
+        public function describe(int $x): string {
+            $this->notify('run');
+            return $this->tag . ':' . ($x + $this->computeBonus($x)) . ':' . $this->getMode()->value;
+        }
+    }
+
+    abstract readonly class AbstractReadonlyTemplate {
+        public function __construct(public string $prefix) {}
+        abstract protected function suffix(): string;
+        public function render(): string {
+            return $this->prefix . '-' . $this->suffix();
+        }
+    }
 }
 
 namespace Tests\Autotest {
@@ -384,6 +476,227 @@ namespace Tests\Autotest {
         assert($refObj->captured === ['touched' => true] && $refObj->count === 7);
 
         echo "  PHP stream seams, multi-spec when_args, __call mock, ref params & event payload tests passed\n";
+
+        // 15. Stage 1: post_calls chaining on returned builder/object, standalone fn, __call & break
+        $fullInvoker = new TargetInvoker($dto, $mockBinder);
+        $postChainResult = $fullInvoker->invokeTarget(
+            \App\Billing\QueryBuilder::class . '::table',
+            [],
+            ['table' => 'users'],
+            [],
+            null,
+            null,
+            [
+                ['method' => 'where', 'args' => ['col' => 'id', 'val' => '42']],
+                ['method' => 'limit', 'args' => [5]],
+                ['method' => 'build', 'args' => []],
+                ['method' => 'ignoredAfterScalar', 'args' => []],
+            ]
+        );
+        assert($postChainResult === 'from:users|where:id=42|limit:5');
+
+        $fnPostResult = $fullInvoker->invokeTarget(
+            'App\\Billing\\makeQueryBuilder',
+            [],
+            ['orders'],
+            [],
+            null,
+            null,
+            [
+                ['method' => 'limit', 'args' => [3]],
+                ['method' => 'build', 'args' => []],
+            ]
+        );
+        assert($fnPostResult === 'from:orders|limit:3');
+
+        $magicPostResult = $fullInvoker->invokeTarget(
+            \App\Billing\MagicPostTarget::class . '::create',
+            [],
+            [],
+            [],
+            null,
+            null,
+            [['method' => 'ping', 'args' => ['a', 'b']]]
+        );
+        assert($magicPostResult === 'ping:a,b');
+
+        $stopEarlyResult = $fullInvoker->invokeTarget(
+            \App\Billing\QueryBuilder::class . '::table',
+            [],
+            ['users'],
+            [],
+            null,
+            null,
+            [
+                ['method' => 'nonExistent', 'args' => []],
+                ['method' => 'build', 'args' => []],
+            ]
+        );
+        assert($stopEarlyResult instanceof \App\Billing\QueryBuilder);
+
+        // 16. Stage 2a: concrete_class instantiating concrete subclass for abstract base & abstract methods
+        $absConcreteCompute = $fullInvoker->invokeTarget(
+            \App\Billing\AbstractCalculator::class . '::compute',
+            [10, 4],
+            ['x' => 2],
+            [],
+            null,
+            null,
+            [],
+            \App\Billing\ConcreteCalculator::class
+        );
+        assert($absConcreteCompute === 48); // (2 + 10) * 4
+
+        $absConcreteAbstractMethod = $fullInvoker->invokeTarget(
+            \App\Billing\AbstractCalculator::class . '::label',
+            [7, 3],
+            ['prefix' => 'P'],
+            [],
+            null,
+            null,
+            [],
+            \App\Billing\ConcreteCalculator::class
+        );
+        assert($absConcreteAbstractMethod === 'P:7x3');
+
+        $absFactoryOnConcrete = $fullInvoker->invokeTarget(
+            \App\Billing\AbstractCalculator::class . '::compute',
+            [],
+            ['x' => 1],
+            [],
+            null,
+            ['method' => 'createWithMult', 'args' => ['base' => 4, 'mult' => 5]],
+            [],
+            \App\Billing\ConcreteCalculator::class
+        );
+        assert($absFactoryOnConcrete === 25); // (1 + 4) * 5
+
+        $absFactoryOnBase = $fullInvoker->invokeTarget(
+            \App\Billing\AbstractCalculator::class . '::compute',
+            [],
+            ['x' => 3],
+            [],
+            null,
+            ['method' => 'fromBase', 'args' => ['base' => 6]],
+            [],
+            \App\Billing\ConcreteCalculator::class
+        );
+        assert($absFactoryOnBase === 18); // (3 + 6) * 2
+
+        // 17. Stage 2b: Abstract class without concrete_class using MockBinder::createConcreteAbstractInstance
+        $absWorker = $mockBinder->createConcreteAbstractInstance(\App\Billing\AbstractTemplateWorker::class, ['custom']);
+        assert($absWorker instanceof \App\Billing\AbstractTemplateWorker);
+        assert(str_starts_with(get_class($absWorker), 'AutotestConcrete_'));
+        assert($absWorker->describe(10) === 'custom:10:std');
+        assert($absWorker->getSelf() === $absWorker);
+        assert($absWorker->getRepo() instanceof \App\Billing\TaxRepo);
+        assert($absWorker->getMode() === \App\Billing\CalcMode::STANDARD);
+        assert($absWorker::kind() === '');
+
+        $absReadonly = $mockBinder->createConcreteAbstractInstance(\App\Billing\AbstractReadonlyTemplate::class, ['ro']);
+        assert($absReadonly instanceof \App\Billing\AbstractReadonlyTemplate);
+        assert($absReadonly->render() === 'ro-');
+
+        $absTemplateViaInvoker = $fullInvoker->invokeTarget(
+            \App\Billing\AbstractTemplateWorker::class . '::describe',
+            ['inv'],
+            ['x' => 7]
+        );
+        assert($absTemplateViaInvoker === 'inv:7:std');
+
+        // Verify RecorderHook records AutotestConcrete_ return value normally (not treated as opaque mock)
+        $recConcrete = $recorder->recordOutcome($absWorker, null);
+        assert($recConcrete['outcome'] === 'return');
+        assert(array_key_exists('value', $recConcrete));
+
+        // 18. End-to-end AutotestHydrator with post_calls, concrete_class, and abstract template class
+        $tempScenarioFile = tempnam(sys_get_temp_dir(), 'autotest_stage12_');
+        $docPayload = [
+            'version' => '1.0',
+            'targets' => [
+                [
+                    'id' => \App\Billing\QueryBuilder::class . '::table',
+                    'signature' => [
+                        'params' => [['name' => 'table', 'type' => 'string']],
+                        'constructor_args' => [],
+                    ],
+                    'scenarios' => [
+                        [
+                            'name' => 'builder_post_calls_e2e',
+                            'inputs' => ['table' => 'items'],
+                            'post_calls' => [
+                                ['method' => 'where', 'args' => ['col' => 'qty', 'val' => 9]],
+                                ['method' => 'build', 'args' => []],
+                            ],
+                            'expected' => [
+                                'outcome' => 'return',
+                                'type' => 'string',
+                                'value' => 'from:items|where:qty=9',
+                            ],
+                        ],
+                    ],
+                ],
+                [
+                    'id' => \App\Billing\AbstractCalculator::class . '::compute',
+                    'signature' => [
+                        'params' => [['name' => 'x', 'type' => 'int']],
+                        'constructor_args' => [
+                            ['name' => 'base', 'type' => 'int', 'default_value' => 5],
+                        ],
+                    ],
+                    'scenarios' => [
+                        [
+                            'name' => 'abstract_with_concrete_class_e2e',
+                            'concrete_class' => 'ConcreteCalculator',
+                            'constructor_overrides' => ['base' => 8],
+                            'inputs' => ['x' => 2],
+                            'expected' => [
+                                'outcome' => 'return',
+                                'type' => 'integer',
+                                'value' => 30, // (2 + 8) * 3
+                            ],
+                        ],
+                    ],
+                ],
+                [
+                    'id' => \App\Billing\AbstractTemplateWorker::class . '::describe',
+                    'signature' => [
+                        'params' => [['name' => 'x', 'type' => 'int']],
+                        'constructor_args' => [
+                            ['name' => 'tag', 'type' => 'string', 'default_value' => 'worker'],
+                        ],
+                    ],
+                    'scenarios' => [
+                        [
+                            'name' => 'abstract_without_concrete_class_e2e',
+                            'constructor_overrides' => ['tag' => 'e2e'],
+                            'inputs' => ['x' => 4],
+                            'expected' => [
+                                'outcome' => 'return',
+                                'type' => 'string',
+                                'value' => 'e2e:4:std',
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+        file_put_contents($tempScenarioFile, json_encode($docPayload, JSON_PRETTY_PRINT));
+        try {
+            $hydrator->executeScenario($tempScenarioFile, $docPayload['targets'][0]['scenarios'][0], $testCase, [
+                'target_id' => $docPayload['targets'][0]['id'],
+            ]);
+            $hydrator->executeScenario($tempScenarioFile, $docPayload['targets'][1]['scenarios'][0], $testCase, [
+                'target_id' => $docPayload['targets'][1]['id'],
+            ]);
+            $hydrator->executeScenario($tempScenarioFile, $docPayload['targets'][2]['scenarios'][0], $testCase, [
+                'target_id' => $docPayload['targets'][2]['id'],
+            ]);
+        } finally {
+            @unlink($tempScenarioFile);
+        }
+
+        echo "  Stage 1 (post_calls) & Stage 2 (concrete_class / abstract instance) tests passed\n";
     } catch (\Throwable $e) {
         $errors[] = "AutotestHydrator end-to-end failed: " . $e->getMessage();
         echo "  AutotestHydrator end-to-end FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";

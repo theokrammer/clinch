@@ -6,10 +6,12 @@ namespace Autotest\Hydrator;
 final class TargetInvoker
 {
     private DtoHydrator $dtoHydrator;
+    private ?MockBinder $mockBinder;
 
-    public function __construct(DtoHydrator $dtoHydrator)
+    public function __construct(DtoHydrator $dtoHydrator, ?MockBinder $mockBinder = null)
     {
         $this->dtoHydrator = $dtoHydrator;
+        $this->mockBinder = $mockBinder;
     }
 
     public function invokeTarget(
@@ -18,7 +20,9 @@ final class TargetInvoker
         array $inputArgs,
         array $setupCalls = [],
         ?array $invokeReturnedArgs = null,
-        ?array $factorySpec = null
+        ?array $factorySpec = null,
+        array $postCalls = [],
+        ?string $concreteClass = null
     ): mixed {
         set_error_handler(
             static fn() => true,
@@ -31,7 +35,9 @@ final class TargetInvoker
                 $inputArgs,
                 $setupCalls,
                 $invokeReturnedArgs,
-                $factorySpec
+                $factorySpec,
+                $postCalls,
+                $concreteClass
             );
         } finally {
             restore_error_handler();
@@ -44,7 +50,9 @@ final class TargetInvoker
         array $inputArgs,
         array $setupCalls = [],
         ?array $invokeReturnedArgs = null,
-        ?array $factorySpec = null
+        ?array $factorySpec = null,
+        array $postCalls = [],
+        ?string $concreteClass = null
     ): mixed {
         // Standalone namespaced PHP functions (no class separator in the target id)
         if (!str_contains($targetId, '::') && !str_contains($targetId, '.')) {
@@ -58,7 +66,7 @@ final class TargetInvoker
                 $retArgs = array_map(fn($a) => $this->dtoHydrator->hydrate($a), $invokeReturnedArgs);
                 $fnResult = $fnResult(...$retArgs);
             }
-            return $fnResult;
+            return $this->applyPostCalls($fnResult, $postCalls);
         }
 
         if (str_contains($targetId, '::')) {
@@ -72,31 +80,60 @@ final class TargetInvoker
         }
 
         $refClass = new \ReflectionClass($className);
-        if (!$refClass->hasMethod($methodName)) {
+        $instRefClass = $refClass;
+        if ($concreteClass !== null && $concreteClass !== '') {
+            $resolvedConcrete = $this->dtoHydrator->resolveTypeName($concreteClass);
+            if ($resolvedConcrete !== '' && class_exists($resolvedConcrete)) {
+                $candidateRef = new \ReflectionClass($resolvedConcrete);
+                if (!$candidateRef->isAbstract()) {
+                    $instRefClass = $candidateRef;
+                }
+            }
+        }
+
+        if ($instRefClass !== $refClass && $instRefClass->hasMethod($methodName)) {
+            $refMethod = $instRefClass->getMethod($methodName);
+        } elseif ($refClass->hasMethod($methodName)) {
+            $refMethod = $refClass->getMethod($methodName);
+        } else {
             throw new \RuntimeException("Target method {$methodName} not found on {$className}");
         }
 
-        $refMethod = $refClass->getMethod($methodName);
         $callArgs = $this->dtoHydrator->hydrateMethodArgs($refMethod, $inputArgs);
 
         if ($refMethod->isStatic()) {
             $result = $refMethod->invokeArgs(null, $callArgs);
         } else {
             $instance = null;
-            if ($factorySpec !== null && !empty($factorySpec['method']) && $refClass->hasMethod($factorySpec['method'])) {
-                $factoryMethod = $refClass->getMethod($factorySpec['method']);
-                if ($factoryMethod->isStatic()) {
+            if ($factorySpec !== null && !empty($factorySpec['method'])) {
+                $factoryMethod = $this->findStaticFactoryMethod($instRefClass, $refClass, (string)$factorySpec['method']);
+                if ($factoryMethod !== null) {
                     $factoryArgs = $this->dtoHydrator->hydrateMethodArgs($factoryMethod, $factorySpec['args'] ?? []);
                     $instance = $factoryMethod->invokeArgs(null, $factoryArgs);
                 }
             }
             if ($instance === null) {
-                $instance = $this->instantiateClass($refClass, $constructorArgs);
+                if ($instRefClass->isAbstract()) {
+                    if ($this->mockBinder !== null) {
+                        $instance = $this->mockBinder->createConcreteAbstractInstance($instRefClass->getName(), $constructorArgs);
+                    } else {
+                        throw new \RuntimeException("Cannot instantiate abstract class {$instRefClass->getName()} without MockBinder");
+                    }
+                } else {
+                    $instance = $this->instantiateClass($instRefClass, $constructorArgs);
+                }
             }
             if (!empty($setupCalls)) {
                 $instance = $this->dtoHydrator->replaySetupCalls($instance, $setupCalls);
             }
-            $result = $refMethod->invokeArgs($instance, $callArgs);
+            $invokeMethod = $refMethod;
+            if ($invokeMethod->isAbstract() && is_object($instance)) {
+                $instObjRef = new \ReflectionObject($instance);
+                if ($instObjRef->hasMethod($methodName) && !$instObjRef->getMethod($methodName)->isAbstract()) {
+                    $invokeMethod = $instObjRef->getMethod($methodName);
+                }
+            }
+            $result = $invokeMethod->invokeArgs($instance, $callArgs);
         }
 
         if ($invokeReturnedArgs !== null && is_callable($result)) {
@@ -104,6 +141,44 @@ final class TargetInvoker
             $result = $result(...$retArgs);
         }
 
+        return $this->applyPostCalls($result, $postCalls);
+    }
+
+    private function findStaticFactoryMethod(\ReflectionClass $instRefClass, \ReflectionClass $refClass, string $methodName): ?\ReflectionMethod
+    {
+        foreach ([$instRefClass, $refClass] as $candidate) {
+            if ($candidate->hasMethod($methodName)) {
+                $m = $candidate->getMethod($methodName);
+                if ($m->isStatic() && !$m->isAbstract()) {
+                    return $m;
+                }
+            }
+            if ($candidate === $refClass) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private function applyPostCalls(mixed $result, array $postCalls): mixed
+    {
+        foreach ($postCalls as $pCall) {
+            if (!is_object($result) || !is_array($pCall) || empty($pCall['method'])) {
+                break;
+            }
+            $m = (string)$pCall['method'];
+            $resRef = new \ReflectionObject($result);
+            if ($resRef->hasMethod($m)) {
+                $pMethod = $resRef->getMethod($m);
+                $pArgs = $this->dtoHydrator->hydrateMethodArgs($pMethod, $pCall['args'] ?? []);
+                $result = $pMethod->invokeArgs($result, $pArgs);
+            } elseif ($resRef->hasMethod('__call')) {
+                $hydrated = array_map(fn($a) => $this->dtoHydrator->hydrate($a), $pCall['args'] ?? []);
+                $result = $result->{$m}(...$hydrated);
+            } else {
+                break;
+            }
+        }
         return $result;
     }
 
