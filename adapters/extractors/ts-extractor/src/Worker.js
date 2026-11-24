@@ -65,6 +65,7 @@ class Worker {
     const diagnostics = [];
 
     // Simple robust AST/token extraction
+    const jsdocByEndLine = this._collectJsdocParams(source);
     const lines = source.split('\n');
     const lineOffsets = [];
     let offsetAcc = 0;
@@ -182,6 +183,7 @@ class Worker {
             returnType = this._inferNewReturnType(fnBody);
           }
           const params = this._parseParams(rawParamsStr);
+          this._applyJsdocParams(params, i + 1, jsdocByEndLine);
           this._extractParamConstraints(fnBody, params);
           const meta = this._extractBodyMetadata(fnBody, params, []);
           const startLine = i + 1;
@@ -217,9 +219,14 @@ class Worker {
         if (!['if', 'for', 'while', 'switch', 'catch', 'constructor'].includes(methodName) && !methodName.startsWith('_')) {
           const isStatic = line.includes('static ');
           const params = this._parseParams(methodMatch[2]);
+          this._applyJsdocParams(params, i + 1, jsdocByEndLine);
 
           let returnType = methodMatch[3] ? methodMatch[3].trim() : null;
-          const methodBody = this._extractBracedBody(source, lineOffsets[i]);
+          const matchInRaw = lines[i].indexOf(methodMatch[0]);
+          const bodyBraceOffset = matchInRaw >= 0
+            ? lineOffsets[i] + matchInRaw + methodMatch[0].length - 1
+            : lineOffsets[i];
+          const methodBody = this._extractBracedBody(source, bodyBraceOffset);
           if (!returnType) {
             returnType = this._inferNewReturnType(methodBody);
           }
@@ -227,7 +234,7 @@ class Worker {
           this._extractParamConstraints(methodBody, params);
           const meta = this._extractBodyMetadata(methodBody, params, constructorArgs);
           const startLine = i + 1;
-          const openIdx = source.indexOf('{', lineOffsets[i]);
+          const openIdx = source.indexOf('{', bodyBraceOffset);
           const endOffset = openIdx >= 0 ? openIdx + methodBody.length + 1 : lineOffsets[i] + lines[i].length;
           const endLine = Math.max(startLine, this._lineAtOffset(source, endOffset));
 
@@ -889,6 +896,87 @@ class Worker {
           if (!p.constraints.includes(c)) p.constraints.push(c);
         }
       }
+
+      // Runtime type guards (`typeof param ===/!== '...'`, `Array.isArray(param)`, `param instanceof Class`)
+      const typeofRe = new RegExp(`typeof\\s+${esc}\\s*[!=]==?\\s*['"](function|array|string|number|boolean|object)['"]`, 'g');
+      let tm;
+      while ((tm = typeofRe.exec(body)) !== null) {
+        const c = `type_guard:${tm[1]}`;
+        if (!p.constraints.includes(c)) p.constraints.push(c);
+      }
+      if (new RegExp(`\\bArray\\.isArray\\s*\\(\\s*${esc}\\s*\\)`).test(body)) {
+        if (!p.constraints.includes('type_guard:array')) p.constraints.push('type_guard:array');
+      }
+      const instRe = new RegExp(`\\b${esc}\\s+instanceof\\s+([A-Za-z_][A-Za-z0-9_]*)\\b`, 'g');
+      let im;
+      while ((im = instRe.exec(body)) !== null) {
+        const c = `instanceof:${im[1]}`;
+        if (!p.constraints.includes(c)) p.constraints.push(c);
+      }
+    }
+  }
+
+  _collectJsdocParams(source) {
+    const byEndLine = new Map();
+    const docRe = /\/\*\*([\s\S]*?)\*\//g;
+    const paramRe = /@param\s+\{([^}]+)\}\s+(\[?\s*(?:\.\.\.)?[A-Za-z_$][A-Za-z0-9_$]*[^\s\]]*\]?)/g;
+    let m;
+    while ((m = docRe.exec(source)) !== null) {
+      const endLine = this._lineAtOffset(source, m.index + m[0].length);
+      const pmap = new Map();
+      let pm;
+      paramRe.lastIndex = 0;
+      while ((pm = paramRe.exec(m[1])) !== null) {
+        let rawName = pm[2].trim().replace(/^\[|\]$/g, '').trim();
+        const eqIdx = rawName.indexOf('=');
+        if (eqIdx !== -1) rawName = rawName.slice(0, eqIdx).trim();
+        rawName = rawName.replace(/^\.\.\./, '');
+        if (rawName.includes('.')) {
+          const base = rawName.split('.')[0];
+          if (base && !pmap.has(base)) pmap.set(base, 'object');
+          continue;
+        }
+        const mapped = this._mapJsdocType(pm[1]);
+        if (rawName && mapped) pmap.set(rawName, mapped);
+      }
+      if (pmap.size > 0) byEndLine.set(endLine, pmap);
+    }
+    return byEndLine;
+  }
+
+  _mapJsdocType(raw) {
+    let ty = (raw || '').trim();
+    if (ty.startsWith('(') && ty.endsWith(')') && ty.length >= 2) ty = ty.slice(1, -1);
+    ty = ty.replace(/^[?!]+/, '').replace(/=$/, '');
+    const mapOne = (p) => {
+      const pt = p.trim().replace(/^[?!]+/, '');
+      if (pt === 'number' || pt === 'Number') return 'number';
+      if (pt === 'string' || pt === 'String') return 'string';
+      if (pt === 'boolean' || pt === 'Boolean') return 'boolean';
+      if (pt === 'Object' || pt === 'object') return 'object';
+      if (pt === 'Function' || pt === 'function') return 'Function';
+      if (pt === 'Array' || pt === 'Array.<*>' || pt.startsWith('Array.<') || pt.startsWith('Array<')) return 'array';
+      if (pt === '*') return 'any';
+      return pt;
+    };
+    return ty.split('|').map(mapOne).filter(Boolean).join('|');
+  }
+
+  _applyJsdocParams(params, declLine, jsdocByEndLine) {
+    let pmap = null;
+    for (let delta = 0; delta <= 4; delta++) {
+      if (jsdocByEndLine.has(declLine - delta)) {
+        pmap = jsdocByEndLine.get(declLine - delta);
+        break;
+      }
+    }
+    if (!pmap) return;
+    for (const p of params) {
+      if (p.param_type !== 'any') continue;
+      const jsTy = pmap.get(p.name);
+      if (!jsTy || jsTy === 'any') continue;
+      p.param_type = jsTy;
+      if (jsTy === 'number' && !p.constraints.includes('finite')) p.constraints.push('finite');
     }
   }
 

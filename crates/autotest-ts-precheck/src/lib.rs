@@ -285,6 +285,7 @@ impl TsPrecheckExtractor {
     pub fn parse_typescript(
         source: &str,
     ) -> Result<(Vec<TsClassMetadata>, Vec<String>, Vec<TsFunctionMetadata>), TsExtractorError> {
+        let jsdoc_by_end_line = Self::collect_jsdoc_param_types_by_line(source);
         let clean_source = Self::strip_decorators(&Self::strip_comments(source));
         let regex_consts = Self::harvest_ts_regex_consts(&clean_source);
 
@@ -507,6 +508,11 @@ impl TsPrecheckExtractor {
                 let is_public = !modifiers.contains("private") && !modifiers.contains("protected");
 
                 let mut parameters = Self::parse_parameters(&raw_params);
+                Self::apply_jsdoc_param_types(
+                    &mut parameters,
+                    Self::line_at(&clean_source, class_start + name_off),
+                    &jsdoc_by_end_line,
+                );
 
                 // Find method body to check side effects, branch literals, and throws
                 let method_body = Self::extract_braced_block(&class_body[body_brace_idx..])
@@ -649,6 +655,8 @@ impl TsPrecheckExtractor {
             let fn_name = f_cap.get(2).map_or("default", |m| m.as_str()).to_string();
 
             let mut parameters = Self::parse_parameters(&raw_params);
+            let decl_off = full_match.start() + (full_match.as_str().len() - full_match.as_str().trim_start().len());
+            Self::apply_jsdoc_param_types(&mut parameters, Self::line_at(&clean_source, decl_off), &jsdoc_by_end_line);
             let fn_body = Self::extract_braced_block(&clean_source[body_brace_idx..]).unwrap_or_default();
             if ret_type.is_none() {
                 ret_type = Self::infer_new_return_type(&fn_body);
@@ -770,6 +778,7 @@ impl TsPrecheckExtractor {
             let raw_params = raw_params.as_str();
             let mut ret_type = ret_type0;
             let mut parameters = Self::parse_parameters(raw_params);
+            Self::apply_jsdoc_param_types(&mut parameters, Self::line_at(&clean_source, name_off), &jsdoc_by_end_line);
 
             let returned_callable_params;
             let fn_body = if has_brace {
@@ -1297,9 +1306,14 @@ impl TsPrecheckExtractor {
                 }
             }
 
-            // Match `param === 'lit'` or `param == "lit"` or `param !== 'lit'`
+            // Match `param === 'lit'` or `param == "lit"` or `param !== 'lit'` (skip `typeof param === '...'`)
             if let Ok(eq_re) = Regex::new(&format!(r"\b{}\s*[!=]==?\s*['\x22]([A-Za-z0-9_./:-]{{1,32}})['\x22]", escaped)) {
                 for cap in eq_re.captures_iter(body) {
+                    let match_start = cap.get(0).unwrap().start();
+                    let prefix = body[..match_start].trim_end();
+                    if prefix.ends_with("typeof") {
+                        continue;
+                    }
                     let c = format!("eq:{}", &cap[1]);
                     if !param.constraints.contains(&c) {
                         param.constraints.push(c);
@@ -1823,6 +1837,100 @@ impl TsPrecheckExtractor {
             }
         }
         None
+    }
+
+    fn collect_jsdoc_param_types_by_line(source: &str) -> BTreeMap<usize, BTreeMap<String, String>> {
+        let mut map = BTreeMap::new();
+        let doc_re = Regex::new(r"(?s)/\*\*(.*?)\*/").unwrap();
+        let param_re = Regex::new(r"@param\s+\{([^}]+)\}\s+(\[?\s*(?:\.\.\.)?[A-Za-z_$][A-Za-z0-9_$]*[^\s\]]*\]?)").unwrap();
+        for cap in doc_re.captures_iter(source) {
+            let body = &cap[1];
+            let end_line = Self::line_at(source, cap.get(0).unwrap().end());
+            let mut pmap = BTreeMap::new();
+            for pcap in param_re.captures_iter(body) {
+                let raw_ty = pcap[1].trim();
+                let mut raw_name = pcap[2].trim();
+                raw_name = raw_name.trim_start_matches('[').trim_end_matches(']').trim();
+                if let Some((lhs, _)) = raw_name.split_once('=') {
+                    raw_name = lhs.trim();
+                }
+                raw_name = raw_name.trim_start_matches("...");
+                if let Some((base, _)) = raw_name.split_once('.') {
+                    if !base.is_empty() {
+                        pmap.entry(base.to_string()).or_insert_with(|| "object".to_string());
+                    }
+                    continue;
+                }
+                let mapped = Self::map_jsdoc_type(raw_ty);
+                if !raw_name.is_empty() && !mapped.is_empty() {
+                    pmap.insert(raw_name.to_string(), mapped);
+                }
+            }
+            if !pmap.is_empty() {
+                map.insert(end_line, pmap);
+            }
+        }
+        map
+    }
+
+    fn map_jsdoc_type(raw_ty: &str) -> String {
+        let mut ty = raw_ty.trim();
+        if ty.starts_with('(') && ty.ends_with(')') && ty.len() >= 2 {
+            ty = &ty[1..ty.len() - 1];
+        }
+        ty = ty.trim_start_matches('?').trim_start_matches('!').trim_end_matches('=');
+        let mapped_parts: Vec<String> = ty
+            .split('|')
+            .map(|p| {
+                let pt = p.trim().trim_start_matches('?').trim_start_matches('!');
+                match pt {
+                    "number" | "Number" => "number".to_string(),
+                    "string" | "String" => "string".to_string(),
+                    "boolean" | "Boolean" => "boolean".to_string(),
+                    "Object" | "object" => "object".to_string(),
+                    "Function" | "function" => "Function".to_string(),
+                    "Array" | "Array.<*>" => "array".to_string(),
+                    "*" => "any".to_string(),
+                    other if other.starts_with("Array.<") || other.starts_with("Array<") => "array".to_string(),
+                    other => other.to_string(),
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        mapped_parts.join("|")
+    }
+
+    fn apply_jsdoc_param_types(
+        params: &mut [ParameterDefinition],
+        decl_line: usize,
+        jsdoc_map: &BTreeMap<usize, BTreeMap<String, String>>,
+    ) {
+        let Some(pmap) = (0..=4)
+            .filter_map(|delta| decl_line.checked_sub(delta).and_then(|l| jsdoc_map.get(&l)))
+            .next()
+        else {
+            return;
+        };
+        for p in params.iter_mut() {
+            if p.param_type != "any" {
+                continue;
+            }
+            let Some(js_ty) = pmap.get(&p.name) else {
+                continue;
+            };
+            if js_ty == "any" {
+                continue;
+            }
+            p.param_type = js_ty.clone();
+            if js_ty == "number" && !p.constraints.contains(&"finite".to_string()) {
+                p.constraints.push("finite".to_string());
+            } else if js_ty == "string"
+                && p.default_value.is_none()
+                && !p.constraints.contains(&"non-empty".to_string())
+            {
+                p.constraints.push("non-empty".to_string());
+            }
+        }
     }
 
     fn strip_comments(source: &str) -> String {
@@ -3459,5 +3567,36 @@ export class OrderProcessor {
         let thr_cs = &t.signature.parameters[2].constraints;
         assert!(thr_cs.contains(&"check_nan".to_string()));
         assert!(thr_cs.contains(&"nullable_guard".to_string()));
+    }
+
+    #[test]
+    fn test_jsdoc_param_types_and_typeof_guard_no_eq_leak() {
+        let js = r#"
+            export class TimeBox {
+                /**
+                 * Build from epoch millis.
+                 * @param {number} milliseconds - epoch ms
+                 * @param {Object} options - options bag
+                 * @param {string} [options.zone='local'] - nested option property
+                 * @param {string} options.weekSettings - nested option property
+                 */
+                static fromMillis(milliseconds, options = {}) {
+                    if (typeof milliseconds !== 'number') {
+                        throw new Error('need number');
+                    }
+                    return new TimeBox(milliseconds, options);
+                }
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/datetime.js", js).unwrap();
+        let t = doc.targets.iter().find(|t| t.id == "TimeBox.fromMillis").unwrap();
+        assert_eq!(t.signature.parameters[0].param_type, "number");
+        assert!(t.signature.parameters[0].constraints.contains(&"type_guard:number".to_string()));
+        assert!(
+            !t.signature.parameters[0].constraints.contains(&"eq:number".to_string()),
+            "typeof comparison must not leak eq:number: {:?}",
+            t.signature.parameters[0].constraints
+        );
+        assert_eq!(t.signature.parameters[1].param_type, "object");
     }
 }

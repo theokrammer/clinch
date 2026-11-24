@@ -242,3 +242,32 @@ const aliasT = aliasRes.result.targets.find(t => t.id === 'HonoBase.run');
 assert(aliasT, 'export { Hono as HonoBase } should rename Hono.run to HonoBase.run');
 assert(!aliasT.signature.parameters[0].constraints.some(c => c.startsWith('struct_sample:')), 'throw-guard token must not seed struct_sample');
 assert.deepStrictEqual(aliasT.line_range, [3, 6]);
+
+// Test 8: JSDoc @param type inference + typeof type_guard without eq leak
+const jsdocCode = `
+class LuxLike {
+  /**
+   * @param {number} milliseconds
+   * @param {Object} options
+   * @param {string} options.weekSettings
+   */
+  static fromMillis(milliseconds, options = {}) {
+    if (typeof milliseconds !== 'number') {
+      throw new Error('bad');
+    }
+    return milliseconds;
+  }
+}
+`;
+const jsdocRes = worker.handleRequest({
+  jsonrpc: '2.0',
+  id: 8,
+  method: 'extract_file',
+  params: { file_path: 'src/datetime.js', source_content: jsdocCode }
+});
+const fromMillisT = jsdocRes.result.targets.find(t => t.id === 'LuxLike.fromMillis');
+assert(fromMillisT);
+assert.strictEqual(fromMillisT.signature.parameters[0].param_type, 'number');
+assert(fromMillisT.signature.parameters[0].constraints.includes('type_guard:number'));
+assert(!fromMillisT.signature.parameters[0].constraints.includes('eq:number'));
+assert.strictEqual(fromMillisT.signature.parameters[1].param_type, 'object');
