@@ -1,0 +1,61 @@
+{
+  "$schema": "https://autotest.dev/schema/scenario.v1.schema.json",
+  "schema_version": "1.0",
+  "source": {
+    "file": "src/SecureChannel.php",
+    "content_hash": "sha256:0123456789abcdef0123456789abcdef",
+    "analyzer": "conformance-harness@1.0.0"
+  },
+  "targets": [
+    {
+      "id": "App\\Net\\SecureChannel::send",
+      "kind": "method",
+      "signature": {
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "string",
+            "constraints": [
+              "non-empty-string"
+            ]
+          }
+        ],
+        "return_type": "bool"
+      },
+      "reads_props": [
+        "connected",
+        "authenticated"
+      ],
+      "scenarios": [
+        {
+          "name": "send_after_open_to_auth",
+          "mode": "symbolic_contract",
+          "locked": false,
+          "stale": false,
+          "tags": [
+            "stateful_prop_chain"
+          ],
+          "setup_calls": [
+            {
+              "method": "open"
+            },
+            {
+              "method": "auth",
+              "args": [
+                "tok"
+              ]
+            }
+          ],
+          "inputs": {
+            "payload": "hello"
+          },
+          "expected": {
+            "outcome": "return",
+            "type": "bool",
+            "value": true
+          }
+        }
+      ]
+    }
+  ]
+}

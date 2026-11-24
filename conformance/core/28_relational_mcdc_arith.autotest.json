@@ -1,0 +1,60 @@
+{
+  "$schema": "https://autotest.dev/schema/scenario.v1.schema.json",
+  "schema_version": "1.0",
+  "source": {
+    "file": "src/WindowValidator.ts",
+    "content_hash": "sha256:0123456789abcdef0123456789abcdef",
+    "analyzer": "conformance-harness@1.0.0"
+  },
+  "targets": [
+    {
+      "id": "WindowValidator.validate",
+      "kind": "method",
+      "signature": {
+        "parameters": [
+          {
+            "name": "start",
+            "type": "number"
+          },
+          {
+            "name": "end",
+            "type": "number"
+          },
+          {
+            "name": "limit",
+            "type": "number"
+          }
+        ],
+        "return_type": "bool"
+      },
+      "relational_constraints": [
+        "rel:start<end",
+        "compound:(start > 0&&end > 0)||limit > 10",
+        "arith:start + end > limit"
+      ],
+      "scenarios": [
+        {
+          "name": "validate_mcdc_arith",
+          "mode": "symbolic_contract",
+          "locked": false,
+          "stale": false,
+          "tags": [
+            "relational",
+            "mcdc",
+            "linear_arith"
+          ],
+          "inputs": {
+            "end": 5,
+            "limit": 6,
+            "start": 3
+          },
+          "expected": {
+            "outcome": "return",
+            "type": "bool",
+            "value": true
+          }
+        }
+      ]
+    }
+  ]
+}

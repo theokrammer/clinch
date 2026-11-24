@@ -11,9 +11,12 @@ pub use cache::{AstHashes, DependencyGraph};
 pub use ir::*;
 pub use merger::{MergeMode, MergeReport, ScenarioMerger, StaleAssertionDrift};
 pub use mock::FixtureDeduplicator;
-pub use project_index::{sample_from_regex, ClassIndexEntry, ProjectIndex};
+pub use project_index::{
+    invalid_sample_from_regex, sample_from_regex, ClassIndexEntry, ClassPropMethodEntry,
+    EnumCaseEntry, ProjectIndex,
+};
 pub use scaffolder::EntrypointScaffolder;
-pub use solver::{SolverConfig, SymbolicSolver};
+pub use solver::{solve_condition_for_params, SolverConfig, SymbolicSolver};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

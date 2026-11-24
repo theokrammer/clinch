@@ -80,8 +80,42 @@ pub struct MetadataSeed {
     pub on_method: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, JsonSchema)]
+pub struct SeamConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_iso: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rng_seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub http_responses: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fs_files: BTreeMap<String, String>,
+}
+
+impl SeamConfig {
+    pub fn is_empty(&self) -> bool {
+        self.clock_iso.is_none()
+            && self.rng_seed.is_none()
+            && self.http_responses.is_empty()
+            && self.fs_files.is_empty()
+    }
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MockCallHint {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub literal_args: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unconditional: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutate_arg_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutate_prop: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -93,6 +127,20 @@ pub struct TargetDefinition {
     pub detected_side_effects: Vec<DetectedSideEffect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relational_constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequential_mock_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_catch_block: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emitted_events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads_props: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub writes_props: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mock_call_hints: Vec<MockCallHint>,
     #[serde(default)]
     pub scenarios: Vec<ScenarioDefinition>,
 }
@@ -169,6 +217,8 @@ pub struct ScenarioDefinition {
     pub constructor_overrides: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metadata_seeds: Vec<MetadataSeed>,
+    #[serde(default, skip_serializing_if = "SeamConfig::is_empty")]
+    pub seams: SeamConfig,
     pub inputs: serde_json::Value,
     pub expected: ExpectedOutcome,
 }

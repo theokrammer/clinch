@@ -5,8 +5,8 @@ use serde_json::json;
 use autotest_core::{
     AstHashes, DependencyGraph, EntrypointScaffolder, ExpectedOutcome, FixtureDeduplicator,
     MergeMode, MockReferenceOrInline, OutcomeKind, ParameterDefinition, ScenarioDefinition,
-    ScenarioDocument, ScenarioMerger, ScenarioMode, SignatureDefinition, SourceMetadata,
-    TargetDefinition, TargetKind,
+    ScenarioDocument, ScenarioMerger, ScenarioMode, SeamConfig, SignatureDefinition,
+    SourceMetadata, TargetDefinition, TargetKind,
 };
 
 fn get_conformance_dir() -> &'static Path {
@@ -40,6 +40,13 @@ fn create_base_doc(id: &str, file: &str) -> ScenarioDocument {
             signature: SignatureDefinition::default(),
             detected_side_effects: Vec::new(),
             metadata_keys: Vec::new(),
+            relational_constraints: Vec::new(),
+            sequential_mock_targets: Vec::new(),
+            has_catch_block: false,
+            emitted_events: Vec::new(),
+            reads_props: Vec::new(),
+            writes_props: Vec::new(),
+            mock_call_hints: Vec::new(),
             scenarios: Vec::new(),
         }],
     }
@@ -206,6 +213,7 @@ fn test_conformance_20_to_23_merge_and_drift_detection() {
         factory: None,
         constructor_overrides: BTreeMap::new(),
         metadata_seeds: vec![],
+        seams: SeamConfig::default(),
         inputs: json!({ "amount": 100.0, "countryCode": "DE" }),
         expected: ExpectedOutcome {
             outcome: OutcomeKind::Return,
@@ -253,6 +261,7 @@ fn test_conformance_20_to_23_merge_and_drift_detection() {
         factory: None,
         constructor_overrides: BTreeMap::new(),
         metadata_seeds: vec![],
+        seams: SeamConfig::default(),
         inputs: json!({}),
         expected: ExpectedOutcome {
             outcome: OutcomeKind::Return,
@@ -303,7 +312,34 @@ fn test_conformance_24_25_cache_invalidation_and_tarjan_scc() {
 }
 
 #[test]
-fn test_all_25_conformance_core_files_exist_and_validate() {
+fn test_conformance_26_to_30_seams_events_rel_propflow_and_when_args() {
+    let doc_26 = load_conformance_scenario("26_seams_clock_rng_http_fs");
+    let s26 = &doc_26.targets[0].scenarios[0];
+    assert_eq!(s26.seams.clock_iso.as_deref(), Some("2024-01-15T12:00:00.000Z"));
+    assert_eq!(s26.seams.rng_seed, Some(42));
+    assert!(!s26.seams.http_responses.is_empty());
+    assert_eq!(s26.seams.fs_files.get("config.json").map(|s| s.as_str()), Some("{\"mode\":\"strict\"}"));
+
+    let doc_27 = load_conformance_scenario("27_expected_events_with_payload");
+    assert_eq!(doc_27.targets[0].emitted_events, vec!["order.paid"]);
+    assert_eq!(doc_27.targets[0].scenarios[0].expected.expected_events[0]["name"], "order.paid");
+    assert!(doc_27.targets[0].scenarios[0].expected.expected_events[0]["payload"].is_array());
+
+    let doc_28 = load_conformance_scenario("28_relational_mcdc_arith");
+    assert!(doc_28.targets[0].relational_constraints.contains(&"arith:start + end > limit".to_string()));
+    assert!(doc_28.targets[0].relational_constraints.iter().any(|c| c.starts_with("compound:")));
+
+    let doc_29 = load_conformance_scenario("29_stateful_prop_flow_chain");
+    assert_eq!(doc_29.targets[0].reads_props, vec!["connected", "authenticated"]);
+    assert_eq!(doc_29.targets[0].scenarios[0].setup_calls.len(), 2);
+
+    let doc_30 = load_conformance_scenario("30_discriminated_union_and_when_args");
+    assert_eq!(doc_30.targets[0].mock_call_hints.len(), 2);
+    assert_eq!(doc_30.targets[0].scenarios[0].mocks.len(), 2);
+}
+
+#[test]
+fn test_all_30_conformance_core_files_exist_and_validate() {
     let target_dir = get_conformance_dir();
     assert!(target_dir.exists(), "conformance/core directory must exist");
 
@@ -321,7 +357,7 @@ fn test_all_25_conformance_core_files_exist_and_validate() {
             count += 1;
         }
     }
-    assert_eq!(count, 25, "Expected exactly 25 conformance reference scenarios");
+    assert_eq!(count, 30, "Expected exactly 30 conformance reference scenarios");
 }
 
 #[test]

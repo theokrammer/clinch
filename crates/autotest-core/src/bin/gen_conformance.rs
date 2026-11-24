@@ -5,21 +5,21 @@ use serde_json::json;
 use autotest_core::{
     DetectedSideEffect, ExpectedOutcome, FixtureDefinition, FixtureReturn, MockReferenceOrInline,
     OutcomeKind, ParameterDefinition, ScenarioDefinition, ScenarioDocument, ScenarioMode,
-    SignatureDefinition, SourceMetadata, TargetDefinition, TargetKind,
+    SeamConfig, SignatureDefinition, SourceMetadata, TargetDefinition, TargetKind,
 };
 
 fn main() -> anyhow::Result<()> {
     let out_dir = Path::new("conformance/core");
     fs::create_dir_all(out_dir)?;
 
-    let docs = build_all_25_conformance_docs();
+    let docs = build_all_30_conformance_docs();
     for (file_id, doc) in docs {
         let file_path = out_dir.join(format!("{}.autotest.json", file_id));
         let content = serde_json::to_string_pretty(&doc)?;
         fs::write(file_path, content)?;
     }
 
-    println!("Generated 25 authentic conformance scenarios in {}", out_dir.display());
+    println!("Generated 30 authentic conformance scenarios in {}", out_dir.display());
     Ok(())
 }
 
@@ -57,12 +57,19 @@ fn create_doc(
             },
             detected_side_effects,
             metadata_keys: vec![],
+            relational_constraints: vec![],
+            sequential_mock_targets: vec![],
+            has_catch_block: false,
+            emitted_events: vec![],
+            reads_props: vec![],
+            writes_props: vec![],
+            mock_call_hints: vec![],
             scenarios,
         }],
     }
 }
 
-pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> {
+pub fn build_all_30_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> {
     vec![
         // 01: Single $ref resolution
         (
@@ -118,6 +125,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"country": "DE", "netAmount": 100.0}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -215,6 +223,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"country": "DE", "currency": "USD", "amount": 100.0}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -258,6 +267,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({
                         "money": {
                             "$type": "App\\ValueObject\\Money",
@@ -308,6 +318,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({
                         "money": {
                             "$type": "App\\ValueObject\\Money",
@@ -360,6 +371,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({
                         "profile": {
                             "$type": "App\\DTO\\UserProfile",
@@ -411,6 +423,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"amount": 0.0}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Return,
@@ -453,6 +466,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"amount": -0.01}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Exception,
@@ -495,6 +509,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"code": ""}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Exception,
@@ -537,6 +552,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"countryCode": "DE"}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Return,
@@ -597,6 +613,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"orderNumber": "ORD-12345"}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -661,6 +678,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"email": "test@example.com"}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -722,6 +740,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"total": 250.0}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -783,6 +802,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"session": {"userId": "usr_99", "role": "admin", "token": "xyz"}}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -845,6 +865,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"count": 3}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -908,6 +929,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"buffer": {"capacity": 1024}}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -969,6 +991,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"orderIds": [101, 102]}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -1012,6 +1035,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"id": "MISSING_ID_999"}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Exception,
@@ -1054,6 +1078,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"token": "EXPIRED_TOKEN_ABC"}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Exception,
@@ -1096,6 +1121,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"payload": {"event": "HEARTBEAT"}}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::NoCrash,
@@ -1138,6 +1164,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"rate": 0.25}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Return,
@@ -1180,6 +1207,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"param": "deprecated_value"}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Return,
@@ -1222,6 +1250,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     factory: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: vec![],
+                    seams: SeamConfig::default(),
                     inputs: json!({"obsoleteParam": "drift_value"}),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Return,
@@ -1278,6 +1307,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"taskName": "daily_sync"}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -1327,6 +1357,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"amount": 100.0}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -1380,6 +1411,7 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                         factory: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
                         inputs: json!({"orderId": "ORD-42"}),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
@@ -1392,6 +1424,297 @@ pub fn build_all_25_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                     }],
                     deps,
                 )
+            },
+        ),
+
+        // 26: Deterministic I/O seams (clock_iso, rng_seed, http_responses, fs_files)
+        (
+            "26_seams_clock_rng_http_fs",
+            {
+                let mut http_responses = BTreeMap::new();
+                http_responses.insert("https://api.example.com/rate".to_string(), json!({ "status": 200, "body": { "rate": 1.1 } }));
+                let mut fs_files = BTreeMap::new();
+                fs_files.insert("config.json".to_string(), "{\"mode\":\"strict\"}".to_string());
+                create_doc(
+                    "26_seams_clock_rng_http_fs",
+                    "src/SeamService.ts",
+                    BTreeMap::new(),
+                    "SeamService.snapshot",
+                    vec![ParameterDefinition {
+                        name: "prefix".to_string(),
+                        param_type: "string".to_string(),
+                        constraints: vec!["non-empty".to_string()],
+                        default_value: None,
+                    }],
+                    Some("object".to_string()),
+                    vec![
+                        DetectedSideEffect { effect_type: "clock_read".to_string(), target: "clock.now".to_string(), mockable: true },
+                        DetectedSideEffect { effect_type: "rng".to_string(), target: "random".to_string(), mockable: true },
+                        DetectedSideEffect { effect_type: "http_call".to_string(), target: "fetch".to_string(), mockable: true },
+                        DetectedSideEffect { effect_type: "fs_read".to_string(), target: "fs.read:config.json".to_string(), mockable: true },
+                    ],
+                    vec![ScenarioDefinition {
+                        name: "snapshot_with_seams".to_string(),
+                        mode: ScenarioMode::SymbolicContract,
+                        locked: false,
+                        stale: false,
+                        tags: vec!["io_seam".to_string()],
+                        mocks: vec![],
+                        setup_calls: vec![],
+                        invoke_returned_args: None,
+                        factory: None,
+                        constructor_overrides: BTreeMap::new(),
+                        metadata_seeds: vec![],
+                        seams: SeamConfig {
+                            clock_iso: Some("2024-01-15T12:00:00.000Z".to_string()),
+                            rng_seed: Some(42),
+                            http_responses,
+                            fs_files,
+                        },
+                        inputs: json!({ "prefix": "snap" }),
+                        expected: ExpectedOutcome {
+                            outcome: OutcomeKind::Return,
+                            expected_type: Some("object".to_string()),
+                            value: Some(json!({ "ts": "2024-01-15T12:00:00.000Z", "mode": "strict" })),
+                            exception_type: None,
+                            message_contains: None,
+                            expected_events: vec![],
+                        },
+                    }],
+                    BTreeMap::new(),
+                )
+            },
+        ),
+
+        // 27: Expected event emissions with payload matchers
+        (
+            "27_expected_events_with_payload",
+            {
+                let mut doc = create_doc(
+                    "27_expected_events_with_payload",
+                    "src/OrderPublisher.php",
+                    BTreeMap::new(),
+                    "App\\Order\\OrderPublisher::publish",
+                    vec![ParameterDefinition {
+                        name: "orderId".to_string(),
+                        param_type: "string".to_string(),
+                        constraints: vec!["non-empty-string".to_string()],
+                        default_value: None,
+                    }],
+                    Some("bool".to_string()),
+                    vec![DetectedSideEffect {
+                        effect_type: "interface_call".to_string(),
+                        target: "dispatcher.dispatch".to_string(),
+                        mockable: true,
+                    }],
+                    vec![ScenarioDefinition {
+                        name: "publish_emits_order_paid".to_string(),
+                        mode: ScenarioMode::SymbolicContract,
+                        locked: false,
+                        stale: false,
+                        tags: vec!["events".to_string()],
+                        mocks: vec![],
+                        setup_calls: vec![],
+                        invoke_returned_args: None,
+                        factory: None,
+                        constructor_overrides: BTreeMap::new(),
+                        metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
+                        inputs: json!({ "orderId": "ORD-9" }),
+                        expected: ExpectedOutcome {
+                            outcome: OutcomeKind::Return,
+                            expected_type: Some("bool".to_string()),
+                            value: Some(json!(true)),
+                            exception_type: None,
+                            message_contains: None,
+                            expected_events: vec![json!({ "name": "order.paid", "payload": ["ORD-9", { "paid": true }] })],
+                        },
+                    }],
+                    BTreeMap::new(),
+                );
+                doc.targets[0].emitted_events = vec!["order.paid".to_string()];
+                doc
+            },
+        ),
+
+        // 28: Relational, multi-clause nested MC/DC, and linear arithmetic constraints
+        (
+            "28_relational_mcdc_arith",
+            {
+                let mut doc = create_doc(
+                    "28_relational_mcdc_arith",
+                    "src/WindowValidator.ts",
+                    BTreeMap::new(),
+                    "WindowValidator.validate",
+                    vec![
+                        ParameterDefinition { name: "start".to_string(), param_type: "number".to_string(), constraints: vec![], default_value: None },
+                        ParameterDefinition { name: "end".to_string(), param_type: "number".to_string(), constraints: vec![], default_value: None },
+                        ParameterDefinition { name: "limit".to_string(), param_type: "number".to_string(), constraints: vec![], default_value: None },
+                    ],
+                    Some("bool".to_string()),
+                    vec![],
+                    vec![ScenarioDefinition {
+                        name: "validate_mcdc_arith".to_string(),
+                        mode: ScenarioMode::SymbolicContract,
+                        locked: false,
+                        stale: false,
+                        tags: vec!["relational".to_string(), "mcdc".to_string(), "linear_arith".to_string()],
+                        mocks: vec![],
+                        setup_calls: vec![],
+                        invoke_returned_args: None,
+                        factory: None,
+                        constructor_overrides: BTreeMap::new(),
+                        metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
+                        inputs: json!({ "start": 3, "end": 5, "limit": 6 }),
+                        expected: ExpectedOutcome {
+                            outcome: OutcomeKind::Return,
+                            expected_type: Some("bool".to_string()),
+                            value: Some(json!(true)),
+                            exception_type: None,
+                            message_contains: None,
+                            expected_events: vec![],
+                        },
+                    }],
+                    BTreeMap::new(),
+                );
+                doc.targets[0].relational_constraints = vec![
+                    "rel:start<end".to_string(),
+                    "compound:(start > 0&&end > 0)||limit > 10".to_string(),
+                    "arith:start + end > limit".to_string(),
+                ];
+                doc
+            },
+        ),
+
+        // 29: Stateful property-flow multi-step precondition chain
+        (
+            "29_stateful_prop_flow_chain",
+            {
+                let mut doc = create_doc(
+                    "29_stateful_prop_flow_chain",
+                    "src/SecureChannel.php",
+                    BTreeMap::new(),
+                    "App\\Net\\SecureChannel::send",
+                    vec![ParameterDefinition {
+                        name: "payload".to_string(),
+                        param_type: "string".to_string(),
+                        constraints: vec!["non-empty-string".to_string()],
+                        default_value: None,
+                    }],
+                    Some("bool".to_string()),
+                    vec![],
+                    vec![ScenarioDefinition {
+                        name: "send_after_open_to_auth".to_string(),
+                        mode: ScenarioMode::SymbolicContract,
+                        locked: false,
+                        stale: false,
+                        tags: vec!["stateful_prop_chain".to_string()],
+                        mocks: vec![],
+                        setup_calls: vec![
+                            autotest_core::SetupCall { method: "open".to_string(), args: vec![] },
+                            autotest_core::SetupCall { method: "auth".to_string(), args: vec![json!("tok")] },
+                        ],
+                        invoke_returned_args: None,
+                        factory: None,
+                        constructor_overrides: BTreeMap::new(),
+                        metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
+                        inputs: json!({ "payload": "hello" }),
+                        expected: ExpectedOutcome {
+                            outcome: OutcomeKind::Return,
+                            expected_type: Some("bool".to_string()),
+                            value: Some(json!(true)),
+                            exception_type: None,
+                            message_contains: None,
+                            expected_events: vec![],
+                        },
+                    }],
+                    BTreeMap::new(),
+                );
+                doc.targets[0].reads_props = vec!["connected".to_string(), "authenticated".to_string()];
+                doc
+            },
+        ),
+
+        // 30: Discriminated union inputs + mock_call_hints + when_args multi-fixture dispatch
+        (
+            "30_discriminated_union_and_when_args",
+            {
+                let mut doc = create_doc(
+                    "30_discriminated_union_and_when_args",
+                    "src/ShapeBilling.ts",
+                    BTreeMap::new(),
+                    "ShapeBilling.quote",
+                    vec![ParameterDefinition {
+                        name: "shape".to_string(),
+                        param_type: "Shape".to_string(),
+                        constraints: vec![],
+                        default_value: None,
+                    }],
+                    Some("number".to_string()),
+                    vec![DetectedSideEffect {
+                        effect_type: "service_call".to_string(),
+                        target: "rates.lookup".to_string(),
+                        mockable: true,
+                    }],
+                    vec![ScenarioDefinition {
+                        name: "quote_circle_when_args".to_string(),
+                        mode: ScenarioMode::SymbolicContract,
+                        locked: false,
+                        stale: false,
+                        tags: vec!["discriminated_union".to_string(), "mock_when_args".to_string()],
+                        mocks: vec![
+                            MockReferenceOrInline::Inline(FixtureDefinition {
+                                target: "rates.lookup".to_string(),
+                                when_args: vec![json!("circle")],
+                                returns: vec![FixtureReturn { return_value: Some(json!(2.0)), exception: None }],
+                                mutate_args: BTreeMap::new(),
+                                expect_calls: None,
+                            }),
+                            MockReferenceOrInline::Inline(FixtureDefinition {
+                                target: "rates.lookup".to_string(),
+                                when_args: vec![json!("rect")],
+                                returns: vec![FixtureReturn { return_value: Some(json!(1.0)), exception: None }],
+                                mutate_args: BTreeMap::new(),
+                                expect_calls: None,
+                            }),
+                        ],
+                        setup_calls: vec![],
+                        invoke_returned_args: None,
+                        factory: None,
+                        constructor_overrides: BTreeMap::new(),
+                        metadata_seeds: vec![],
+                        seams: SeamConfig::default(),
+                        inputs: json!({ "shape": { "kind": "circle", "radius": 5 } }),
+                        expected: ExpectedOutcome {
+                            outcome: OutcomeKind::Return,
+                            expected_type: Some("number".to_string()),
+                            value: Some(json!(10.0)),
+                            exception_type: None,
+                            message_contains: None,
+                            expected_events: vec![],
+                        },
+                    }],
+                    BTreeMap::new(),
+                );
+                doc.targets[0].mock_call_hints = vec![
+                    autotest_core::MockCallHint {
+                        target: "rates.lookup".to_string(),
+                        literal_args: vec![json!("circle")],
+                        unconditional: true,
+                        mutate_arg_index: None,
+                        mutate_prop: None,
+                    },
+                    autotest_core::MockCallHint {
+                        target: "rates.lookup".to_string(),
+                        literal_args: vec![json!("rect")],
+                        unconditional: false,
+                        mutate_arg_index: None,
+                        mutate_prop: None,
+                    },
+                ];
+                doc
             },
         ),
     ]

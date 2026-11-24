@@ -111,7 +111,10 @@
                   }
                 }
               },
-              "return_type": { "type": "string" }
+              "return_type": { "type": "string" },
+              "static_factories": { "type": "array" },
+              "implements": { "type": "array", "items": { "type": "string" } },
+              "private_constructor": { "type": "boolean" }
             }
           },
           "detected_side_effects": {
@@ -124,6 +127,46 @@
                 "target": { "type": "string" },
                 "mockable": { "type": "boolean" }
               }
+            }
+          },
+          "metadata_keys": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "relational_constraints": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "sequential_mock_targets": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "has_catch_block": { "type": "boolean" },
+          "emitted_events": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "reads_props": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "writes_props": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "mock_call_hints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["target"],
+              "properties": {
+                "target": { "type": "string" },
+                "literal_args": { "type": "array", "items": {} },
+                "unconditional": { "type": "boolean" },
+                "mutate_arg_index": { "type": "integer", "minimum": 0 },
+                "mutate_prop": { "type": "string" }
+              },
+              "additionalProperties": false
             }
           },
           "scenarios": {
@@ -156,6 +199,21 @@
                       "expect_calls": { "type": "integer" }
                     }
                   }
+                },
+                "setup_calls": { "type": "array" },
+                "invoke_returned_args": { "type": "array" },
+                "factory": { "type": "object" },
+                "constructor_overrides": { "type": "object" },
+                "metadata_seeds": { "type": "array" },
+                "seams": {
+                  "type": "object",
+                  "properties": {
+                    "clock_iso": { "type": "string" },
+                    "rng_seed": { "type": "integer" },
+                    "http_responses": { "type": "object" },
+                    "fs_files": { "type": "object", "additionalProperties": { "type": "string" } }
+                  },
+                  "additionalProperties": false
                 },
                 "inputs": {
                   "type": "object"
