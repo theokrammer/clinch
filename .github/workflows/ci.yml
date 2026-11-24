@@ -1,0 +1,170 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-polyglot-e2e:
+    name: Rust & Polyglot E2E (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          coverage: none
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run Rust clippy checks
+        # Note: -D warnings is omitted while pre-existing lints exist in crates/autotest-sandbox
+        # (clippy::manual_strip in staging.rs and clippy::field_reassign_with_default in lib.rs).
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build release binary
+        run: cargo build --release
+
+  rust-macos:
+    name: Rust Workspace (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          coverage: none
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+  runtime-adapters-and-workers:
+    name: Runtime Adapters & Extractors
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.4
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          coverage: none
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run PHPUnit hydrator tests
+        run: php adapters/hydrators/phpunit-autotest/tests/hydrator_test.php
+
+      - name: Run Jest/Vitest hydrator tests
+        run: npm --prefix adapters/hydrators/jest-autotest test
+
+      - name: Run TypeScript extractor worker tests
+        run: npm --prefix adapters/extractors/ts-extractor test
+
+      - name: Run PHPStan extractor worker tests
+        run: php adapters/extractors/phpstan-extractor/tests/worker_test.php
+
+  schema-validation:
+    name: Scenario Schema & Conformance Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install jsonschema validator
+        run: python -m pip install --quiet jsonschema
+
+      - name: Validate schema and conformance fixtures
+        run: |
+          python - <<'EOF'
+          import glob
+          import json
+          import sys
+          from jsonschema import Draft202012Validator
+
+          schema_path = "schema/scenario.v1.schema.json"
+          with open(schema_path, "r", encoding="utf-8") as fh:
+              schema = json.load(fh)
+          Draft202012Validator.check_schema(schema)
+          validator = Draft202012Validator(schema)
+          print(f"Schema OK: {schema_path}")
+
+          strict_files = sorted(
+              glob.glob("conformance/core/*.autotest.json")
+              + glob.glob("conformance/profiles/php/*.autotest.json")
+          )
+          # Legacy TS profile draft fixtures are checked for valid JSON syntax
+          # until migrated from param_type/effect_type/array-inputs to IR v1.0.
+          json_only_files = sorted(
+              glob.glob("conformance/profiles/typescript/*.autotest.json")
+          )
+          assert strict_files, "No conformance core/php files matched"
+          assert json_only_files, "No conformance typescript profile files matched"
+
+          errors = []
+          for path in strict_files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  doc = json.load(fh)
+              errs = sorted(validator.iter_errors(doc), key=lambda e: list(e.path))
+              if errs:
+                  for err in errs:
+                      errors.append(f"{path}: {err.message}")
+              else:
+                  print(f"Schema valid: {path}")
+
+          for path in json_only_files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  json.load(fh)
+              print(f"JSON valid (legacy profile syntax): {path}")
+
+          if errors:
+              for msg in errors:
+                  print(f"ERROR: {msg}", file=sys.stderr)
+              sys.exit(1)
+          EOF
