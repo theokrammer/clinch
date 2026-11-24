@@ -49,7 +49,7 @@ class RecorderHook {
       const res = outcome.result;
       const resType = (res !== null && res !== undefined && typeof res === 'object' && res.constructor)
         ? res.constructor.name
-        : typeof res;
+        : (res === null ? 'null' : typeof res);
       entry.expected = {
         outcome: 'return',
         type: resType,
@@ -222,6 +222,10 @@ class RecorderHook {
       || json.includes(localeDate)
       || /\b\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM)\b/i.test(json)
     ) {
+      return true;
+    }
+    // 4. Random hex / compound hash tokens (e.g. NestJS dynamic module tokens "<21-hex>:<64-sha256>")
+    if (/\b[0-9a-f]{16,}:[0-9a-f]{32,}\b/i.test(json)) {
       return true;
     }
     return false;

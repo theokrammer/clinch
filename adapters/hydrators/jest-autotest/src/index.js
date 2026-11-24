@@ -80,6 +80,7 @@ class AutotestHydrator {
     }
 
     // Invoke target inside active runtime seams
+    const staticSnapshots = this._captureStaticState(classRegistry);
     const seams = scenarioSpec.seams || {};
     const restoreSeams = SeamController.apply(seams);
     let outcome;
@@ -91,6 +92,7 @@ class AutotestHydrator {
       outcome = { result: null, error: invokeErr, events: capturedEvents };
     } finally {
       restoreSeams();
+      this._restoreStaticState(staticSnapshots);
     }
 
     // Record mode: stage the outcome and skip placeholder assertions
@@ -124,6 +126,82 @@ class AutotestHydrator {
    */
   flushRecordings() {
     return this.recorderHook.flush();
+  }
+
+  /**
+   * Capture writable static properties on constructors in classRegistry so
+   * mutating static calls (e.g. Logger.overrideLogger) don't leak across tests.
+   */
+  _captureStaticState(classRegistry) {
+    const skipKeys = STATIC_SKIP_KEYS;
+    const seenCtors = new Set();
+    const snapshots = [];
+    const candidates = [];
+    if (classRegistry && typeof classRegistry === 'object') {
+      candidates.push(...Object.values(classRegistry));
+    }
+    for (const ctor of statefulModuleConstructors) {
+      candidates.push(ctor);
+    }
+    for (const val of candidates) {
+      if (typeof val !== 'function' || seenCtors.has(val)) {
+        continue;
+      }
+      seenCtors.add(val);
+      let initialKeys;
+      try {
+        initialKeys = new Set(Reflect.ownKeys(val));
+      } catch (_) {
+        continue;
+      }
+      const props = [];
+      for (const key of initialKeys) {
+        if (typeof key === 'string' && skipKeys.has(key)) {
+          continue;
+        }
+        try {
+          const desc = Object.getOwnPropertyDescriptor(val, key);
+          if (!desc || !desc.writable || !('value' in desc)) {
+            continue;
+          }
+          const isArray = Array.isArray(desc.value);
+          props.push({
+            key,
+            isArray,
+            value: isArray ? [...desc.value] : desc.value,
+          });
+        } catch (_) {
+        }
+      }
+      snapshots.push({ ctor: val, initialKeys, props });
+    }
+    return snapshots;
+  }
+
+  _restoreStaticState(snapshots) {
+    for (const snap of snapshots) {
+      const { ctor, initialKeys, props } = snap;
+      try {
+        for (const key of Reflect.ownKeys(ctor)) {
+          if (!initialKeys.has(key)) {
+            try {
+              const desc = Object.getOwnPropertyDescriptor(ctor, key);
+              if (desc && desc.configurable) {
+                delete ctor[key];
+              }
+            } catch (_) {
+            }
+          }
+        }
+      } catch (_) {
+      }
+      for (const entry of props) {
+        try {
+          ctor[entry.key] = entry.isArray ? [...entry.value] : entry.value;
+        } catch (_) {
+        }
+      }
+    }
   }
 }
 
@@ -186,6 +264,27 @@ function createAutotestSuite(scenarioFilePath, classRegistry, options = {}) {
 
 const docCache = new Map();
 const moduleCache = new Map();
+const statefulModuleConstructors = new Set();
+const STATIC_SKIP_KEYS = new Set(['length', 'name', 'prototype', 'arguments', 'caller']);
+
+function registerModuleConstructors(mod) {
+  if (!mod || (typeof mod !== 'object' && typeof mod !== 'function')) return;
+  const candidates = typeof mod === 'function' ? [mod] : Object.values(mod);
+  for (const val of candidates) {
+    if (typeof val !== 'function' || statefulModuleConstructors.has(val)) continue;
+    try {
+      for (const key of Reflect.ownKeys(val)) {
+        if (typeof key === 'string' && STATIC_SKIP_KEYS.has(key)) continue;
+        const desc = Object.getOwnPropertyDescriptor(val, key);
+        if (desc && desc.writable && 'value' in desc && typeof desc.value !== 'function') {
+          statefulModuleConstructors.add(val);
+          break;
+        }
+      }
+    } catch (_) {
+    }
+  }
+}
 
 /**
  * Execute a single scenario from a scenario file and specification object.
@@ -277,7 +376,10 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
               depMod = await import(pathToFileURL(cand).href);
             }
           }
-          if (depMod) moduleCache.set(cand, depMod);
+          if (depMod) {
+            moduleCache.set(cand, depMod);
+            registerModuleConstructors(depMod);
+          }
         }
         if (depMod && depMod[depType]) {
           classRegistry[depType] = depMod[depType];
@@ -324,6 +426,7 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
           }
           if (mod) {
             moduleCache.set(candidate, mod);
+            registerModuleConstructors(mod);
           }
         }
         if (!mod) continue;

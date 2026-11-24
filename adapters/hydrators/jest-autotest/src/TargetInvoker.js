@@ -143,7 +143,7 @@ class TargetInvoker {
 
       // Await if result is a promise (with fast timeout guard for unresolving stub callbacks)
       if (result && typeof result.then === 'function') {
-        result = await this._awaitWithTimeout(result, 750);
+        result = await this._awaitWithTimeout(result, 1500);
       }
 
       // Higher-order function invocation (e.g. factory/decorator/middleware creators)
@@ -159,7 +159,7 @@ class TargetInvoker {
           }
         }
         if (result && typeof result.then === 'function') {
-          result = await this._awaitWithTimeout(result, 750);
+          result = await this._awaitWithTimeout(result, 1500);
         }
       }
 
@@ -172,7 +172,7 @@ class TargetInvoker {
               : [];
             result = result[call.method](...callArgs);
             if (result && typeof result.then === 'function') {
-              result = await this._awaitWithTimeout(result, 750);
+              result = await this._awaitWithTimeout(result, 1500);
             }
           } else {
             break;
@@ -194,6 +194,7 @@ class TargetInvoker {
 
   _awaitWithTimeout(promise, ms) {
     let timer;
+    promise.catch(() => {});
     return Promise.race([
       promise,
       new Promise((_, reject) => {

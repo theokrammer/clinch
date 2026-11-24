@@ -43,7 +43,14 @@ class DtoHydrator {
               specs.push({ target: `${value.class || 'Mock'}.${mName}`, returns: [{ return: retVal }] });
             }
           }
-          return this.mockBinder.createMock(specs, classRegistry, { recursive: true }).mock;
+          let baseProps;
+          if (value.props && typeof value.props === 'object') {
+            baseProps = {};
+            for (const [pKey, pVal] of Object.entries(value.props)) {
+              baseProps[pKey] = this.hydrate(pVal, classRegistry);
+            }
+          }
+          return this.mockBinder.createMock(specs, classRegistry, { recursive: true, baseProps }).mock;
         }
         if (type === 'DecoratedClass') {
           class AutotestDecorated {
@@ -86,6 +93,9 @@ class DtoHydrator {
           return undefined;
         }
         if (type === 'Number') {
+          if (value.value === 'NaN') return Number.NaN;
+          if (value.value === 'Infinity') return Number.POSITIVE_INFINITY;
+          if (value.value === '-Infinity') return Number.NEGATIVE_INFINITY;
           return Number(value.value);
         }
         if (type === 'Buffer') {

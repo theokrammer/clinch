@@ -53,6 +53,9 @@ final class RecorderHook
 
     private function isNonDeterministicOrOpaqueReturn(mixed $val): bool
     {
+        if (is_resource($val)) {
+            return true;
+        }
         if ($val instanceof \Generator) {
             return true;
         }

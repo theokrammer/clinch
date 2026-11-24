@@ -540,7 +540,7 @@ console.log('  Loader $ref resolution tests passed');
   assert.strictEqual(asyncPostOutcome.error, null);
   assert.strictEqual(asyncPostOutcome.result, 'x:y');
 
-  // Hanging promise in post_calls hits 750ms _awaitWithTimeout guard
+  // Hanging promise in post_calls hits 1500ms _awaitWithTimeout guard
   const hangPostOutcome = await targetInvoker.invoke(
     builderTarget,
     {
@@ -552,7 +552,7 @@ console.log('  Loader $ref resolution tests passed');
     { FluentFactory }
   );
   assert(hangPostOutcome.error instanceof Error);
-  assert(/Autotest async timeout after 750ms/.test(hangPostOutcome.error.message));
+  assert(/Autotest async timeout after 1500ms/.test(hangPostOutcome.error.message));
 
   // post_calls $source_file dependency resolution via executeAutotestScenario
   const tmpDirPost = fs.mkdtempSync(path.join(require('os').tmpdir(), 'autotest-post-'));
@@ -722,6 +722,150 @@ console.log('  Loader $ref resolution tests passed');
     fs.rmSync(tmpDirConcrete, { recursive: true, force: true });
   }
   console.log('  Stage 2 concrete_class & concrete_source_file tests passed');
+
+  // Special Number tokens: NaN / Infinity / -Infinity
+  const hyd = new DtoHydrator();
+  assert.ok(Number.isNaN(hyd.hydrate({ $type: 'Number', value: 'NaN' })));
+  assert.strictEqual(hyd.hydrate({ $type: 'Number', value: 'Infinity' }), Number.POSITIVE_INFINITY);
+  assert.strictEqual(hyd.hydrate({ $type: 'Number', value: '-Infinity' }), Number.NEGATIVE_INFINITY);
+  console.log('  Special Number hydration tests passed');
+
+  // Regression: null non-deterministic return must record expected.type === 'null' (not 'object')
+  const nullRec = new RecorderHook();
+  nullRec.recordOutcome('null.autotest.json', 'fn', 'fn_null', { result: null, error: null }, { nonDeterministic: true });
+  assert.strictEqual(nullRec.stagingEntries.get('null.autotest.json')[0].expected.type, 'null');
+  console.log('  RecorderHook null-type regression test passed');
+
+  // === Test compound hex tokens, AutoMock props, and _awaitWithTimeout orphan rejection ===
+  const tokenRec = new RecorderHook();
+  const tokA = '4a13379a649fa167a4606:a69c9bb0f3d2897d4b3169ef681346fafe59ffdd82a36c5eb154ebeafee817bc';
+  const tokB = '9f2211aa88bc01928374a:f1e2d3c4b5a697887766554433221100ffeeddccbbaa99887766554433221100';
+  tokenRec.recordOutcome('tok.autotest.json', 'Token.make', 'tok_str', { result: tokA, error: null });
+  tokenRec.recordOutcome('tok.autotest.json', 'Token.obj', 'tok_obj', {
+    result: { dynamicMetadata: {}, token: tokA },
+    error: null,
+  });
+  const tokEntries = tokenRec.stagingEntries.get('tok.autotest.json');
+  assert.strictEqual(tokEntries[0].expected.type, 'string');
+  assert.strictEqual(tokEntries[0].expected.value, undefined);
+  assert.strictEqual(tokEntries[1].expected.type, 'Object');
+  assert.strictEqual(tokEntries[1].expected.value, undefined);
+  outcomeAsserter.assert({ result: tokB, error: null }, tokEntries[0].expected, {}, null);
+  outcomeAsserter.assert({ result: { dynamicMetadata: {}, token: tokB }, error: null }, tokEntries[1].expected, {}, null);
+
+  const mockWithProps = hyd.hydrate({
+    $type: 'AutoMock',
+    class: 'TResponse',
+    props: { writableEnded: false, statusCode: { $type: 'Undefined' } },
+  });
+  assert.strictEqual(mockWithProps.writableEnded, false);
+  assert.strictEqual(mockWithProps.statusCode, undefined);
+  assert.strictEqual(typeof mockWithProps.emit, 'function');
+
+  let unhandledFired = false;
+  const onUnhandled = () => { unhandledFired = true; };
+  process.once('unhandledRejection', onUnhandled);
+  try {
+    const orphanPromise = new Promise((_, reject) => {
+      setTimeout(() => reject(new Error('late stream failure')), 30);
+    });
+    let timedOutErr = null;
+    try {
+      await targetInvoker._awaitWithTimeout(orphanPromise, 10);
+    } catch (e) {
+      timedOutErr = e;
+    }
+    assert(timedOutErr instanceof Error);
+    assert(/Autotest async timeout after 10ms/.test(timedOutErr.message));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.strictEqual(unhandledFired, false);
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled);
+  }
+  console.log('  Compound hex token, AutoMock props & timeout orphan rejection tests passed');
+
+  // === Test AutotestHydrator static state snapshot & restore across executeScenario ===
+  class StaticMutatorTarget {
+    static instance = 'orig';
+    static buf = ['a'];
+    mutateStatic() {
+      StaticMutatorTarget.instance = 'mutated';
+      StaticMutatorTarget.buf.push('b');
+      StaticMutatorTarget.addedProp = 123;
+      return 'ok';
+    }
+  }
+  const staticHyd = new AutotestHydrator();
+  await staticHyd.executeScenario(
+    'static.autotest.json',
+    { id: 'StaticMutatorTarget.mutateStatic', kind: 'method', signature: { constructor_args: [], parameters: [] } },
+    { name: 'mutate_static', inputs: {}, expected: { outcome: 'return', value: 'ok' } },
+    { StaticMutatorTarget },
+    null
+  );
+  assert.strictEqual(StaticMutatorTarget.instance, 'orig');
+  assert.deepStrictEqual(StaticMutatorTarget.buf, ['a']);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(StaticMutatorTarget, 'addedProp'), false);
+  console.log('  AutotestHydrator static state snapshot/restore test passed');
+
+  // === Test cross-module static state snapshot/restore via statefulModuleConstructors ===
+  const tmpDirCrossStatic = fs.mkdtempSync(path.join(require('os').tmpdir(), 'autotest-cross-static-'));
+  try {
+    const holderJs = path.join(tmpDirCrossStatic, 'SharedHolder.js');
+    fs.writeFileSync(
+      holderJs,
+      'class SharedHolder {\n'
+      + '  static state = "initial";\n'
+      + '  read() { return SharedHolder.state; }\n'
+      + '}\n'
+      + 'module.exports = { SharedHolder };\n'
+    );
+    const mutatorJs = path.join(tmpDirCrossStatic, 'Mutator.js');
+    fs.writeFileSync(
+      mutatorJs,
+      'const { SharedHolder } = require("./SharedHolder");\n'
+      + 'class Mutator {\n'
+      + '  corrupt(v) { SharedHolder.state = v; return SharedHolder.state; }\n'
+      + '}\n'
+      + 'module.exports = { Mutator };\n'
+    );
+    const holderScPath = path.join(tmpDirCrossStatic, 'SharedHolder.autotest.json');
+    const holderSpec = { name: 'read_nominal', inputs: {}, expected: { outcome: 'return', value: 'initial' } };
+    fs.writeFileSync(holderScPath, JSON.stringify({
+      schema_version: '1.0',
+      source: { file: 'SharedHolder.js', content_hash: 'sha256:sh', analyzer: 'test', dependencies: {} },
+      fixtures: {},
+      targets: [{
+        id: 'SharedHolder.read',
+        kind: 'method',
+        signature: { constructor_args: [], parameters: [], return_type: 'string' },
+        detected_side_effects: [],
+        scenarios: [holderSpec],
+      }],
+    }, null, 2));
+    const mutatorScPath = path.join(tmpDirCrossStatic, 'Mutator.autotest.json');
+    const mutatorSpec = { name: 'corrupt_nominal', inputs: { v: 'corrupted' }, expected: { outcome: 'return', value: 'corrupted' } };
+    fs.writeFileSync(mutatorScPath, JSON.stringify({
+      schema_version: '1.0',
+      source: { file: 'Mutator.js', content_hash: 'sha256:mut', analyzer: 'test', dependencies: {} },
+      fixtures: {},
+      targets: [{
+        id: 'Mutator.corrupt',
+        kind: 'method',
+        signature: { constructor_args: [], parameters: [{ name: 'v', type: 'string' }], return_type: 'string' },
+        detected_side_effects: [],
+        scenarios: [mutatorSpec],
+      }],
+    }, null, 2));
+
+    await executeAutotestScenario(holderScPath, holderSpec);
+    await executeAutotestScenario(mutatorScPath, mutatorSpec);
+    const { SharedHolder } = require(holderJs);
+    assert.strictEqual(SharedHolder.state, 'initial');
+  } finally {
+    fs.rmSync(tmpDirCrossStatic, { recursive: true, force: true });
+  }
+  console.log('  Cross-module static state snapshot/restore test passed');
 
   console.log('\nAll @autotest/jest hydrator tests passed!');
 })();

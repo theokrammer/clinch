@@ -113,7 +113,7 @@ final class AutotestHydrator
         }
         if (!empty($constructorOverrides)) {
             $overrideJson = (string)json_encode($constructorOverrides);
-            if (str_contains($overrideJson, 'Random') || str_contains($overrideJson, 'TimeGenerator') || str_contains($overrideJson, 'TimeProvider')) {
+            if (str_contains($overrideJson, 'Random') || str_contains($overrideJson, 'TimeGenerator') || str_contains($overrideJson, 'TimeProvider') || str_contains($targetClass, 'Random')) {
                 $nonDeterministic = true;
             }
         }

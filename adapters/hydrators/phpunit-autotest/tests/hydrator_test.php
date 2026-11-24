@@ -697,6 +697,22 @@ namespace Tests\Autotest {
         }
 
         echo "  Stage 1 (post_calls) & Stage 2 (concrete_class / abstract instance) tests passed\n";
+
+        // 19. PHP resource return handling (e.g. Request::getContent(true) stream)
+        $stream1 = fopen('php://memory', 'r');
+        $stream2 = fopen('php://memory', 'r');
+        assert($stream1 !== false && $stream2 !== false);
+        try {
+            $resRec = $recorder->recordOutcome($stream1, null);
+            assert($resRec['outcome'] === 'return');
+            assert($resRec['type'] === 'resource');
+            assert(!array_key_exists('value', $resRec));
+            $asserter->assertOutcome($stream2, null, $resRec, $testCase);
+        } finally {
+            fclose($stream1);
+            fclose($stream2);
+        }
+        echo "  PHP resource record/assert tests passed\n";
     } catch (\Throwable $e) {
         $errors[] = "AutotestHydrator end-to-end failed: " . $e->getMessage();
         echo "  AutotestHydrator end-to-end FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";

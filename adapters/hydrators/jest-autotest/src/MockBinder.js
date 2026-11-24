@@ -14,7 +14,9 @@ class MockBinder {
    * @returns {{ mock: object, verify: () => void }}
    */
   createMock(mockSpecs, classRegistry = {}, options = {}) {
-    const mock = {};
+    const mock = (options.baseProps && typeof options.baseProps === 'object')
+      ? { ...options.baseProps }
+      : {};
     const verifiers = [];
 
     // Group specs by methodName so multiple `when_args` fixtures on the same method dispatch cleanly

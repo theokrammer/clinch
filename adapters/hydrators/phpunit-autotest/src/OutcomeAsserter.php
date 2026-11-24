@@ -43,7 +43,7 @@ final class OutcomeAsserter
                         } elseif (!($actualReturn instanceof $expectedType)) {
                             throw new \AssertionError("Expected instance of {$expectedType}");
                         }
-                    } elseif (in_array($expectedType, ['string', 'integer', 'double', 'boolean', 'array', 'NULL'], true)) {
+                    } elseif (in_array($expectedType, ['string', 'integer', 'double', 'boolean', 'array', 'NULL', 'resource'], true)) {
                         if (method_exists($testCase, 'assertSame')) {
                             $testCase->assertSame($expectedType, gettype($actualReturn));
                         } elseif (gettype($actualReturn) !== $expectedType) {
