@@ -114,7 +114,24 @@
               "return_type": { "type": "string" },
               "static_factories": { "type": "array" },
               "implements": { "type": "array", "items": { "type": "string" } },
-              "private_constructor": { "type": "boolean" }
+              "private_constructor": { "type": "boolean" },
+              "is_abstract": { "type": "boolean" },
+              "returned_callable_params": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["name", "type"],
+                  "properties": {
+                    "name": { "type": "string" },
+                    "type": { "type": "string" },
+                    "constraints": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    },
+                    "default_value": {}
+                  }
+                }
+              }
             }
           },
           "detected_side_effects": {
@@ -201,8 +218,11 @@
                   }
                 },
                 "setup_calls": { "type": "array" },
+                "post_calls": { "type": "array" },
                 "invoke_returned_args": { "type": "array" },
                 "factory": { "type": "object" },
+                "concrete_class": { "type": "string" },
+                "concrete_source_file": { "type": "string" },
                 "constructor_overrides": { "type": "object" },
                 "metadata_seeds": { "type": "array" },
                 "seams": {

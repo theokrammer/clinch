@@ -167,6 +167,10 @@ pub struct SignatureDefinition {
     pub implements: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub private_constructor: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_abstract: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned_callable_params: Vec<ParameterDefinition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -209,10 +213,16 @@ pub struct ScenarioDefinition {
     pub mocks: Vec<MockReferenceOrInline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup_calls: Vec<SetupCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_calls: Vec<SetupCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoke_returned_args: Option<Vec<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub factory: Option<SetupCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concrete_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concrete_source_file: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub constructor_overrides: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

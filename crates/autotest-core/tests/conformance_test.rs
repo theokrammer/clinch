@@ -209,8 +209,11 @@ fn test_conformance_20_to_23_merge_and_drift_detection() {
         tags: vec!["custom".to_string()],
         mocks: vec![],
         setup_calls: vec![],
+        post_calls: vec![],
         invoke_returned_args: None,
         factory: None,
+        concrete_class: None,
+        concrete_source_file: None,
         constructor_overrides: BTreeMap::new(),
         metadata_seeds: vec![],
         seams: SeamConfig::default(),
@@ -257,8 +260,11 @@ fn test_conformance_20_to_23_merge_and_drift_detection() {
         tags: vec![],
         mocks: vec![],
         setup_calls: vec![],
+        post_calls: vec![],
         invoke_returned_args: None,
         factory: None,
+        concrete_class: None,
+        concrete_source_file: None,
         constructor_overrides: BTreeMap::new(),
         metadata_seeds: vec![],
         seams: SeamConfig::default(),
@@ -339,7 +345,30 @@ fn test_conformance_26_to_30_seams_events_rel_propflow_and_when_args() {
 }
 
 #[test]
-fn test_all_30_conformance_core_files_exist_and_validate() {
+fn test_conformance_31_and_32_stages() {
+    let doc_31 = load_conformance_scenario("31_post_calls_and_abstract");
+    assert!(doc_31.targets[0].signature.is_abstract);
+    let s31 = &doc_31.targets[0].scenarios[0];
+    assert_eq!(s31.concrete_class.as_deref(), Some("ConcreteSchema"));
+    assert_eq!(s31.concrete_source_file.as_deref(), Some("src/ConcreteSchema.ts"));
+    assert_eq!(s31.constructor_overrides.get("strict"), Some(&json!(true)));
+    assert_eq!(s31.post_calls.len(), 1);
+    assert_eq!(s31.post_calls[0].method, "validate");
+
+    let doc_32 = load_conformance_scenario("32_higher_order_callbacks_tokens");
+    assert_eq!(doc_32.targets[0].signature.returned_callable_params.len(), 2);
+    let s32 = &doc_32.targets[0].scenarios[0];
+    let ret_args = s32.invoke_returned_args.as_ref().unwrap();
+    assert_eq!(ret_args.len(), 2);
+    assert_eq!(ret_args[0]["isAdmin"], json!(true));
+    assert_eq!(ret_args[1]["$type"], "Callback");
+    assert_eq!(s32.inputs["pred"]["$type"], "Callback");
+    assert_eq!(s32.inputs["pred"]["returns"], json!(true));
+    assert_eq!(s32.inputs["pattern"], json!("key=val;mode=strict"));
+}
+
+#[test]
+fn test_all_32_conformance_core_files_exist_and_validate() {
     let target_dir = get_conformance_dir();
     assert!(target_dir.exists(), "conformance/core directory must exist");
 
@@ -357,7 +386,7 @@ fn test_all_30_conformance_core_files_exist_and_validate() {
             count += 1;
         }
     }
-    assert_eq!(count, 30, "Expected exactly 30 conformance reference scenarios");
+    assert_eq!(count, 32, "Expected exactly 32 conformance reference scenarios");
 }
 
 #[test]
