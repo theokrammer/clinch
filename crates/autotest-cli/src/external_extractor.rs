@@ -141,6 +141,15 @@ impl ExternalExtractorClient {
     }
 
     pub fn extract_file(&mut self, file_path: &str, source_content: &str) -> anyhow::Result<ScenarioDocument> {
+        let (doc, _) = self.extract_file_with_metadata(file_path, source_content)?;
+        Ok(doc)
+    }
+
+    pub fn extract_file_with_metadata(
+        &mut self,
+        file_path: &str,
+        source_content: &str,
+    ) -> anyhow::Result<(ScenarioDocument, Option<autotest_core::proto::IndexedMetadata>)> {
         let id = self.next_id;
         self.next_id += 1;
         let req = JsonRpcRequest::new(
@@ -176,7 +185,7 @@ impl ExternalExtractorClient {
             targets.push(td);
         }
 
-        Ok(ScenarioDocument {
+        let doc = ScenarioDocument {
             schema: Some("https://autotest.dev/schema/scenario.v1.schema.json".to_string()),
             schema_version: "1.0".to_string(),
             source: SourceMetadata {
@@ -191,7 +200,8 @@ impl ExternalExtractorClient {
             },
             fixtures: Default::default(),
             targets,
-        })
+        };
+        Ok((doc, payload.indexed_metadata))
     }
 }
 
@@ -299,7 +309,7 @@ fn normalize_target_json(mut val: Value) -> Value {
 }
 
 /// Minimal shell-style word splitting supporting single/double quotes and backslash escapes.
-fn split_shell_words(input: &str) -> Vec<String> {
+pub(crate) fn split_shell_words(input: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;

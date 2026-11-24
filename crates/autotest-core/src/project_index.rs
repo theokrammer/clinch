@@ -239,6 +239,53 @@ impl ProjectIndex {
         }
     }
 
+    pub fn ingest_external_metadata(
+        &mut self,
+        source_file: &str,
+        profile: &crate::language::LanguageProfile,
+        meta: &crate::proto::IndexedMetadata,
+    ) {
+        let is_php_enum = profile.enum_style == crate::language::EnumStyle::PhpBackedOrUnit;
+        for (enum_name, raw_cases) in &meta.enums {
+            let short = short_name_of(enum_name);
+            let mut cases = Vec::new();
+            for val in raw_cases {
+                let is_str = val.is_string();
+                let is_num = val.is_number();
+                if is_str || is_num {
+                    cases.push(EnumCaseEntry {
+                        case_name: val.as_str().map(|s| s.to_string()).unwrap_or_else(|| val.to_string()),
+                        value: Some(val.clone()),
+                        is_php_enum,
+                    });
+                }
+            }
+            if !cases.is_empty() {
+                self.enum_cases.insert(enum_name.clone(), cases.clone());
+                if short != enum_name {
+                    self.enum_cases.entry(short.to_string()).or_insert(cases);
+                }
+            }
+        }
+        for (iface, methods) in &meta.interface_methods {
+            let entry = self.interface_methods.entry(iface.clone()).or_default();
+            for (m_name, ret_ty) in methods {
+                entry.insert(m_name.clone(), ret_ty.clone());
+            }
+            let short = short_name_of(iface);
+            if short != iface {
+                let s_entry = self.interface_methods.entry(short.to_string()).or_default();
+                for (m_name, ret_ty) in methods {
+                    s_entry.entry(m_name.clone()).or_insert_with(|| ret_ty.clone());
+                }
+            }
+        }
+        for (k, v) in &meta.string_constants {
+            self.string_constants.insert(k.clone(), v.clone());
+        }
+        let _ = source_file;
+    }
+
     fn record_method_constraints(&mut self, key: &str, params: &[Vec<String>]) {
         let entry = self
             .method_param_constraints
@@ -1026,16 +1073,15 @@ fn is_mutator_method_name(method: &str) -> bool {
         || m.starts_with("insert")
         || m.starts_with("enable")
         || m.starts_with("useglobal")
+        || m.starts_with("with")
+        || m.starts_with("prepend")
+        || m.ends_with("prefix")
         || m == "name"
         || m == "host"
         || m == "hosts"
         || m == "defaults"
-        || m == "prefix"
-        || m == "nameprefix"
         || m == "middleware"
-        || m == "prependmiddleware"
         || m == "routes"
-        || m == "withcors"
         || m == "action"
 }
 
@@ -1915,5 +1961,27 @@ mod tests {
 
         let inherited = idx.collect_inherited_prop_methods("SecureConn");
         assert!(inherited.iter().any(|m| m.method == "open" && m.writes_props.contains(&"connected".to_string())));
+
+        // External RPC indexed_metadata ingestion for custom language profile
+        let py_profile = crate::language::LanguageProfile::from_lang_name("python");
+        let ext_meta = crate::proto::IndexedMetadata {
+            enums: BTreeMap::from([(
+                "Status".to_string(),
+                vec![serde_json::json!("OPEN"), serde_json::json!("CLOSED")],
+            )]),
+            interface_methods: BTreeMap::from([(
+                "PaymentPort".to_string(),
+                BTreeMap::from([("charge".to_string(), "Receipt".to_string())]),
+            )]),
+            string_constants: BTreeMap::from([("ROLE_KEY".to_string(), "roles".to_string())]),
+        };
+        idx.ingest_external_metadata("app/service.py", &py_profile, &ext_meta);
+        assert_eq!(idx.enum_cases.get("Status").map(|c| c.len()), Some(2));
+        assert!(!idx.enum_cases["Status"][0].is_php_enum);
+        assert_eq!(
+            idx.resolve_method_return_type("PaymentPort", "charge"),
+            Some("Receipt")
+        );
+        assert_eq!(idx.string_constants.get("ROLE_KEY").map(|s| s.as_str()), Some("roles"));
     }
 }

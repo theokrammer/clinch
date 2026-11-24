@@ -210,55 +210,22 @@ pub fn handle_init(dir: &Path, vendor: bool) -> anyhow::Result<()> {
         config.project.hydrator_install = "vendor".to_string();
     }
 
-    // Detect project files
-    let has_composer = dir.join("composer.json").exists();
-    let has_package_json = dir.join("package.json").exists();
-    let mut detected = Vec::new();
-    if has_composer {
-        detected.push("PHP (composer.json)");
-        if !has_package_json {
-            config.languages.remove("typescript");
-        }
-        if let Some(php_cfg) = config.languages.get_mut("php") {
-            if dir.join("src").exists() {
-                php_cfg.source_roots = vec!["src".to_string()];
-            } else if dir.join("app").exists() {
-                php_cfg.source_roots = vec!["app".to_string()];
+    // Detect project ecosystems via LanguageRegistry drivers
+    let mut detected_names: Vec<&'static str> = Vec::new();
+    for driver in language_driver::LanguageRegistry::all() {
+        if driver.detect_project(dir) {
+            detected_names.push(driver.name());
+            if let Some(cfg) = config.languages.get_mut(driver.name()) {
+                driver.configure_init(dir, cfg);
             }
         }
     }
-    if has_package_json {
-        detected.push("TypeScript/JavaScript (package.json)");
-        if !has_composer {
-            config.languages.remove("php");
-        }
-        if let Some(ts_cfg) = config.languages.get_mut("typescript") {
-            let detected_roots = detect_source_roots(dir);
-            if !detected_roots.is_empty() {
-                ts_cfg.source_roots = detected_roots;
-            }
-            if let Ok(pkg_str) = fs::read_to_string(dir.join("package.json")) {
-                if pkg_str.contains("\"vitest\"") {
-                    ts_cfg.test_framework = "vitest".to_string();
-                    ts_cfg.bridge_file = detect_ts_bridge_file(dir);
-                } else if pkg_str.contains("\"jest\"") {
-                    ts_cfg.test_framework = "jest".to_string();
-                    let uses_ts = pkg_str.contains("\"typescript\"") || pkg_str.contains("ts-jest");
-                    ts_cfg.bridge_file = if uses_ts {
-                        detect_ts_bridge_file(dir)
-                    } else if dir.join("test").is_dir() && !dir.join("tests").is_dir() {
-                        "test/autotest.bridge.test.js".to_string()
-                    } else {
-                        "tests/autotest.bridge.test.js".to_string()
-                    };
-                } else {
-                    ts_cfg.test_framework = "node".to_string();
-                    ts_cfg.bridge_file = "tests/autotest.bridge.test.mjs".to_string();
-                }
-            } else {
-                ts_cfg.bridge_file = detect_ts_bridge_file(dir);
-            }
-        }
+    if !detected_names.is_empty() {
+        config.languages.retain(|k, cfg| {
+            detected_names.contains(&k.as_str())
+                || language_driver::LanguageRegistry::driver_for(k).is_none()
+                || !cfg.extensions.is_empty()
+        });
     }
 
     config.save_to_dir(dir)?;
@@ -269,46 +236,34 @@ pub fn handle_init(dir: &Path, vendor: bool) -> anyhow::Result<()> {
     }
 
     println!("Initialized autotest in {}", dir.display());
-    if !detected.is_empty() {
-        println!("Detected project ecosystems: {}", detected.join(", "));
+    if !detected_names.is_empty() {
+        println!("Detected project ecosystems: {}", detected_names.join(", "));
     }
     println!("Configuration written to autotest.toml");
     Ok(())
 }
 
-fn detect_ts_bridge_file(dir: &Path) -> String {
-    let config_candidates = [
-        "vitest.config.ts",
-        "vitest.config.mts",
-        "vitest.config.js",
-        "vitest.config.mjs",
-        "vite.config.ts",
-        "jest.config.ts",
-        "jest.config.js",
-        "jest.config.mjs",
-        "package.json",
-    ];
-    for candidate in &config_candidates {
-        let path = dir.join(candidate);
-        if let Ok(content) = fs::read_to_string(&path) {
-            if content.contains(".spec.") && !content.contains(".test.") {
-                return "tests/autotest.bridge.spec.ts".to_string();
-            }
-        }
+pub(crate) fn should_run_language_cfg(
+    dir: &Path,
+    lang_name: &str,
+    lang_cfg: &config::LanguageConfig,
+) -> bool {
+    if !lang_cfg.extensions.is_empty() || lang_cfg.record_command.is_some() {
+        return true;
     }
-    "tests/autotest.bridge.test.ts".to_string()
+    should_run_language(dir, lang_name)
 }
 
 fn should_run_language(dir: &Path, lang_name: &str) -> bool {
-    let has_composer = dir.join("composer.json").exists();
-    let has_package_json = dir.join("package.json").exists();
-    if lang_name == "php" && !has_composer && has_package_json {
-        return false;
+    let Some(driver) = language_driver::LanguageRegistry::driver_for(lang_name) else {
+        return true;
+    };
+    if driver.detect_project(dir) {
+        return true;
     }
-    if (lang_name == "typescript" || lang_name == "javascript") && !has_package_json && has_composer {
-        return false;
-    }
-    true
+    !language_driver::LanguageRegistry::all()
+        .into_iter()
+        .any(|other| other.name() != driver.name() && other.detect_project(dir))
 }
 
 pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
@@ -320,40 +275,25 @@ pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
         scaffold_vendored_hydrators(dir, &config)?;
     }
 
-    if should_run_language(dir, "php") {
-        if let Some(php_cfg) = config.languages.get("php") {
-            let bridge_code = bridge_code_for(
-                dir,
-                "php",
-                php_cfg,
-                &config.project.scenario_dir,
-                &config.project.hydrator_install,
-            );
-            let bridge_path = dir.join(&php_cfg.bridge_file);
-            if let Some(parent) = bridge_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&bridge_path, bridge_code)?;
-            println!("Generated PHPUnit bridge: {}", bridge_path.display());
+    for (lang_name, lang_cfg) in &config.languages {
+        if !should_run_language_cfg(dir, lang_name, lang_cfg) {
+            continue;
         }
-    }
-
-    if should_run_language(dir, "typescript") {
-        if let Some(ts_cfg) = config.languages.get("typescript") {
-            let bridge_code = bridge_code_for(
-                dir,
-                "typescript",
-                ts_cfg,
-                &config.project.scenario_dir,
-                &config.project.hydrator_install,
-            );
-            let bridge_path = dir.join(&ts_cfg.bridge_file);
-            if let Some(parent) = bridge_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&bridge_path, bridge_code)?;
-            println!("Generated TypeScript/JS bridge: {}", bridge_path.display());
+        let Some(driver) = language_driver::LanguageRegistry::driver_for(lang_name) else {
+            continue;
+        };
+        let bridge_code = driver.bridge_code(
+            dir,
+            lang_cfg,
+            &config.project.scenario_dir,
+            &config.project.hydrator_install,
+        );
+        let bridge_path = dir.join(&lang_cfg.bridge_file);
+        if let Some(parent) = bridge_path.parent() {
+            fs::create_dir_all(parent)?;
         }
+        fs::write(&bridge_path, bridge_code)?;
+        println!("Generated {} bridge: {}", driver.name(), bridge_path.display());
     }
 
     Ok(())
@@ -433,12 +373,15 @@ fn bridge_code_for(
     lang_cfg: &config::LanguageConfig,
     scenario_dir: &str,
     hydrator_install: &str,
-) -> String {
-    language_driver::LanguageRegistry::driver_for(lang_name).bridge_code(dir, lang_cfg, scenario_dir, hydrator_install)
+) -> Option<String> {
+    language_driver::LanguageRegistry::driver_for(lang_name)
+        .map(|d| d.bridge_code(dir, lang_cfg, scenario_dir, hydrator_install))
 }
 
-fn classify_empty_source(content: &str, is_php: bool) -> &'static str {
-    language_driver::LanguageRegistry::driver_for(if is_php { "php" } else { "typescript" }).classify_empty_source(content)
+fn classify_empty_source(content: &str, lang_name: &str) -> &'static str {
+    language_driver::LanguageRegistry::driver_for(lang_name)
+        .map(|d| d.classify_empty_source(content))
+        .unwrap_or("no extractable public classes or functions")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -550,9 +493,13 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
 
     // Pass 1: Scan configured source roots, index metadata/interfaces/classes, and extract targets
     for (lang_name, lang_cfg) in &config.languages {
-        if !should_run_language(dir, lang_name) {
+        if !should_run_language_cfg(dir, lang_name, lang_cfg) {
             continue;
         }
+        let driver_opt = language_driver::LanguageRegistry::driver_for(lang_name);
+        let profile = driver_opt
+            .map(|d| d.profile())
+            .unwrap_or_else(|| language_driver::LanguageRegistry::profile_for(lang_name));
         let mut roots_to_scan = lang_cfg.source_roots.clone();
         let any_exists = roots_to_scan.iter().any(|r| dir.join(r).exists());
         if !any_exists {
@@ -609,9 +556,6 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                     continue;
                 }
 
-                let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-                let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-
                 let rel_path = path.strip_prefix(dir).unwrap_or(path);
                 let rel_path_str = rel_path.to_string_lossy();
 
@@ -648,18 +592,15 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                     }
                 }
 
-                let is_ts = (lang_name == "typescript" || lang_name == "javascript")
-                    && (ext == "ts" || ext == "tsx" || ext == "js" || ext == "mjs" || ext == "cjs")
-                    && !file_name.ends_with(".d.ts")
-                    && !file_name.contains(".test.")
-                    && !file_name.contains(".spec.")
-                    && !file_name.contains(".min.");
+                let file_matches = if !lang_cfg.extensions.is_empty() {
+                    language_driver::source_file_matches_extensions(&rel_path_str, &lang_cfg.extensions)
+                } else if let Some(driver) = driver_opt {
+                    driver.matches_source_file(&rel_path_str)
+                } else {
+                    false
+                };
 
-                let is_php = lang_name == "php"
-                    && ext == "php"
-                    && !file_name.ends_with("Test.php");
-
-                if !is_ts && !is_php {
+                if !file_matches {
                     continue;
                 }
 
@@ -676,8 +617,6 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                 };
 
                 // Always index interfaces/constants/lookup-tables even if excluded from target generation
-                let driver = language_driver::LanguageRegistry::driver_for(if is_php { "php" } else { "typescript" });
-                let profile = driver.profile();
                 project_index.index_source_metadata_for_profile(Some(dir), &rel_path_str, &content, &profile);
 
                 // Scope filtering
@@ -709,14 +648,33 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                     continue;
                 }
 
+                let is_php = profile.is_php();
+                let is_ts = matches!(
+                    profile.id,
+                    autotest_core::LangId::TypeScript | autotest_core::LangId::JavaScript
+                );
+
                 let mut extraction_result = if let Some(ref mut client) = primary_rpc_client {
-                    client.extract_file(&rel_path_str, &content)
+                    match client.extract_file_with_metadata(&rel_path_str, &content) {
+                        Ok((doc, maybe_meta)) => {
+                            if let Some(ref ext_meta) = maybe_meta {
+                                project_index.ingest_external_metadata(&rel_path_str, &profile, ext_meta);
+                            }
+                            Ok(doc)
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else if is_ts {
                     autotest_ts_precheck::TsPrecheckExtractor::extract_source(&rel_path_str, &content)
                         .map_err(|e| anyhow::anyhow!("{}", e))
-                } else {
+                } else if is_php {
                     autotest_php_extractor::PhpExtractor::extract_source(&rel_path_str, &content)
                         .map_err(|e| anyhow::anyhow!("{}", e))
+                } else {
+                    Err(anyhow::anyhow!(
+                        "No built-in extractor for language '{}'; configure an external rpc:/external: extractor",
+                        lang_name
+                    ))
                 };
 
                 let needs_fallback = if is_php && (content.contains("@template") || content.contains("@psalm-") || content.contains("array{")) {
@@ -733,7 +691,10 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                             external_extractor::ExternalExtractorClient::spawn(fb_spec, dir).ok()
                         });
                         if let Some(ref mut fb_client) = client_slot {
-                            if let Ok(fb_doc) = fb_client.extract_file(&rel_path_str, &content) {
+                            if let Ok((fb_doc, maybe_meta)) = fb_client.extract_file_with_metadata(&rel_path_str, &content) {
+                                if let Some(ref ext_meta) = maybe_meta {
+                                    project_index.ingest_external_metadata(&rel_path_str, &profile, ext_meta);
+                                }
                                 match &mut extraction_result {
                                     Err(_) => extraction_result = Ok(fb_doc),
                                     Ok(builtin_doc) => {
@@ -762,7 +723,7 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                 };
 
                 if extracted_doc.targets.is_empty() {
-                    let reason = classify_empty_source(&content, is_php);
+                    let reason = classify_empty_source(&content, lang_name);
                     skipped_by_reason
                         .entry(reason)
                         .or_default()
@@ -1040,10 +1001,15 @@ echo "Recorded {$recordedCount} scenarios ({$errorCount} errors)\n";
     Ok(run_path)
 }
 
-fn has_scenarios_for_language(scenario_dir: &Path, lang_name: &str) -> bool {
+fn has_scenarios_for_language(
+    scenario_dir: &Path,
+    lang_name: &str,
+    lang_cfg: &config::LanguageConfig,
+) -> bool {
     if !scenario_dir.exists() {
         return false;
     }
+    let driver_opt = language_driver::LanguageRegistry::driver_for(lang_name);
     for entry in walkdir::WalkDir::new(scenario_dir)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -1052,18 +1018,15 @@ fn has_scenarios_for_language(scenario_dir: &Path, lang_name: &str) -> bool {
         if path.is_file() && path.to_string_lossy().ends_with(".autotest.json") {
             if let Ok(content) = fs::read_to_string(path) {
                 if let Ok(doc) = serde_json::from_str::<ScenarioDocument>(&content) {
-                    let src = doc.source.file.to_lowercase();
-                    let is_php = src.ends_with(".php");
-                    let is_ts = src.ends_with(".ts")
-                        || src.ends_with(".tsx")
-                        || src.ends_with(".js")
-                        || src.ends_with(".mjs")
-                        || src.ends_with(".cjs");
-                    if lang_name == "php" && is_php {
-                        return true;
-                    }
-                    if (lang_name == "typescript" || lang_name == "javascript") && is_ts {
-                        return true;
+                    let src = &doc.source.file;
+                    if !lang_cfg.extensions.is_empty() {
+                        if language_driver::source_file_matches_extensions(src, &lang_cfg.extensions) {
+                            return true;
+                        }
+                    } else if let Some(driver) = driver_opt {
+                        if driver.matches_source_file(src) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -1195,29 +1158,30 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
     let mut total_staged_entries = 0;
 
     for (lang_name, lang_cfg) in &config.languages {
-        if !should_run_language(dir, lang_name) {
+        if !should_run_language_cfg(dir, lang_name, lang_cfg) {
             continue;
         }
-        if !has_scenarios_for_language(&scenario_dir, lang_name) {
+        if !has_scenarios_for_language(&scenario_dir, lang_name, lang_cfg) {
             continue;
         }
 
         let bridge_path = dir.join(&lang_cfg.bridge_file);
 
-        // Ensure bridge file exists
+        // Ensure bridge file exists when a registered language driver provides one
         if !bridge_path.exists() {
-            println!("Generating missing test bridge for {}: {}", lang_name, lang_cfg.bridge_file);
-            let bridge_code = bridge_code_for(
+            if let Some(bridge_code) = bridge_code_for(
                 dir,
                 lang_name,
                 lang_cfg,
                 &config.project.scenario_dir,
                 &config.project.hydrator_install,
-            );
-            if let Some(parent) = bridge_path.parent() {
-                fs::create_dir_all(parent)?;
+            ) {
+                println!("Generating missing test bridge for {}: {}", lang_name, lang_cfg.bridge_file);
+                if let Some(parent) = bridge_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&bridge_path, bridge_code)?;
             }
-            fs::write(&bridge_path, bridge_code)?;
         }
 
         println!("Running {} test runner in sandbox (record mode)...", lang_name);
@@ -1227,8 +1191,21 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
         let local_phpunit = dir.join("vendor/bin/phpunit");
         let mut extra_env_owned: Vec<(String, String)> = vec![("AUTOTEST_RECORD".to_string(), "1".to_string())];
 
-        let (program, args): (String, Vec<String>) = match lang_name.as_str() {
-            "typescript" | "javascript" => {
+        let (program, args): (String, Vec<String>) = if let Some(ref rec_cmd) = lang_cfg.record_command {
+            let mut words = external_extractor::split_shell_words(rec_cmd);
+            if words.is_empty() {
+                continue;
+            }
+            for w in &mut words {
+                *w = w
+                    .replace("{bridge}", &lang_cfg.bridge_file)
+                    .replace("{scenarios}", &config.project.scenario_dir);
+            }
+            let prog = words.remove(0);
+            (prog, words)
+        } else {
+            match lang_name.as_str() {
+                "typescript" | "javascript" => {
                 let fw = lang_cfg.test_framework.to_lowercase();
                 if fw == "node" {
                     let vendored_js = dir.join("tests/_autotest/js/index.js");
@@ -1317,6 +1294,7 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
                 }
             }
             _ => continue,
+        }
         };
 
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();

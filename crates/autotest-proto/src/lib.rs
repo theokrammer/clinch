@@ -100,6 +100,17 @@ pub struct ExtractorRequestParams {
     pub options: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct IndexedMetadata {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub enums: std::collections::BTreeMap<String, Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub interface_methods:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub string_constants: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtractorResponsePayload {
     pub file: String,
@@ -109,6 +120,8 @@ pub struct ExtractorResponsePayload {
     pub targets: Vec<serde_json::Value>,
     #[serde(default)]
     pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed_metadata: Option<IndexedMetadata>,
 }
 
 #[cfg(test)]

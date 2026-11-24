@@ -39,6 +39,14 @@ pub struct LanguageConfig {
     pub include_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_format: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +71,10 @@ impl Default for AutotestConfig {
                 bridge_file: "tests/AutotestBridgeTest.php".to_string(),
                 include_paths: Vec::new(),
                 exclude_paths: Vec::new(),
+                extensions: Vec::new(),
+                record_command: None,
+                coverage_command: None,
+                coverage_format: None,
             },
         );
         languages.insert(
@@ -76,6 +88,10 @@ impl Default for AutotestConfig {
                 bridge_file: "tests/autotest.bridge.test.ts".to_string(),
                 include_paths: Vec::new(),
                 exclude_paths: Vec::new(),
+                extensions: Vec::new(),
+                record_command: None,
+                coverage_command: None,
+                coverage_format: None,
             },
         );
 

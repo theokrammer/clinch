@@ -11,7 +11,7 @@ use autotest_core::{
 };
 use crate::{
     build_vitest_alias_entries, handle_approve, handle_record_execution, prepare_embedded_js_hydrator,
-    should_run_language, AutotestConfig,
+    should_run_language_cfg, AutotestConfig,
 };
 
 const MAX_SCENARIOS_PER_TARGET_PER_ITER: usize = 5;
@@ -142,7 +142,42 @@ fn collect_uncovered_lines(dir: &Path, config: &AutotestConfig) -> anyhow::Resul
     });
 
     for (lang_name, lang_cfg) in &config.languages {
-        if !should_run_language(dir, lang_name) {
+        if !should_run_language_cfg(dir, lang_name, lang_cfg) {
+            continue;
+        }
+        if let (Some(ref cov_cmd), Some(ref cov_fmt)) = (&lang_cfg.coverage_command, &lang_cfg.coverage_format) {
+            let out_file = std::env::temp_dir().join(format!(
+                "autotest_cov_{}_{}.out",
+                lang_name,
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&out_file);
+            let out_str = out_file.to_string_lossy().to_string();
+            let mut words = crate::external_extractor::split_shell_words(cov_cmd);
+            if !words.is_empty() {
+                for w in &mut words {
+                    *w = w
+                        .replace("{out}", &out_str)
+                        .replace("{bridge}", &lang_cfg.bridge_file)
+                        .replace("{scenarios}", &config.project.scenario_dir);
+                }
+                let prog = words.remove(0);
+                let arg_refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
+                if let Ok(res) = sandbox_runner.run_command_with_env(&prog, &arg_refs, dir, &[]) {
+                    let raw = if out_file.is_file() {
+                        fs::read_to_string(&out_file).unwrap_or_default()
+                    } else {
+                        res.stdout
+                    };
+                    match cov_fmt.trim().to_ascii_lowercase().as_str() {
+                        "lcov" => parse_lcov_uncovered(dir, &raw, &mut uncovered),
+                        "clover" => parse_clover_uncovered(dir, &raw, &mut uncovered),
+                        "istanbul" | "json" => parse_istanbul_uncovered(dir, &raw, &mut uncovered),
+                        _ => {}
+                    }
+                }
+            }
+            let _ = fs::remove_file(&out_file);
             continue;
         }
         let bridge_path = dir.join(&lang_cfg.bridge_file);

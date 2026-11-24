@@ -1978,7 +1978,7 @@ impl SymbolicSolver {
         // 2. Guard-clause / negative test scenarios
         for param in &target.signature.parameters {
             for constraint in &param.constraints {
-                if let Some((invalid_val, exc_name)) = generate_negative_sample(&param.param_type, constraint) {
+                if let Some((invalid_val, exc_name)) = generate_negative_sample(&param.param_type, constraint, &profile) {
                     let mut inputs = Map::new();
                     for other in &target.signature.parameters {
                         if other.name == param.name {
@@ -3215,6 +3215,28 @@ fn synthesize_value_for_param(
         return json!(2);
     }
 
+    // Fallback for untyped parameters (`any`/`unknown`/`mixed`) guarded by runtime checks
+    if matches!(t_lower.as_str(), "any" | "unknown" | "mixed") {
+        for c in &resolved_constraints {
+            if let Some(kind) = c.strip_prefix("type_guard:") {
+                match kind {
+                    "number" | "int" | "float" => return if alt { json!(0) } else { json!(1) },
+                    "string" => {
+                        return synthesize_value_for_type("string", &param.name, index, source_file, alt, profile, depth, max_depth);
+                    }
+                    "boolean" | "bool" => return json!(!alt),
+                    "array" => return if alt { json!([]) } else { json!(["test"]) },
+                    _ => {}
+                }
+            } else if let Some(cls) = c.strip_prefix("instanceof:") {
+                if !profile.supports_date_immutable && cls.eq_ignore_ascii_case("Date") {
+                    return json!({ "$type": "Date", "value": "2025-01-15T12:00:00Z" });
+                }
+                return synthesize_value_for_type(cls, &param.name, index, source_file, alt, profile, depth, max_depth);
+            }
+        }
+    }
+
     synthesize_value_for_type(t, &param.name, index, source_file, alt, profile, depth, max_depth)
 }
 
@@ -3245,6 +3267,9 @@ fn synthesize_value_for_type(
     if tl == "string" {
         if nl.contains("alphabet") {
             return if alt { json!("abcde") } else { json!("abcdef0123456789") };
+        }
+        if nl.contains("uri") || nl.contains("url") {
+            return if alt { json!("http://localhost:8080/test") } else { json!("https://example.com") };
         }
         if nl.contains("host") {
             return if alt { json!("example.com/") } else { json!("example.com") };
@@ -3383,9 +3408,9 @@ fn synthesize_value_for_type(
         || tl.contains("closure")
         || tl.contains("function")
         || tl.contains("=>")
-        || (tl == "any" && (nl == "getrandom" || nl == "callback" || nl == "cb" || nl == "fn" || nl == "handler" || nl == "predicate" || nl == "next"))
+        || (tl == "any" && (nl == "getrandom" || nl.contains("randombytes") || nl.contains("getbytes") || nl == "callback" || nl == "cb" || nl == "fn" || nl == "handler" || nl == "predicate" || nl == "next"))
     {
-        if nl == "getrandom" {
+        if nl == "getrandom" || ((nl.contains("random") || nl.contains("bytes")) && (nl.contains("get") || nl.contains("byte"))) {
             return json!({
                 "$type": "Callback",
                 "returns": {
@@ -3419,15 +3444,21 @@ fn synthesize_value_for_type(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null") && !s.eq_ignore_ascii_case("undefined"))
             .collect();
-        let is_known_or_primitive = |c: &str| -> bool {
+        let is_primitive = |c: &str| -> bool {
             let cl = c.to_lowercase();
             matches!(
                 cl.as_str(),
                 "int" | "integer" | "number" | "float" | "double" | "string" | "bool" | "boolean" | "array"
-            ) || index.resolve_class(c).is_some()
+            )
         };
+        let is_known_or_primitive = |c: &str| -> bool { is_primitive(c) || index.resolve_class(c).is_some() };
         if let Some(chosen) = if alt && candidates.len() > 1 {
-            candidates.get(1).copied()
+            candidates
+                .iter()
+                .skip(1)
+                .copied()
+                .find(|c| is_known_or_primitive(c))
+                .or_else(|| candidates.get(1).copied())
         } else {
             candidates
                 .iter()
@@ -3505,7 +3536,10 @@ fn synthesize_value_for_type(
         if nl.contains("port") {
             return json!(0);
         }
-        if nl.contains("name") || nl.contains("path") || nl.contains("url") || nl.contains("key") || nl.contains("pattern") || nl.contains("prefix") || nl.contains("host") {
+        if nl.contains("uri") || nl.contains("url") {
+            return if alt { json!("http://localhost:8080/test") } else { json!("https://example.com") };
+        }
+        if nl.contains("name") || nl.contains("path") || nl.contains("key") || nl.contains("pattern") || nl.contains("prefix") || nl.contains("host") {
             return json!("test");
         }
         return json!({});
@@ -3573,8 +3607,12 @@ fn is_higher_order_target(target: &TargetDefinition) -> bool {
         }
     }
     let id_lower = target.id.to_lowercase();
-    id_lower == "customalphabet"
-        || id_lower == "customrandom"
+    (id_lower.starts_with("custom")
+        && target
+            .signature
+            .parameters
+            .iter()
+            .any(|p| p.name.to_lowercase().contains("alphabet") || p.name.to_lowercase().contains("random")))
         || id_lower.ends_with("decorator")
         || id_lower.ends_with("interceptor")
         || id_lower.ends_with("factory")
@@ -4046,45 +4084,48 @@ fn is_reader_method(method: &str) -> bool {
         || m == "__debuginfo"
 }
 
-fn generate_negative_sample(param_type: &str, constraint: &str) -> Option<(Value, String)> {
+fn generate_negative_sample(
+    param_type: &str,
+    constraint: &str,
+    profile: &LanguageProfile,
+) -> Option<(Value, String)> {
     let t = param_type.to_lowercase();
+    let default_exc = || profile.default_exception_type.to_string();
+    let invalid_arg_exc = if profile.is_php() {
+        "InvalidArgumentException".to_string()
+    } else {
+        default_exc()
+    };
     if constraint.contains(">= 0") {
         if t.contains("float") || t.contains("double") {
-            return Some((json!(-0.01), "InvalidArgumentException".to_string()));
+            return Some((json!(-0.01), invalid_arg_exc));
         } else if t.contains("int") {
-            return Some((json!(-1), "InvalidArgumentException".to_string()));
+            return Some((json!(-1), invalid_arg_exc));
         } else if t.contains("number") {
-            return Some((json!(-1), "RangeError".to_string()));
+            return Some((json!(-1), if profile.is_php() { invalid_arg_exc } else { "RangeError".to_string() }));
         }
     } else if constraint.contains("> 0") {
         if t.contains("float") || t.contains("double") {
-            return Some((json!(0.0), "InvalidArgumentException".to_string()));
+            return Some((json!(0.0), invalid_arg_exc));
         } else if t.contains("int") {
-            return Some((json!(0), "InvalidArgumentException".to_string()));
+            return Some((json!(0), invalid_arg_exc));
         } else if t.contains("number") {
-            return Some((json!(0), "RangeError".to_string()));
+            return Some((json!(0), if profile.is_php() { invalid_arg_exc } else { "RangeError".to_string() }));
         }
     } else if constraint == "non-empty-string" {
-        return Some((json!(""), "InvalidArgumentException".to_string()));
+        return Some((json!(""), invalid_arg_exc));
     } else if let Ok(re) = Regex::new(r"length\s*==\s*(\d+)") {
         if let Some(caps) = re.captures(constraint) {
             let len: usize = caps[1].parse().unwrap_or(2);
             let sample = "A".repeat(len.saturating_sub(1));
-            return Some((json!(sample), "InvalidArgumentException".to_string()));
+            return Some((json!(sample), invalid_arg_exc));
         }
     }
     None
 }
 
 fn default_return_for_type(t: &str) -> Value {
-    if t.contains("Money") {
-        json!({
-            "$type": t,
-            "$ctor": [0, "EUR"],
-            "$factory": null,
-            "$props": {}
-        })
-    } else if t.contains("bool") {
+    if t.contains("bool") {
         json!(true)
     } else if t.contains("int") {
         json!(0)
@@ -5850,5 +5891,32 @@ mod tests {
         assert!(php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_opt_optLabel_present"));
         assert!(php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_ctor_extra_present"));
         assert!(php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_ctor_extra_null"));
+
+        // Untyped JS param with type_guard:number must synthesize numeric nominal instead of {},
+        // URI param must synthesize https://example.com, and union prefers primitive over unindexed global
+        let lux_target = make_target(
+            "DateTime.fromMillis",
+            vec![
+                ParameterDefinition {
+                    name: "milliseconds".to_string(),
+                    param_type: "any".to_string(),
+                    constraints: vec!["type_guard:number".to_string()],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "baseUri".to_string(),
+                    param_type: "Request | string | URL".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+            ],
+        );
+        let lux_scs = solver.solve_target_with_index(&lux_target, "src/datetime.js", &ProjectIndex::new());
+        let lux_nom = lux_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(lux_nom.inputs["milliseconds"], json!(1));
+        assert_eq!(lux_nom.inputs["baseUri"], json!("https://example.com"));
+        let lux_alt = lux_scs.iter().find(|s| s.name.ends_with("_boundary_alt")).unwrap();
+        assert_eq!(lux_alt.inputs["milliseconds"], json!(0));
+        assert_eq!(lux_alt.inputs["baseUri"], json!("http://localhost:8080/test"));
     }
 }
