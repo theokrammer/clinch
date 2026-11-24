@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use autotest_core::{
-    DetectedSideEffect, FactorySignature, ParameterDefinition, ScenarioDocument,
+    DetectedSideEffect, FactorySignature, MockCallHint, ParameterDefinition, ScenarioDocument,
     SignatureDefinition, SourceMetadata, TargetDefinition, TargetKind,
 };
 use thiserror::Error;
@@ -37,6 +37,14 @@ pub struct PhpMethodMetadata {
     pub return_type: Option<String>,
     pub detected_side_effects: Vec<DetectedSideEffect>,
     pub throws: Vec<String>,
+    pub relational_constraints: Vec<String>,
+    pub sequential_mock_targets: Vec<String>,
+    pub has_catch_block: bool,
+    pub emitted_events: Vec<String>,
+    pub ctor_constraints: BTreeMap<String, Vec<String>>,
+    pub reads_props: Vec<String>,
+    pub writes_props: Vec<String>,
+    pub mock_call_hints: Vec<MockCallHint>,
 }
 
 pub struct PhpExtractor;
@@ -67,12 +75,23 @@ impl PhpExtractor {
                     continue;
                 }
 
+                let mut ctor_args_for_target = class.constructor_params.clone();
+                for ctor_p in &mut ctor_args_for_target {
+                    if let Some(extra) = method.ctor_constraints.get(&ctor_p.name) {
+                        for c in extra {
+                            if !ctor_p.constraints.contains(c) {
+                                ctor_p.constraints.push(c.clone());
+                            }
+                        }
+                    }
+                }
+
                 let target_id = format!("{}::{}", full_class_name, method.name);
                 let target = TargetDefinition {
                     id: target_id,
                     kind: TargetKind::Method,
                     signature: SignatureDefinition {
-                        constructor_args: class.constructor_params.clone(),
+                        constructor_args: ctor_args_for_target,
                         parameters: method.parameters.clone(),
                         return_type: method.return_type.clone(),
                         static_factories: class.static_factories.clone(),
@@ -81,6 +100,13 @@ impl PhpExtractor {
                     },
                     detected_side_effects: method.detected_side_effects.clone(),
                     metadata_keys: Vec::new(),
+                    relational_constraints: method.relational_constraints.clone(),
+                    sequential_mock_targets: method.sequential_mock_targets.clone(),
+                    has_catch_block: method.has_catch_block,
+                    emitted_events: method.emitted_events.clone(),
+                    reads_props: method.reads_props.clone(),
+                    writes_props: method.writes_props.clone(),
+                    mock_call_hints: method.mock_call_hints.clone(),
                     scenarios: Vec::new(),
                 };
 
@@ -119,6 +145,13 @@ impl PhpExtractor {
                 },
                 detected_side_effects: method.detected_side_effects.clone(),
                 metadata_keys: Vec::new(),
+                relational_constraints: method.relational_constraints.clone(),
+                sequential_mock_targets: method.sequential_mock_targets.clone(),
+                has_catch_block: method.has_catch_block,
+                emitted_events: method.emitted_events.clone(),
+                reads_props: Vec::new(),
+                writes_props: Vec::new(),
+                mock_call_hints: method.mock_call_hints.clone(),
                 scenarios: Vec::new(),
             });
         }
@@ -362,7 +395,7 @@ impl PhpExtractor {
         parts
     }
 
-    fn harvest_php_regex_consts(content: &str) -> HashMap<String, String> {
+    fn harvest_php_regex_consts(content: &str) -> HashMap<String, (String, String)> {
         let mut map = HashMap::new();
         let re = Regex::new(
             r#"(?s)const\s+([A-Z0-9_]+)\s*=\s*(?:'([/#~][^']+)'|"([/#~][^"]+)")\s*;"#
@@ -371,7 +404,7 @@ impl PhpExtractor {
             let name = cap[1].to_string();
             let pat = cap.get(2).or_else(|| cap.get(3)).map(|m| m.as_str()).unwrap_or("");
             if let Some(sample) = autotest_core::sample_from_regex(pat) {
-                map.insert(name, sample);
+                map.insert(name, (pat.to_string(), sample));
             }
         }
         map
@@ -424,7 +457,7 @@ impl PhpExtractor {
         namespace: &str,
         use_map: &HashMap<String, String>,
         method_body: &str,
-        regex_consts: &HashMap<String, String>,
+        regex_consts: &HashMap<String, (String, String)>,
         owner_class: &str,
     ) -> Vec<ParameterDefinition> {
         let doc_params = docblock
@@ -453,6 +486,17 @@ impl PhpExtractor {
             let scope = if method_body.is_empty() { "" } else { method_body };
             let escaped = regex::escape(&pname);
 
+            if !scope.is_empty() {
+                if let Ok(loop_re) = Regex::new(&format!(
+                    r"foreach\s*\(\s*\$(?:this->)?{}\b|count\s*\(\s*\$(?:this->)?{}\s*\)",
+                    escaped, escaped
+                )) {
+                    if loop_re.is_match(scope) && !constraints.contains(&"loop_iter".to_string()) {
+                        constraints.push("loop_iter".to_string());
+                    }
+                }
+            }
+
             if ptype == "float" || ptype == "int" || ptype.contains("int") || ptype.contains("float") {
                 constraints.push("finite".to_string());
                 if scope.contains(&format!("${} < 0", pname))
@@ -464,11 +508,23 @@ impl PhpExtractor {
                 }
                 if !scope.is_empty() {
                     if let Ok(num_re) = Regex::new(&format!(
-                        r"\$(?:this->)?{}\b\s*(?:[!=]==?|[<>]=?)\s*(-?\d+(?:\.\d+)?)",
+                        r"\$(?:this->)?{}\b\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?)",
                         escaped
                     )) {
+                        let mut cmp_count = 0usize;
                         for n_cap in num_re.captures_iter(scope).take(4) {
-                            let c = format!("branch_num:{}", &n_cap[1]);
+                            let raw_op = &n_cap[1];
+                            let norm_op = match raw_op {
+                                "===" => "==",
+                                "!==" => "!=",
+                                other => other,
+                            };
+                            let cmp_c = format!("cmp:{}:{}", norm_op, &n_cap[2]);
+                            if !constraints.contains(&cmp_c) && cmp_count < 4 {
+                                constraints.push(cmp_c);
+                                cmp_count += 1;
+                            }
+                            let c = format!("branch_num:{}", &n_cap[2]);
                             if !constraints.contains(&c) {
                                 constraints.push(c);
                             }
@@ -489,16 +545,14 @@ impl PhpExtractor {
                     constraints.push("non-empty-string".to_string());
                 }
 
-                // 1. Generalized string length comparisons: strlen($param) / strlen($this->param)
+                // 1. Generalized string exact-length comparisons: strlen($param) === N / !== N
                 if !scope.is_empty() {
                     if let Ok(len_re) = Regex::new(&format!(
-                        r"(?:mb_)?strlen\s*\(\s*\$(?:this->)?{}\s*\)\s*([!=]==?|[<>]=?)\s*(\d+)",
+                        r"(?:mb_)?strlen\s*\(\s*\$(?:this->)?{}\s*\)\s*(===|!==|==|!=)\s*(\d+)",
                         escaped
                     )) {
                         for l_cap in len_re.captures_iter(scope) {
-                            let op = &l_cap[1];
-                            if let Ok(n) = l_cap[2].parse::<usize>() {
-                                let target_len = if op == ">" || op == "<=" { n + 1 } else { n };
+                            if let Ok(target_len) = l_cap[2].parse::<usize>() {
                                 if target_len > 0 && target_len <= 1024 {
                                     let c = format!("length == {}", target_len);
                                     if !constraints.contains(&c) {
@@ -515,20 +569,26 @@ impl PhpExtractor {
                 let mut added = 0usize;
 
                 // 2. Regex constant & literal matching: preg_match(self::CONST, $param) or preg_match('/.../', $param)
+                let mut rx_count = 0usize;
                 if let Ok(pm_const_re) = Regex::new(&format!(
                     r"preg_match(?:_all)?\s*\(\s*(?:self::|static::|[A-Za-z0-9_\\]+::)?([A-Z0-9_]+)\s*,\s*(?:\(string\)\s*)?\$(?:this->)?{}\b",
                     escaped
                 )) {
                     for pm_cap in pm_const_re.captures_iter(scope) {
-                        if let Some(sample) = regex_consts.get(&pm_cap[1]) {
+                        if let Some((raw_pat, sample)) = regex_consts.get(&pm_cap[1]) {
                             let v = format!("valid:{}", sample);
                             let eq = format!("eq:{}", sample);
+                            let rx = format!("regex:{}", raw_pat);
                             if !constraints.contains(&v) {
                                 constraints.push(v);
                             }
                             if !constraints.contains(&eq) {
                                 constraints.push(eq);
                                 added += 1;
+                            }
+                            if rx_count < 2 && !constraints.contains(&rx) {
+                                constraints.push(rx);
+                                rx_count += 1;
                             }
                         }
                     }
@@ -541,12 +601,17 @@ impl PhpExtractor {
                         if let Some(sample) = autotest_core::sample_from_regex(&pm_cap[1]) {
                             let v = format!("valid:{}", sample);
                             let eq = format!("eq:{}", sample);
+                            let rx = format!("regex:{}", &pm_cap[1]);
                             if !constraints.contains(&v) {
                                 constraints.push(v);
                             }
                             if !constraints.contains(&eq) {
                                 constraints.push(eq);
                                 added += 1;
+                            }
+                            if rx_count < 2 && !constraints.contains(&rx) {
+                                constraints.push(rx);
+                                rx_count += 1;
                             }
                         }
                     }
@@ -783,6 +848,11 @@ impl PhpExtractor {
                     mockable: false,
                 });
             }
+            Self::detect_php_http_and_fs_side_effects(body, &mut side_effects);
+
+            let relational_constraints = Self::extract_relational_and_compound_php(body, &params);
+            let emitted_events = Self::extract_emitted_events_php(body);
+            let has_catch_block = body.contains("catch (") || body.contains("catch(");
 
             let id = if namespace.is_empty() { name.clone() } else { format!("{}\\{}", namespace, name) };
             out.push((
@@ -795,6 +865,14 @@ impl PhpExtractor {
                     return_type,
                     detected_side_effects: side_effects,
                     throws: Vec::new(),
+                    relational_constraints,
+                    sequential_mock_targets: Vec::new(),
+                    has_catch_block,
+                    emitted_events,
+                    ctor_constraints: BTreeMap::new(),
+                    reads_props: Vec::new(),
+                    writes_props: Vec::new(),
+                    mock_call_hints: Vec::new(),
                 },
             ));
         }
@@ -957,7 +1035,13 @@ impl PhpExtractor {
                 }
 
                 // Clock reads
-                if method_body.contains("new \\DateTimeImmutable()") || method_body.contains("new DateTimeImmutable()") {
+                if method_body.contains("new \\DateTimeImmutable()")
+                    || method_body.contains("new DateTimeImmutable()")
+                    || method_body.contains("new \\DateTime()")
+                    || method_body.contains("new DateTime()")
+                    || method_body.contains("time()")
+                    || method_body.contains("microtime(")
+                {
                     side_effects.push(DetectedSideEffect {
                         effect_type: "clock_read".to_string(),
                         target: "clock.now".to_string(),
@@ -986,7 +1070,7 @@ impl PhpExtractor {
                     });
                 }
 
-                // Unmockable side effects
+                // Unmockable side effects & HTTP / FS seams
                 if method_body.contains("$_ENV") || method_body.contains("$_SERVER") || method_body.contains("exec(") || method_body.contains("system(") {
                     side_effects.push(DetectedSideEffect {
                         effect_type: "unmockable_side_effect".to_string(),
@@ -994,6 +1078,15 @@ impl PhpExtractor {
                         mockable: false,
                     });
                 }
+                Self::detect_php_http_and_fs_side_effects(method_body, &mut side_effects);
+
+                let relational_constraints = Self::extract_relational_and_compound_php(method_body, &params);
+                let has_catch_block = method_body.contains("catch (") || method_body.contains("catch(");
+                let emitted_events = Self::extract_emitted_events_php(method_body);
+                let ctor_constraints = Self::extract_php_ctor_prop_constraints(method_body, &constructor_params);
+                let sequential_mock_targets = Self::detect_sequential_mocks_php(method_body, &side_effects);
+                let (reads_props, writes_props) = Self::extract_php_prop_accesses(method_body, &constructor_params);
+                let mock_call_hints = Self::extract_php_mock_call_hints(method_body, &constructor_params);
 
                 methods.push(PhpMethodMetadata {
                     name: method_name,
@@ -1003,6 +1096,14 @@ impl PhpExtractor {
                     return_type,
                     detected_side_effects: side_effects,
                     throws: Vec::new(),
+                    relational_constraints,
+                    sequential_mock_targets,
+                    has_catch_block,
+                    emitted_events,
+                    ctor_constraints,
+                    reads_props,
+                    writes_props,
+                    mock_call_hints,
                 });
             }
 
@@ -1020,6 +1121,484 @@ impl PhpExtractor {
         }
 
         Ok(classes)
+    }
+
+    fn extract_relational_and_compound_php(body: &str, params: &[ParameterDefinition]) -> Vec<String> {
+        let mut out = Vec::new();
+        if body.is_empty() || params.is_empty() {
+            return out;
+        }
+        let param_names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+
+        // Parameter-to-parameter relational comparisons: `$a < $b`, `$start >= $end`, `$a === $b`
+        let rel_re = Regex::new(r"\$([A-Za-z0-9_]+)\s*(===|!==|<=|>=|==|!=|<|>)\s*\$([A-Za-z0-9_]+)").unwrap();
+        for cap in rel_re.captures_iter(body) {
+            let lhs = &cap[1];
+            let rhs = &cap[3];
+            if lhs != rhs && param_names.contains(&lhs) && param_names.contains(&rhs) {
+                let op = match &cap[2] {
+                    "===" => "==",
+                    "!==" => "!=",
+                    other => other,
+                };
+                let c = format!("rel:{}{}{}", lhs, op, rhs);
+                if !out.contains(&c) {
+                    out.push(c);
+                    if out.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Linear arithmetic comparisons: `$a + $b > $c`, `$a + $b <= 100`, `2 * $a + $b > 10`
+        let arith_re = Regex::new(
+            r"(?:(\d+)\s*\*\s*)?\$([A-Za-z0-9_]+)\s*([+-])\s*\$([A-Za-z0-9_]+)\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+|\$[A-Za-z0-9_]+)"
+        ).unwrap();
+        for cap in arith_re.captures_iter(body) {
+            let p1 = &cap[2];
+            let p2 = &cap[4];
+            let rhs_raw = &cap[6];
+            if !param_names.contains(&p1) || !param_names.contains(&p2) {
+                continue;
+            }
+            let rhs_clean = if let Some(rvar) = rhs_raw.strip_prefix('$') {
+                if !param_names.contains(&rvar) {
+                    continue;
+                }
+                rvar
+            } else {
+                rhs_raw
+            };
+            let op = match &cap[5] {
+                "===" => "==",
+                "!==" => "!=",
+                other => other,
+            };
+            let k_prefix = cap.get(1).map(|m| format!("{}*", m.as_str())).unwrap_or_default();
+            let c = format!("arith:{}{}{} {}{} {}", k_prefix, p1, &cap[3], p2, op, rhs_clean)
+                .replace(&format!("{} {}", &cap[3], p2), &format!(" {} {}", &cap[3], p2));
+            let clean_c = format!("arith:{}{} {} {} {} {}", k_prefix, p1, &cap[3], p2, op, rhs_clean);
+            let _ = c;
+            if !out.contains(&clean_c) {
+                out.push(clean_c);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+
+        // Compound `if (...)` predicates (2..=4 clauses, supporting nested parens and mixed `&&`/`||`)
+        let if_hdr_re = Regex::new(r"\bif\s*\(").unwrap();
+        let pred_re = Regex::new(
+            r#"^(!?)\$([A-Za-z0-9_]+)(?:\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?|['"][^'"]+['"]|true|false))?$"#
+        ).unwrap();
+        let mut compound_count = 0usize;
+        for m in if_hdr_re.find_iter(body) {
+            if compound_count >= 3 {
+                break;
+            }
+            let Some((raw_cond, _)) = Self::extract_balanced_parens_slice(body, m.end() - 1) else {
+                continue;
+            };
+            if raw_cond.len() > 300 || (!raw_cond.contains("&&") && !raw_cond.contains("||")) {
+                continue;
+            }
+            if let Some(norm) = Self::normalize_compound_php(raw_cond, &param_names, &pred_re) {
+                let c = format!("compound:{}", norm);
+                if !out.contains(&c) {
+                    out.push(c);
+                    compound_count += 1;
+                }
+            }
+        }
+
+        out
+    }
+
+    fn normalize_compound_php(cond: &str, param_names: &[&str], pred_re: &Regex) -> Option<String> {
+        let mut norm = String::new();
+        let mut i = 0usize;
+        let bytes = cond.as_bytes();
+        let mut clause_count = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if cond[i..].starts_with("&&") {
+                norm.push_str("&&");
+                i += 2;
+                continue;
+            }
+            if cond[i..].starts_with("||") {
+                norm.push_str("||");
+                i += 2;
+                continue;
+            }
+            if b == b'(' || b == b')' {
+                norm.push(b as char);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if !in_dq && c == b'\'' {
+                    in_sq = !in_sq;
+                } else if !in_sq && c == b'"' {
+                    in_dq = !in_dq;
+                } else if !in_sq && !in_dq && (c == b'(' || c == b')' || cond[i..].starts_with("&&") || cond[i..].starts_with("||")) {
+                    break;
+                }
+                i += 1;
+            }
+            let raw_atom = cond[start..i].trim();
+            if raw_atom.is_empty() {
+                return None;
+            }
+            let p_cap = pred_re.captures(raw_atom)?;
+            let neg = &p_cap[1];
+            let pname = &p_cap[2];
+            if !param_names.contains(&pname) {
+                return None;
+            }
+            clause_count += 1;
+            if clause_count > 4 {
+                return None;
+            }
+            if let (Some(op_m), Some(val_m)) = (p_cap.get(3), p_cap.get(4)) {
+                let op = match op_m.as_str() {
+                    "===" => "==",
+                    "!==" => "!=",
+                    o => o,
+                };
+                norm.push_str(&format!("{} {} {}", pname, op, val_m.as_str()));
+            } else {
+                norm.push_str(&format!("{}{}", neg, pname));
+            }
+        }
+        if clause_count >= 2 { Some(norm) } else { None }
+    }
+
+    fn detect_php_http_and_fs_side_effects(body: &str, side_effects: &mut Vec<DetectedSideEffect>) {
+        let is_http = body.contains("curl_exec(")
+            || body.contains("curl_init(")
+            || body.contains("->sendRequest(")
+            || body.contains("file_get_contents('http")
+            || body.contains("file_get_contents(\"http");
+        if is_http && !side_effects.iter().any(|e| e.effect_type == "http_call") {
+            side_effects.push(DetectedSideEffect {
+                effect_type: "http_call".to_string(),
+                target: "http.request".to_string(),
+                mockable: true,
+            });
+        }
+
+        let fs_lit_re = Regex::new(
+            r#"(?:file_get_contents|fopen|readfile|new\s+\\?SplFileObject)\s*\(\s*['"]([^'"]+)['"]"#
+        ).unwrap();
+        if let Some(cap) = fs_lit_re.captures(body) {
+            let p = &cap[1];
+            if !p.starts_with("http://") && !p.starts_with("https://") {
+                side_effects.push(DetectedSideEffect {
+                    effect_type: "fs_read".to_string(),
+                    target: format!("fs.read:{}", p),
+                    mockable: true,
+                });
+                return;
+            }
+        }
+        let has_fs = (body.contains("file_get_contents(")
+            && !body.contains("file_get_contents('http")
+            && !body.contains("file_get_contents(\"http"))
+            || body.contains("fopen(")
+            || body.contains("fread(")
+            || body.contains("readfile(")
+            || body.contains("SplFileObject");
+        if has_fs && !side_effects.iter().any(|e| e.effect_type == "fs_read") {
+            side_effects.push(DetectedSideEffect {
+                effect_type: "fs_read".to_string(),
+                target: "fs.read".to_string(),
+                mockable: true,
+            });
+        }
+    }
+
+    fn extract_php_mock_call_hints(body: &str, ctor_params: &[ParameterDefinition]) -> Vec<MockCallHint> {
+        let mut hints = Vec::new();
+        if body.is_empty() || ctor_params.is_empty() {
+            return hints;
+        }
+        for cp in ctor_params {
+            let pat = format!(r"\$this->{}\->([A-Za-z0-9_]+)\s*\(", regex::escape(&cp.name));
+            let Ok(re) = Regex::new(&pat) else {
+                continue;
+            };
+            for cap in re.captures_iter(body) {
+                let m = cap.get(0).unwrap();
+                let dep_method = &cap[1];
+                let Some((args_str, after_close)) = Self::extract_balanced_parens_slice(body, m.end() - 1) else {
+                    continue;
+                };
+                let args = Self::split_top_level_commas(args_str);
+                let mut literal_args = Vec::new();
+                let mut all_literal = !args.is_empty();
+                let mut mutate_arg_index: Option<usize> = None;
+                let mut mutate_prop: Option<String> = None;
+
+                for (idx, raw_arg) in args.iter().enumerate() {
+                    let a = raw_arg.trim();
+                    if (a.starts_with('\'') && a.ends_with('\'') && a.len() >= 2)
+                        || (a.starts_with('"') && a.ends_with('"') && a.len() >= 2)
+                    {
+                        literal_args.push(serde_json::json!(&a[1..a.len() - 1]));
+                    } else if let Ok(n) = a.parse::<i64>() {
+                        literal_args.push(serde_json::json!(n));
+                    } else if a == "true" || a == "false" {
+                        literal_args.push(serde_json::json!(a == "true"));
+                    } else {
+                        all_literal = false;
+                        if let Some(var_name) = a.strip_prefix('$') {
+                            let is_local_obj = body[..m.start()].contains(&format!("${} = []", var_name))
+                                || body[..m.start()].contains(&format!("${} = new ", var_name));
+                            if is_local_obj {
+                                if let Ok(prop_re) = Regex::new(&format!(
+                                    r"\${}(?:->([A-Za-z_][A-Za-z0-9_]*)|\[['\x22]([A-Za-z_][A-Za-z0-9_]*)['\x22]\])",
+                                    regex::escape(var_name)
+                                )) {
+                                    if let Some(p_cap) = prop_re.captures(&body[after_close..]) {
+                                        if let Some(pm) = p_cap.get(1).or_else(|| p_cap.get(2)) {
+                                            mutate_arg_index = Some(idx);
+                                            mutate_prop = Some(pm.as_str().to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let unconditional = Self::php_brace_depth_at(body, m.start()) == 0;
+                hints.push(MockCallHint {
+                    target: format!("{}.{}", cp.name, dep_method),
+                    literal_args: if all_literal { literal_args } else { Vec::new() },
+                    unconditional,
+                    mutate_arg_index,
+                    mutate_prop,
+                });
+                if hints.len() >= 12 {
+                    return hints;
+                }
+            }
+        }
+        hints
+    }
+
+    fn php_brace_depth_at(s: &str, offset: usize) -> usize {
+        let mut depth = 0usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut esc = false;
+        for (i, ch) in s.char_indices() {
+            if i >= offset {
+                break;
+            }
+            if esc {
+                esc = false;
+                continue;
+            }
+            if (in_sq || in_dq) && ch == '\\' {
+                esc = true;
+                continue;
+            }
+            if !in_dq && ch == '\'' {
+                in_sq = !in_sq;
+            } else if !in_sq && ch == '"' {
+                in_dq = !in_dq;
+            } else if !in_sq && !in_dq {
+                if ch == '{' {
+                    depth += 1;
+                } else if ch == '}' {
+                    depth = depth.saturating_sub(1);
+                }
+            }
+        }
+        depth
+    }
+
+    fn extract_emitted_events_php(body: &str) -> Vec<String> {
+        let mut events = Vec::new();
+        if body.is_empty() {
+            return events;
+        }
+        let cls_re = Regex::new(r"->dispatch\(\s*new\s+([A-Za-z0-9_\\]+)").unwrap();
+        for cap in cls_re.captures_iter(body) {
+            let short = cap[1].rsplit('\\').next().unwrap_or(&cap[1]).to_string();
+            if !events.contains(&short) {
+                events.push(short);
+                if events.len() >= 4 {
+                    return events;
+                }
+            }
+        }
+        let str_re = Regex::new(r#"->(?:dispatch|emit|trigger)\(\s*['"]([A-Za-z0-9_.:-]+)['"]"#).unwrap();
+        for cap in str_re.captures_iter(body) {
+            let ev = cap[1].to_string();
+            if !events.contains(&ev) {
+                events.push(ev);
+                if events.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    fn extract_php_ctor_prop_constraints(
+        body: &str,
+        ctor_params: &[ParameterDefinition],
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        if body.is_empty() {
+            return out;
+        }
+        for p in ctor_params {
+            let escaped = regex::escape(&p.name);
+            let mut cs = Vec::new();
+            if let Ok(eq_re) = Regex::new(&format!(
+                r"\$this->{}\s*(?:===?|!==?)\s*['\x22]([A-Za-z0-9_./:-]{{1,32}})['\x22]",
+                escaped
+            )) {
+                for cap in eq_re.captures_iter(body).take(4) {
+                    let c = format!("eq:{}", &cap[1]);
+                    if !cs.contains(&c) {
+                        cs.push(c);
+                    }
+                }
+            }
+            if let Ok(num_re) = Regex::new(&format!(
+                r"\$this->{}\b\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?)",
+                escaped
+            )) {
+                for cap in num_re.captures_iter(body).take(4) {
+                    let op = match &cap[1] {
+                        "===" => "==",
+                        "!==" => "!=",
+                        o => o,
+                    };
+                    let c = format!("cmp:{}:{}", op, &cap[2]);
+                    if !cs.contains(&c) {
+                        cs.push(c);
+                    }
+                    let b = format!("branch_num:{}", &cap[2]);
+                    if !cs.contains(&b) {
+                        cs.push(b);
+                    }
+                }
+            }
+            if !cs.is_empty() {
+                out.insert(p.name.clone(), cs);
+            }
+        }
+        out
+    }
+
+    fn detect_sequential_mocks_php(body: &str, effects: &[DetectedSideEffect]) -> Vec<String> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for eff in effects {
+            if eff.mockable && (eff.effect_type == "interface_call" || eff.effect_type == "service_call") {
+                *counts.entry(eff.target.clone()).or_insert(0) += 1;
+            }
+        }
+        let has_loop = body.contains("foreach (")
+            || body.contains("foreach(")
+            || body.contains("for (")
+            || body.contains("while (");
+        let mut seq = Vec::new();
+        for (target, count) in counts {
+            if count >= 2 || has_loop {
+                seq.push(target);
+                if seq.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        seq
+    }
+
+    fn extract_php_prop_accesses(
+        body: &str,
+        ctor_params: &[ParameterDefinition],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        if body.is_empty() {
+            return (reads, writes);
+        }
+
+        let mut excluded: Vec<String> = Vec::new();
+        for cp in ctor_params {
+            let clean = cp.param_type.trim().trim_start_matches('?').to_lowercase();
+            let is_scalar_or_col = clean.is_empty()
+                || matches!(
+                    clean.as_str(),
+                    "int" | "integer" | "float" | "double" | "string" | "bool" | "boolean" | "array" | "iterable" | "mixed" | "callable"
+                )
+                || clean.ends_with("[]")
+                || clean.starts_with("array<")
+                || clean.starts_with("list<");
+            if !is_scalar_or_col {
+                excluded.push(cp.name.clone());
+            }
+        }
+        let dep_call_re = Regex::new(r"\$this->([A-Za-z_][A-Za-z0-9_]*)->[A-Za-z0-9_]+\s*\(").unwrap();
+        for cap in dep_call_re.captures_iter(body) {
+            let p = cap[1].to_string();
+            if !excluded.contains(&p) {
+                excluded.push(p);
+            }
+        }
+
+        let write_re = Regex::new(
+            r"\$this->([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)?(?:=[^=]|\.=|\+=|-=|\+\+|--)"
+        ).unwrap();
+        for cap in write_re.captures_iter(body) {
+            let prop = cap[1].to_string();
+            if !excluded.contains(&prop) && !writes.contains(&prop) {
+                writes.push(prop);
+                if writes.len() >= 8 {
+                    break;
+                }
+            }
+        }
+
+        let assign_lhs_re = Regex::new(r"^\s*(?:\[[^\]]*\]\s*)?(?:=[^=]|\.=|\+=|-=|\+\+|--)").unwrap();
+        let read_re = Regex::new(r"\$this->([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        for cap in read_re.captures_iter(body) {
+            let prop = cap[1].to_string();
+            if excluded.contains(&prop) {
+                continue;
+            }
+            let rest = &body[cap.get(0).unwrap().end()..];
+            if rest.trim_start().starts_with('(') {
+                continue;
+            }
+            if assign_lhs_re.is_match(rest) {
+                continue;
+            }
+            if !reads.contains(&prop) {
+                reads.push(prop);
+                if reads.len() >= 8 {
+                    break;
+                }
+            }
+        }
+
+        (reads, writes)
     }
 }
 
@@ -1156,5 +1735,112 @@ final class Urn
         assert_eq!(of_fn.signature.parameters.len(), 3);
         assert!(of_fn.signature.parameters[1].constraints.contains(&"lookup_key:currencyData".to_string()));
         assert!(of_fn.signature.static_factories.iter().any(|f| f.name == "of"));
+    }
+
+    #[test]
+    fn test_php_relational_compound_loop_events_and_sequential_mocks() {
+        let code = r#"<?php
+namespace Billing;
+
+class RangeProcessor
+{
+    public function __construct(private RateClient $client, private string $mode = 'fast') {}
+
+    public function evaluate(int $start, int $end, array $items): int
+    {
+        if ($start > 0 && $end > 0) {
+            if ($start >= $end) {
+                throw new \InvalidArgumentException('bad range');
+            }
+        }
+        $sum = 0;
+        try {
+            foreach ($items as $item) {
+                $sum += $this->client->fetch($item);
+            }
+            $this->dispatcher->dispatch(new RangeEvaluated());
+        } catch (\Throwable $e) {
+            return 0;
+        }
+        if ($this->mode === 'strict') {
+            return $sum + 1;
+        }
+        return $sum;
+    }
+}
+"#;
+        let doc = PhpExtractor::extract_source("src/RangeProcessor.php", code).unwrap();
+        let t = &doc.targets[0];
+        assert!(t.has_catch_block);
+        assert!(t.emitted_events.contains(&"RangeEvaluated".to_string()));
+        assert!(t.sequential_mock_targets.contains(&"client.fetch".to_string()));
+        assert!(t.relational_constraints.contains(&"rel:start>=end".to_string()));
+        assert!(t.relational_constraints.contains(&"compound:start > 0&&end > 0".to_string()));
+        assert!(t.signature.parameters[0].constraints.contains(&"cmp:>:0".to_string()));
+        assert!(t.signature.parameters[2].constraints.contains(&"loop_iter".to_string()));
+        assert!(t.signature.constructor_args[1].constraints.contains(&"eq:strict".to_string()));
+    }
+
+    #[test]
+    fn test_php_reads_and_writes_props_excludes_deps() {
+        let code = r#"<?php
+class Channel {
+    private bool $connected = false;
+    public function __construct(private TransportClient $client) {}
+    public function open(): void {
+        $this->connected = true;
+        $this->client->connect();
+    }
+    public function send(string $msg): bool {
+        if (!$this->connected) {
+            return false;
+        }
+        return $this->client->write($msg);
+    }
+}
+"#;
+        let doc = PhpExtractor::extract_source("src/Channel.php", code).unwrap();
+        let open_t = doc.targets.iter().find(|t| t.id == "Channel::open").unwrap();
+        assert!(open_t.writes_props.contains(&"connected".to_string()));
+        assert!(!open_t.writes_props.contains(&"client".to_string()));
+
+        let send_t = doc.targets.iter().find(|t| t.id == "Channel::send").unwrap();
+        assert!(send_t.reads_props.contains(&"connected".to_string()));
+        assert!(!send_t.reads_props.contains(&"client".to_string()));
+    }
+
+    #[test]
+    fn test_php_nested_compound_arith_seams_and_mock_hints() {
+        let code = r#"<?php
+class OrderProcessor {
+    public function __construct(private RepoInterface $repo, private LoggerInterface $logger) {}
+
+    public function handle(int $a, int $b, int $c): bool {
+        if (($a > 0 && $b > 0) || $c > 10) {
+            $first = $this->repo->find('A');
+            $second = $this->repo->find('B');
+        }
+        if ($a + $b > $c) {
+            $cfg = file_get_contents('app.conf');
+            $raw = curl_exec($ch);
+        }
+        $buf = [];
+        $this->repo->fill($buf);
+        $ok = $buf['loaded'];
+        $this->logger->log('done');
+        return true;
+    }
+}
+"#;
+        let doc = PhpExtractor::extract_source("src/OrderProcessor.php", code).unwrap();
+        let t = &doc.targets[0];
+        assert!(t.relational_constraints.iter().any(|c| c.starts_with("compound:(a > 0&&b > 0)||c > 10")));
+        assert!(t.relational_constraints.iter().any(|c| c.starts_with("arith:") && c.contains("a + b > c")));
+        assert!(t.detected_side_effects.iter().any(|e| e.effect_type == "fs_read" && e.target == "fs.read:app.conf"));
+        assert!(t.detected_side_effects.iter().any(|e| e.effect_type == "http_call"));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.find" && h.literal_args == vec![serde_json::json!("A")]));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.find" && h.literal_args == vec![serde_json::json!("B")]));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "logger.log" && h.unconditional));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.fill" && h.mutate_arg_index == Some(0) && h.mutate_prop.as_deref() == Some("loaded")));
     }
 }

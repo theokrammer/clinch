@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use autotest_core::{
-    DetectedSideEffect, FactorySignature, ParameterDefinition, ScenarioDocument,
+    DetectedSideEffect, FactorySignature, MockCallHint, ParameterDefinition, ScenarioDocument,
     SignatureDefinition, SourceMetadata, TargetDefinition, TargetKind,
 };
 use thiserror::Error;
@@ -40,6 +40,14 @@ pub struct TsMethodMetadata {
     pub detected_side_effects: Vec<DetectedSideEffect>,
     pub metadata_keys: Vec<String>,
     pub throws: Vec<String>,
+    pub relational_constraints: Vec<String>,
+    pub sequential_mock_targets: Vec<String>,
+    pub has_catch_block: bool,
+    pub emitted_events: Vec<String>,
+    pub ctor_constraints: BTreeMap<String, Vec<String>>,
+    pub reads_props: Vec<String>,
+    pub writes_props: Vec<String>,
+    pub mock_call_hints: Vec<MockCallHint>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +60,11 @@ pub struct TsFunctionMetadata {
     pub detected_side_effects: Vec<DetectedSideEffect>,
     pub metadata_keys: Vec<String>,
     pub throws: Vec<String>,
+    pub relational_constraints: Vec<String>,
+    pub sequential_mock_targets: Vec<String>,
+    pub has_catch_block: bool,
+    pub emitted_events: Vec<String>,
+    pub mock_call_hints: Vec<MockCallHint>,
 }
 
 pub struct TsPrecheckExtractor;
@@ -94,11 +107,22 @@ impl TsPrecheckExtractor {
                     }
                 }
 
+                let mut ctor_args_for_target = class.constructor_params.clone();
+                for ctor_p in &mut ctor_args_for_target {
+                    if let Some(extra) = method.ctor_constraints.get(&ctor_p.name) {
+                        for c in extra {
+                            if !ctor_p.constraints.contains(c) {
+                                ctor_p.constraints.push(c.clone());
+                            }
+                        }
+                    }
+                }
+
                 targets.push(TargetDefinition {
                     id: target_id,
                     kind,
                     signature: SignatureDefinition {
-                        constructor_args: class.constructor_params.clone(),
+                        constructor_args: ctor_args_for_target,
                         parameters: method.parameters.clone(),
                         return_type: method.return_type.clone(),
                         static_factories: class.static_factories.clone(),
@@ -107,6 +131,13 @@ impl TsPrecheckExtractor {
                     },
                     detected_side_effects: method.detected_side_effects.clone(),
                     metadata_keys: method.metadata_keys.clone(),
+                    relational_constraints: method.relational_constraints.clone(),
+                    sequential_mock_targets: method.sequential_mock_targets.clone(),
+                    has_catch_block: method.has_catch_block,
+                    emitted_events: method.emitted_events.clone(),
+                    reads_props: method.reads_props.clone(),
+                    writes_props: method.writes_props.clone(),
+                    mock_call_hints: method.mock_call_hints.clone(),
                     scenarios: Vec::new(),
                 });
             }
@@ -131,6 +162,13 @@ impl TsPrecheckExtractor {
                 },
                 detected_side_effects: func.detected_side_effects.clone(),
                 metadata_keys: func.metadata_keys.clone(),
+                relational_constraints: func.relational_constraints.clone(),
+                sequential_mock_targets: func.sequential_mock_targets.clone(),
+                has_catch_block: func.has_catch_block,
+                emitted_events: func.emitted_events.clone(),
+                reads_props: Vec::new(),
+                writes_props: Vec::new(),
+                mock_call_hints: func.mock_call_hints.clone(),
                 scenarios: Vec::new(),
             });
         }
@@ -456,6 +494,13 @@ impl TsPrecheckExtractor {
                 }
                 let throws = Self::detect_throws(&method_body);
                 let metadata_keys = Self::extract_metadata_keys(&method_body);
+                let relational_constraints = Self::extract_relational_and_compound_ts(&method_body, &parameters);
+                let has_catch_block = method_body.contains("catch (") || method_body.contains("catch(") || method_body.contains("catch {");
+                let emitted_events = Self::extract_emitted_events_ts(&method_body);
+                let ctor_constraints = Self::extract_ts_ctor_prop_constraints(&method_body, &constructor_params);
+                let sequential_mock_targets = Self::detect_sequential_mocks_ts(&method_body, &detected_side_effects);
+                let (reads_props, writes_props) = Self::extract_ts_prop_accesses(&method_body, &constructor_params);
+                let mock_call_hints = Self::extract_ts_mock_call_hints(&method_body, &constructor_params);
 
                 let meta = TsMethodMetadata {
                     name: method_name.clone(),
@@ -467,6 +512,14 @@ impl TsPrecheckExtractor {
                     detected_side_effects,
                     metadata_keys,
                     throws,
+                    relational_constraints,
+                    sequential_mock_targets,
+                    has_catch_block,
+                    emitted_events,
+                    ctor_constraints,
+                    reads_props,
+                    writes_props,
+                    mock_call_hints,
                 };
                 if let Some(existing) = methods.iter_mut().find(|m| m.name == method_name && m.is_static == is_static) {
                     *existing = meta;
@@ -526,6 +579,10 @@ impl TsPrecheckExtractor {
             }
             let throws = Self::detect_throws(&fn_body);
             let metadata_keys = Self::extract_metadata_keys(&fn_body);
+            let relational_constraints = Self::extract_relational_and_compound_ts(&fn_body, &parameters);
+            let has_catch_block = fn_body.contains("catch (") || fn_body.contains("catch(") || fn_body.contains("catch {");
+            let emitted_events = Self::extract_emitted_events_ts(&fn_body);
+            let sequential_mock_targets = Self::detect_sequential_mocks_ts(&fn_body, &detected_side_effects);
 
             let meta = TsFunctionMetadata {
                 name: fn_name.clone(),
@@ -536,6 +593,11 @@ impl TsPrecheckExtractor {
                 detected_side_effects,
                 metadata_keys,
                 throws,
+                relational_constraints,
+                sequential_mock_targets,
+                has_catch_block,
+                emitted_events,
+                mock_call_hints: Vec::new(),
             };
             if let Some(existing) = functions.iter_mut().find(|f| f.name == fn_name) {
                 *existing = meta;
@@ -582,6 +644,10 @@ impl TsPrecheckExtractor {
             }
             let throws = Self::detect_throws(&fn_body);
             let metadata_keys = Self::extract_metadata_keys(&fn_body);
+            let relational_constraints = Self::extract_relational_and_compound_ts(&fn_body, &parameters);
+            let has_catch_block = fn_body.contains("catch (") || fn_body.contains("catch(") || fn_body.contains("catch {");
+            let emitted_events = Self::extract_emitted_events_ts(&fn_body);
+            let sequential_mock_targets = Self::detect_sequential_mocks_ts(&fn_body, &detected_side_effects);
 
             functions.push(TsFunctionMetadata {
                 name: fn_name,
@@ -592,6 +658,11 @@ impl TsPrecheckExtractor {
                 detected_side_effects,
                 metadata_keys,
                 throws,
+                relational_constraints,
+                sequential_mock_targets,
+                has_catch_block,
+                emitted_events,
+                mock_call_hints: Vec::new(),
             });
         }
 
@@ -805,7 +876,7 @@ impl TsPrecheckExtractor {
         parameters
     }
 
-    fn harvest_ts_regex_consts(source: &str) -> BTreeMap<String, String> {
+    fn harvest_ts_regex_consts(source: &str) -> BTreeMap<String, (String, String)> {
         let mut map = BTreeMap::new();
         let rx_re = Regex::new(
             r#"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z0-9_]+)\s*=\s*(?:/([^/\n\\]+(?:\\.[^/\n\\]*)*)/[gimsuy]*|(?:new\s+)?RegExp\(\s*['"`]([^'"`\n]+)['"`]\s*\))"#
@@ -821,7 +892,7 @@ impl TsPrecheckExtractor {
                 raw_pat.to_string()
             };
             if let Some(sample) = autotest_core::sample_from_regex(&cleaned_pat) {
-                map.insert(name, sample);
+                map.insert(name, (format!("/{}/", cleaned_pat), sample));
             }
         }
         map
@@ -835,7 +906,7 @@ impl TsPrecheckExtractor {
     fn extract_branch_constraints_with_regex(
         body: &str,
         params: &mut [ParameterDefinition],
-        regex_consts: &BTreeMap<String, String>,
+        regex_consts: &BTreeMap<String, (String, String)>,
     ) {
         let builtin_props = [
             "length", "map", "filter", "forEach", "push", "pop", "slice", "splice",
@@ -855,12 +926,47 @@ impl TsPrecheckExtractor {
             let escaped = regex::escape(&param.name);
             let mut added = 0usize;
 
-            // 1. Generalized string/array length comparison: `param.length === N` / `param.length !== N`
-            if let Ok(len_re) = Regex::new(&format!(r"\b{}\.length\s*([!=]==?|[<>]=?)\s*(\d+)", escaped)) {
+            // Loop iteration tagging
+            if let Ok(loop_re) = Regex::new(&format!(
+                r"for\s*\([^)]*\bof\s+{}\b|\b{}\.(?:forEach|map|filter|reduce)\s*\(|<\s*{}\.length\b",
+                escaped, escaped, escaped
+            )) {
+                if loop_re.is_match(body) && !param.constraints.contains(&"loop_iter".to_string()) {
+                    param.constraints.push("loop_iter".to_string());
+                }
+            }
+
+            // Generalized numeric comparison extraction: `param < N`, `param >= N`, etc.
+            let pt_l = param.param_type.to_lowercase();
+            if pt_l.contains("number") || pt_l == "any" || pt_l == "unknown" {
+                if let Ok(num_re) = Regex::new(&format!(
+                    r"\b{}\b\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?)",
+                    escaped
+                )) {
+                    let mut cmp_count = 0usize;
+                    for n_cap in num_re.captures_iter(body).take(4) {
+                        let norm_op = match &n_cap[1] {
+                            "===" => "==",
+                            "!==" => "!=",
+                            o => o,
+                        };
+                        let cmp_c = format!("cmp:{}:{}", norm_op, &n_cap[2]);
+                        if !param.constraints.contains(&cmp_c) && cmp_count < 4 {
+                            param.constraints.push(cmp_c);
+                            cmp_count += 1;
+                        }
+                        let bn = format!("branch_num:{}", &n_cap[2]);
+                        if !param.constraints.contains(&bn) {
+                            param.constraints.push(bn);
+                        }
+                    }
+                }
+            }
+
+            // 1. Generalized string/array exact-length comparison: `param.length === N` / `param.length !== N`
+            if let Ok(len_re) = Regex::new(&format!(r"\b{}\.length\s*(===|!==|==|!=)\s*(\d+)", escaped)) {
                 for l_cap in len_re.captures_iter(body) {
-                    let op = &l_cap[1];
-                    if let Ok(n) = l_cap[2].parse::<usize>() {
-                        let target_len = if op == ">" || op == "<=" { n + 1 } else { n };
+                    if let Ok(target_len) = l_cap[2].parse::<usize>() {
                         if target_len > 0 && target_len <= 1024 {
                             let c = format!("length == {}", target_len);
                             if !param.constraints.contains(&c) {
@@ -872,21 +978,27 @@ impl TsPrecheckExtractor {
             }
 
             // 2. Regex constant & inline literal matching: `rx.exec(param)`, `rx.test(param)`, `param.match(rx)`
+            let mut rx_count = 0usize;
             if let Ok(rx_call_re) = Regex::new(&format!(
                 r"\b([A-Za-z0-9_]+)\.(?:exec|test)\s*\(\s*{}\b|\b{}\.match\s*\(\s*([A-Za-z0-9_]+)\s*\)",
                 escaped, escaped
             )) {
                 for r_cap in rx_call_re.captures_iter(body) {
                     if let Some(rx_name) = r_cap.get(1).or_else(|| r_cap.get(2)) {
-                        if let Some(sample) = regex_consts.get(rx_name.as_str()) {
+                        if let Some((raw_pat, sample)) = regex_consts.get(rx_name.as_str()) {
                             let v = format!("valid:{}", sample);
                             let eq = format!("eq:{}", sample);
+                            let rx = format!("regex:{}", raw_pat);
                             if !param.constraints.contains(&v) {
                                 param.constraints.push(v);
                             }
                             if !param.constraints.contains(&eq) {
                                 param.constraints.push(eq);
                                 added += 1;
+                            }
+                            if rx_count < 2 && !param.constraints.contains(&rx) {
+                                param.constraints.push(rx);
+                                rx_count += 1;
                             }
                         }
                     }
@@ -901,6 +1013,7 @@ impl TsPrecheckExtractor {
                         if let Some(sample) = autotest_core::sample_from_regex(pat.as_str()) {
                             let v = format!("valid:{}", sample);
                             let eq = format!("eq:{}", sample);
+                            let rx = format!("regex:/{}/", pat.as_str());
                             if !param.constraints.contains(&v) {
                                 param.constraints.push(v);
                             }
@@ -908,25 +1021,34 @@ impl TsPrecheckExtractor {
                                 param.constraints.push(eq);
                                 added += 1;
                             }
+                            if rx_count < 2 && !param.constraints.contains(&rx) {
+                                param.constraints.push(rx);
+                                rx_count += 1;
+                            }
                         }
                     }
                 }
             }
             // Parser table helpers like `parse(param, [isoYmdRegex, ...])`
             if !regex_consts.is_empty() && body.contains(&format!("parse({},", param.name)) {
-                for (rx_name, sample) in regex_consts {
+                for (rx_name, (raw_pat, sample)) in regex_consts {
                     if body.contains(rx_name) || added == 0 {
                         let v = format!("valid:{}", sample);
                         let eq = format!("eq:{}", sample);
+                        let rx = format!("regex:{}", raw_pat);
                         if !param.constraints.contains(&v) {
                             param.constraints.push(v);
                         }
                         if !param.constraints.contains(&eq) {
                             param.constraints.push(eq);
                             added += 1;
-                            if added >= 2 {
-                                break;
-                            }
+                        }
+                        if rx_count < 2 && !param.constraints.contains(&rx) {
+                            param.constraints.push(rx);
+                            rx_count += 1;
+                        }
+                        if added >= 2 {
+                            break;
                         }
                     }
                 }
@@ -1117,7 +1239,7 @@ impl TsPrecheckExtractor {
             });
         }
 
-        // 3c. Non-deterministic RNG / UUID / clock calls
+        // 3c. Non-deterministic RNG / UUID vs clock_read / HTTP calls
         if body.contains("Math.random(")
             || body.contains("getRandomValues(")
             || body.contains("randomFillSync(")
@@ -1125,16 +1247,53 @@ impl TsPrecheckExtractor {
             || body.contains("randomUUID(")
             || body.contains("randomStringGenerator(")
             || body.contains("createContextId(")
+            || body.contains("ContextIdFactory.create(")
+            || body.contains("ContextIdFactory.getByRequest(")
             || body.contains("fillRandom(")
             || body.contains("getRandom(")
-            || body.contains("Date.now(")
-            || body.contains("new Date(")
-            || body.contains("toLocaleString(")
             || body.contains("uuid(")
         {
             effects.push(DetectedSideEffect {
                 effect_type: "rng".to_string(),
                 target: "random".to_string(),
+                mockable: true,
+            });
+        }
+        if body.contains("Date.now(")
+            || body.contains("new Date(")
+            || body.contains("toLocaleString(")
+        {
+            effects.push(DetectedSideEffect {
+                effect_type: "clock_read".to_string(),
+                target: "clock.now".to_string(),
+                mockable: true,
+            });
+        }
+        if body.contains("fetch(") {
+            effects.push(DetectedSideEffect {
+                effect_type: "http_call".to_string(),
+                target: "fetch".to_string(),
+                mockable: true,
+            });
+        }
+        let fs_lit_re = Regex::new(
+            r#"(?:fs\.readFileSync|readFileSync|fs\.promises\.readFile|fs\.readFile|fs\.existsSync)\s*\(\s*['"]([^'"]+)['"]"#
+        ).unwrap();
+        if let Some(cap) = fs_lit_re.captures(body) {
+            effects.push(DetectedSideEffect {
+                effect_type: "fs_read".to_string(),
+                target: format!("fs.read:{}", &cap[1]),
+                mockable: true,
+            });
+        } else if body.contains("fs.readFileSync(")
+            || body.contains("readFileSync(")
+            || body.contains("fs.promises.readFile(")
+            || body.contains("fs.readFile(")
+            || body.contains("fs.existsSync(")
+        {
+            effects.push(DetectedSideEffect {
+                effect_type: "fs_read".to_string(),
+                target: "fs.read".to_string(),
                 mockable: true,
             });
         }
@@ -1430,6 +1589,400 @@ impl TsPrecheckExtractor {
 
         result
     }
+
+    fn extract_relational_and_compound_ts(body: &str, params: &[ParameterDefinition]) -> Vec<String> {
+        let mut out = Vec::new();
+        if body.is_empty() || params.is_empty() {
+            return out;
+        }
+        let param_names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+
+        // Parameter-to-parameter relational comparisons
+        let rel_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(===|!==|<=|>=|==|!=|<|>)\s*([A-Za-z_][A-Za-z0-9_]*)\b").unwrap();
+        for cap in rel_re.captures_iter(body) {
+            let lhs = &cap[1];
+            let rhs = &cap[3];
+            if lhs != rhs && param_names.contains(&lhs) && param_names.contains(&rhs) {
+                let op = match &cap[2] {
+                    "===" => "==",
+                    "!==" => "!=",
+                    other => other,
+                };
+                let c = format!("rel:{}{}{}", lhs, op, rhs);
+                if !out.contains(&c) {
+                    out.push(c);
+                    if out.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Linear arithmetic comparisons: `a + b > c`, `a + b <= 10`, `2 * a + b > c`
+        let arith_re = Regex::new(
+            r"\b(?:(\d+)\s*\*\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*([+-])\s*([A-Za-z_][A-Za-z0-9_]*)\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+|[A-Za-z_][A-Za-z0-9_]*)\b"
+        ).unwrap();
+        for cap in arith_re.captures_iter(body) {
+            let p1 = &cap[2];
+            let p2 = &cap[4];
+            let rhs = &cap[6];
+            if !param_names.contains(&p1) || !param_names.contains(&p2) {
+                continue;
+            }
+            if rhs.parse::<i64>().is_err() && !param_names.contains(&rhs) {
+                continue;
+            }
+            let op = match &cap[5] {
+                "===" => "==",
+                "!==" => "!=",
+                other => other,
+            };
+            let k_prefix = cap.get(1).map(|m| format!("{}*", m.as_str())).unwrap_or_default();
+            let c = format!("arith:{}{} {} {} {} {}", k_prefix, p1, &cap[3], p2, op, rhs);
+            if !out.contains(&c) {
+                out.push(c);
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+
+        // Compound `if (...)` conditions (2..=4 clauses, nested parens, mixed `&&` / `||`)
+        let if_hdr_re = Regex::new(r"\bif\s*\(").unwrap();
+        let pred_re = Regex::new(
+            r#"^(!?[A-Za-z_][A-Za-z0-9_]*)(?:\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?|['"][^'"]+['"]|true|false))?$"#
+        ).unwrap();
+        let mut compound_count = 0usize;
+        for m in if_hdr_re.find_iter(body) {
+            if compound_count >= 3 {
+                break;
+            }
+            let open_paren = m.end() - 1;
+            let Some(raw_cond) = Self::extract_balanced_parens(&body[open_paren..]) else {
+                continue;
+            };
+            if raw_cond.len() > 300 || (!raw_cond.contains("&&") && !raw_cond.contains("||")) {
+                continue;
+            }
+            if let Some(norm) = Self::normalize_compound_ts(&raw_cond, &param_names, &pred_re) {
+                let c = format!("compound:{}", norm);
+                if !out.contains(&c) {
+                    out.push(c);
+                    compound_count += 1;
+                }
+            }
+        }
+
+        out
+    }
+
+    fn normalize_compound_ts(cond: &str, param_names: &[&str], pred_re: &Regex) -> Option<String> {
+        let mut norm = String::new();
+        let mut i = 0usize;
+        let bytes = cond.as_bytes();
+        let mut clause_count = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if cond[i..].starts_with("&&") {
+                norm.push_str("&&");
+                i += 2;
+                continue;
+            }
+            if cond[i..].starts_with("||") {
+                norm.push_str("||");
+                i += 2;
+                continue;
+            }
+            if b == b'(' || b == b')' {
+                norm.push(b as char);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if !in_dq && c == b'\'' {
+                    in_sq = !in_sq;
+                } else if !in_sq && c == b'"' {
+                    in_dq = !in_dq;
+                } else if !in_sq && !in_dq && (c == b'(' || c == b')' || cond[i..].starts_with("&&") || cond[i..].starts_with("||")) {
+                    break;
+                }
+                i += 1;
+            }
+            let raw_atom = cond[start..i].trim();
+            if raw_atom.is_empty() {
+                return None;
+            }
+            let p_cap = pred_re.captures(raw_atom)?;
+            let ident = p_cap[1].trim_start_matches('!');
+            if !param_names.contains(&ident) {
+                return None;
+            }
+            clause_count += 1;
+            if clause_count > 4 {
+                return None;
+            }
+            if let (Some(op_m), Some(val_m)) = (p_cap.get(2), p_cap.get(3)) {
+                let op = match op_m.as_str() {
+                    "===" => "==",
+                    "!==" => "!=",
+                    o => o,
+                };
+                norm.push_str(&format!("{} {} {}", ident, op, val_m.as_str()));
+            } else {
+                norm.push_str(&p_cap[1]);
+            }
+        }
+        if clause_count >= 2 { Some(norm) } else { None }
+    }
+
+    fn extract_emitted_events_ts(body: &str) -> Vec<String> {
+        let mut events = Vec::new();
+        if body.is_empty() {
+            return events;
+        }
+        let emit_re = Regex::new(
+            r#"(?:\.(?:emit|dispatch)\s*\(\s*['"]([A-Za-z0-9_.:-]+)['"]|dispatchEvent\s*\(\s*new\s+(?:Custom)?Event\s*\(\s*['"]([A-Za-z0-9_.:-]+)['"])"#
+        ).unwrap();
+        for cap in emit_re.captures_iter(body) {
+            if let Some(ev_m) = cap.get(1).or_else(|| cap.get(2)) {
+                let ev = ev_m.as_str().to_string();
+                if !events.contains(&ev) {
+                    events.push(ev);
+                    if events.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    fn extract_ts_ctor_prop_constraints(
+        body: &str,
+        ctor_params: &[ParameterDefinition],
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        if body.is_empty() {
+            return out;
+        }
+        for p in ctor_params {
+            let escaped = regex::escape(&p.name);
+            let mut cs = Vec::new();
+            if let Ok(eq_re) = Regex::new(&format!(
+                r"this\.{}\s*(?:===?|!==?)\s*['\x22]([A-Za-z0-9_./:-]{{1,32}})['\x22]",
+                escaped
+            )) {
+                for cap in eq_re.captures_iter(body).take(4) {
+                    let c = format!("eq:{}", &cap[1]);
+                    if !cs.contains(&c) {
+                        cs.push(c);
+                    }
+                }
+            }
+            if let Ok(num_re) = Regex::new(&format!(
+                r"this\.{}\b\s*(===|!==|<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?)",
+                escaped
+            )) {
+                for cap in num_re.captures_iter(body).take(4) {
+                    let op = match &cap[1] {
+                        "===" => "==",
+                        "!==" => "!=",
+                        o => o,
+                    };
+                    let c = format!("cmp:{}:{}", op, &cap[2]);
+                    if !cs.contains(&c) {
+                        cs.push(c);
+                    }
+                    let b = format!("branch_num:{}", &cap[2]);
+                    if !cs.contains(&b) {
+                        cs.push(b);
+                    }
+                }
+            }
+            if !cs.is_empty() {
+                out.insert(p.name.clone(), cs);
+            }
+        }
+        out
+    }
+
+    fn detect_sequential_mocks_ts(body: &str, effects: &[DetectedSideEffect]) -> Vec<String> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for eff in effects {
+            if eff.mockable && (eff.effect_type == "interface_call" || eff.effect_type == "service_call") {
+                *counts.entry(eff.target.clone()).or_insert(0) += 1;
+            }
+        }
+        let has_loop = body.contains("for (")
+            || body.contains("for(")
+            || body.contains("while (")
+            || body.contains(".forEach(")
+            || body.contains(".map(");
+        let mut seq = Vec::new();
+        for (target, count) in counts {
+            if count >= 2 || has_loop {
+                seq.push(target);
+                if seq.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        seq
+    }
+
+    fn extract_ts_prop_accesses(
+        body: &str,
+        ctor_params: &[ParameterDefinition],
+    ) -> (Vec<String>, Vec<String>) {
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        if body.is_empty() {
+            return (reads, writes);
+        }
+
+        let mut excluded: Vec<String> = Vec::new();
+        for cp in ctor_params {
+            let t = cp.param_type.trim().to_lowercase();
+            let is_prim_or_col = t.is_empty()
+                || matches!(t.as_str(), "string" | "number" | "boolean" | "any" | "unknown")
+                || t.ends_with("[]")
+                || t.starts_with("array<")
+                || t.starts_with("map<")
+                || t.starts_with("set<");
+            if !is_prim_or_col {
+                excluded.push(cp.name.clone());
+            }
+        }
+
+        let write_re = Regex::new(
+            r"this\.([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)?(?:=[^=>]|\+=|-=|\+\+|--)"
+        ).unwrap();
+        for cap in write_re.captures_iter(body) {
+            let prop = cap[1].to_string();
+            if !excluded.contains(&prop) && !writes.contains(&prop) {
+                writes.push(prop);
+                if writes.len() >= 8 {
+                    break;
+                }
+            }
+        }
+
+        let mut_call_re = Regex::new(
+            r"this\.([A-Za-z_][A-Za-z0-9_]*)\.(?:push|pop|shift|unshift|splice|set|add|delete|clear)\s*\("
+        ).unwrap();
+        for cap in mut_call_re.captures_iter(body) {
+            let prop = cap[1].to_string();
+            if !excluded.contains(&prop) && !writes.contains(&prop) && writes.len() < 8 {
+                writes.push(prop);
+            }
+        }
+
+        let assign_lhs_re = Regex::new(r"^\s*(?:\[[^\]]*\]\s*)?(?:=[^=>]|\+=|-=|\+\+|--)").unwrap();
+        let read_re = Regex::new(r"this\.([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+        for cap in read_re.captures_iter(body) {
+            let prop = cap[1].to_string();
+            if excluded.contains(&prop) {
+                continue;
+            }
+            let rest = &body[cap.get(0).unwrap().end()..];
+            if rest.trim_start().starts_with('(') {
+                continue;
+            }
+            if assign_lhs_re.is_match(rest) {
+                continue;
+            }
+            if !reads.contains(&prop) {
+                reads.push(prop);
+                if reads.len() >= 8 {
+                    break;
+                }
+            }
+        }
+
+        (reads, writes)
+    }
+
+    fn extract_ts_mock_call_hints(body: &str, ctor_params: &[ParameterDefinition]) -> Vec<MockCallHint> {
+        let mut hints = Vec::new();
+        if body.is_empty() || ctor_params.is_empty() {
+            return hints;
+        }
+        for cp in ctor_params {
+            let pat = format!(r"\bthis\.{}\.([A-Za-z0-9_]+)\s*\(", regex::escape(&cp.name));
+            let Ok(re) = Regex::new(&pat) else {
+                continue;
+            };
+            for cap in re.captures_iter(body) {
+                let m = cap.get(0).unwrap();
+                let dep_method = &cap[1];
+                let open_paren = m.end() - 1;
+                let Some(args_str) = Self::extract_balanced_parens(&body[open_paren..]) else {
+                    continue;
+                };
+                let after_close = open_paren + args_str.len() + 2;
+                let args = Self::split_top_level_commas(&args_str);
+                let mut literal_args = Vec::new();
+                let mut all_literal = !args.is_empty();
+                let mut mutate_arg_index: Option<usize> = None;
+                let mut mutate_prop: Option<String> = None;
+
+                for (idx, raw_arg) in args.iter().enumerate() {
+                    let a = raw_arg.trim();
+                    if (a.starts_with('\'') && a.ends_with('\'') && a.len() >= 2)
+                        || (a.starts_with('"') && a.ends_with('"') && a.len() >= 2)
+                    {
+                        literal_args.push(serde_json::json!(&a[1..a.len() - 1]));
+                    } else if let Ok(n) = a.parse::<i64>() {
+                        literal_args.push(serde_json::json!(n));
+                    } else if a == "true" || a == "false" {
+                        literal_args.push(serde_json::json!(a == "true"));
+                    } else {
+                        all_literal = false;
+                        if a.chars().all(|c| c.is_alphanumeric() || c == '_') && !a.is_empty() {
+                            let is_local_obj = Regex::new(&format!(
+                                r"\b(?:const|let|var)\s+{}\s*(?::[^=]+)?=\s*\{{",
+                                regex::escape(a)
+                            ))
+                            .map(|r| r.is_match(&body[..m.start()]))
+                            .unwrap_or(false);
+                            if is_local_obj && after_close <= body.len() {
+                                if let Ok(prop_re) = Regex::new(&format!(
+                                    r"\b{}\.([A-Za-z_][A-Za-z0-9_]*)",
+                                    regex::escape(a)
+                                )) {
+                                    if let Some(p_cap) = prop_re.captures(&body[after_close..]) {
+                                        mutate_arg_index = Some(idx);
+                                        mutate_prop = Some(p_cap[1].to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let unconditional = Self::brace_depth_at(body, m.start()) == 0;
+                hints.push(MockCallHint {
+                    target: format!("{}.{}", cp.name, dep_method),
+                    literal_args: if all_literal { literal_args } else { Vec::new() },
+                    unconditional,
+                    mutate_arg_index,
+                    mutate_prop,
+                });
+                if hints.len() >= 12 {
+                    return hints;
+                }
+            }
+        }
+        hints
+    }
 }
 
 #[cfg(test)]
@@ -1530,6 +2083,14 @@ mod tests {
                     detected_side_effects: vec![],
                     metadata_keys: vec![],
                     throws: vec![],
+                    relational_constraints: vec![],
+                    sequential_mock_targets: vec![],
+                    has_catch_block: false,
+                    emitted_events: vec![],
+                    ctor_constraints: BTreeMap::new(),
+                    reads_props: vec![],
+                    writes_props: vec![],
+                    mock_call_hints: vec![],
                 }],
                 requires_fallback: false,
             }],
@@ -1558,6 +2119,14 @@ mod tests {
                     detected_side_effects: vec![],
                     metadata_keys: vec![],
                     throws: vec![],
+                    relational_constraints: vec![],
+                    sequential_mock_targets: vec![],
+                    has_catch_block: false,
+                    emitted_events: vec![],
+                    ctor_constraints: BTreeMap::new(),
+                    reads_props: vec![],
+                    writes_props: vec![],
+                    mock_call_hints: vec![],
                 }],
                 requires_fallback: false,
             }],
@@ -1728,5 +2297,111 @@ mod tests {
         assert!(from_sql.signature.parameters[0].constraints.contains(&"forward:parseSQL:0".to_string()));
         assert!(from_sql.signature.parameters[1].constraints.contains(&"length == 16".to_string()));
         assert!(from_sql.signature.parameters[2].constraints.contains(&"lookup_key:ALGORITHMS".to_string()));
+    }
+
+    #[test]
+    fn test_ts_relational_compound_seams_events_and_sequential_mocks() {
+        let code = r#"
+            export class Scheduler {
+                constructor(private readonly client: HttpClient, private readonly mode: string = 'auto') {}
+
+                public async syncWindow(start: number, end: number, items: string[]): Promise<void> {
+                    if (start > 0 && end > 0) {
+                        if (start >= end) {
+                            throw new Error('invalid range');
+                        }
+                    }
+                    try {
+                        for (const item of items) {
+                            await this.client.post(item);
+                        }
+                        const now = Date.now();
+                        this.emitter.emit('window.synced', now);
+                    } catch (err) {
+                        throw err;
+                    }
+                    if (this.mode === 'strict') {
+                        return;
+                    }
+                }
+            }
+        "#;
+        let doc = TsPrecheckExtractor::extract_source("src/scheduler.ts", code).unwrap();
+        let t = &doc.targets[0];
+        assert!(t.has_catch_block);
+        assert!(t.emitted_events.contains(&"window.synced".to_string()));
+        assert!(t.sequential_mock_targets.contains(&"client.post".to_string()));
+        assert!(t.relational_constraints.contains(&"rel:start>=end".to_string()));
+        assert!(t.relational_constraints.contains(&"compound:start > 0&&end > 0".to_string()));
+        assert!(t.signature.parameters[0].constraints.contains(&"cmp:>:0".to_string()));
+        assert!(t.signature.parameters[2].constraints.contains(&"loop_iter".to_string()));
+        assert!(t.signature.constructor_args[1].constraints.contains(&"eq:strict".to_string()));
+        assert!(t.detected_side_effects.iter().any(|e| e.effect_type == "clock_read"));
+    }
+
+    #[test]
+    fn test_ts_reads_and_writes_props_excludes_deps() {
+        let code = r#"
+export class Channel {
+    private connected = false;
+    private queue: string[] = [];
+    constructor(private readonly client: TransportClient) {}
+    public open(): void {
+        this.connected = true;
+        this.queue.push("init");
+        this.client.connect();
+    }
+    public send(msg: string): boolean {
+        if (!this.connected || this.queue.length === 0) {
+            return false;
+        }
+        return this.client.write(msg);
+    }
+}
+"#;
+        let doc = TsPrecheckExtractor::extract_source("src/Channel.ts", code).unwrap();
+        let open_t = doc.targets.iter().find(|t| t.id == "Channel.open").unwrap();
+        assert!(open_t.writes_props.contains(&"connected".to_string()));
+        assert!(open_t.writes_props.contains(&"queue".to_string()));
+        assert!(!open_t.writes_props.contains(&"client".to_string()));
+
+        let send_t = doc.targets.iter().find(|t| t.id == "Channel.send").unwrap();
+        assert!(send_t.reads_props.contains(&"connected".to_string()));
+        assert!(send_t.reads_props.contains(&"queue".to_string()));
+        assert!(!send_t.reads_props.contains(&"client".to_string()));
+    }
+
+    #[test]
+    fn test_ts_nested_compound_arith_fs_read_and_mock_hints() {
+        let code = r#"
+import * as fs from 'fs';
+export class OrderProcessor {
+    constructor(private readonly repo: Repo, private readonly logger: Logger) {}
+
+    public handle(a: number, b: number, c: number): boolean {
+        if ((a > 0 && b > 0) || c > 10) {
+            this.repo.find('A');
+            this.repo.find('B');
+        }
+        if (a + b > c) {
+            const raw = fs.readFileSync('config.json', 'utf8');
+        }
+        const buf: any = {};
+        this.repo.fill(buf);
+        const ok = buf.loaded;
+        this.logger.log('done');
+        return Boolean(ok);
+    }
+}
+"#;
+        let doc = TsPrecheckExtractor::extract_source("src/order.ts", code).unwrap();
+        let t = &doc.targets[0];
+        assert!(t.relational_constraints.iter().any(|c| c.starts_with("compound:(a > 0&&b > 0)||c > 10")));
+        assert!(t.relational_constraints.iter().any(|c| c.starts_with("arith:") && c.contains("a + b > c")));
+        assert!(t.detected_side_effects.iter().any(|e| e.effect_type == "fs_read" && e.target == "fs.read:config.json"));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.find" && h.literal_args == vec![serde_json::json!("A")]));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.find" && h.literal_args == vec![serde_json::json!("B")]));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "logger.log" && h.unconditional));
+        assert!(t.mock_call_hints.iter().any(|h| h.target == "repo.fill" && h.mutate_arg_index == Some(0) && h.mutate_prop.as_deref() == Some("loaded")));
     }
 }
