@@ -7,6 +7,7 @@ use crate::ir::{
     MetadataSeed, MockReferenceOrInline, OutcomeKind, ParameterDefinition, ScenarioDefinition,
     ScenarioDocument, ScenarioMode, SeamConfig, SetupCall, TargetDefinition, TargetKind,
 };
+use crate::language::LanguageProfile;
 use crate::project_index::{invalid_sample_from_regex, ClassIndexEntry, ClassPropMethodEntry, ProjectIndex};
 
 const MAX_SCENARIOS_PER_TARGET: usize = 28;
@@ -57,7 +58,7 @@ impl SymbolicSolver {
             return Vec::new();
         }
 
-        let is_php = source_file.ends_with(".php") || target.id.contains("::");
+        let profile = LanguageProfile::infer(source_file, &target.id);
         let max_depth = self.config.max_depth.min(4);
         let mut scenarios = Vec::new();
         let mut seen_fps: HashSet<String> = HashSet::new();
@@ -76,7 +77,7 @@ impl SymbolicSolver {
             let fargs: Vec<Value> = chosen
                 .parameters
                 .iter()
-                .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth))
+                .map(|p| synthesize_value_for_param(p, index, source_file, false, &profile, 0, max_depth))
                 .collect();
             SetupCall {
                 method: chosen.name.clone(),
@@ -91,7 +92,7 @@ impl SymbolicSolver {
         if target.kind == TargetKind::Method && target.signature.is_abstract {
             if let Some(concrete_entry) = owner_cls.and_then(|cls| index.resolve_concrete_subclass(cls)) {
                 concrete_class = Some(concrete_entry.name.clone());
-                concrete_source_file = (!is_php
+                concrete_source_file = (profile.emit_dto_source_file
                     && !concrete_entry.source_file.is_empty()
                     && concrete_entry.source_file != source_file)
                     .then(|| concrete_entry.source_file.clone());
@@ -106,7 +107,7 @@ impl SymbolicSolver {
                         let fargs: Vec<Value> = cf
                             .parameters
                             .iter()
-                            .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth))
+                            .map(|p| synthesize_value_for_param(p, index, source_file, false, &profile, 0, max_depth))
                             .collect();
                         default_factory = Some(SetupCall {
                             method: cf.name.clone(),
@@ -119,7 +120,7 @@ impl SymbolicSolver {
                             {
                                 default_ctor_overrides.insert(
                                     cp.name.clone(),
-                                    synthesize_value_for_param(cp, index, source_file, false, is_php, 0, max_depth),
+                                    synthesize_value_for_param(cp, index, source_file, false, &profile, 0, max_depth),
                                 );
                             }
                         }
@@ -142,7 +143,7 @@ impl SymbolicSolver {
             false,
             index,
             source_file,
-            is_php,
+            &profile,
         );
         if target.kind == TargetKind::Method {
             if let Some(cls) = owner_cls {
@@ -158,7 +159,7 @@ impl SymbolicSolver {
                             index,
                             source_file,
                             false,
-                            is_php,
+                            &profile,
                             max_depth,
                         ) {
                             boundary_inputs.insert(param.name.clone(), peer_dto);
@@ -205,7 +206,7 @@ impl SymbolicSolver {
             true,
             index,
             source_file,
-            is_php,
+            &profile,
         );
         if target.kind == TargetKind::Method {
             for param in &target.signature.parameters {
@@ -271,7 +272,7 @@ impl SymbolicSolver {
                             index,
                             source_file,
                             true,
-                            is_php,
+                            &profile,
                             max_depth,
                         ) {
                             if Some(&peer_alt) != boundary_inputs.get(&param.name) {
@@ -302,7 +303,7 @@ impl SymbolicSolver {
             let resolved_cs = index.resolve_dynamic_constraints_for_file(source_file, &param.constraints, 0);
             if is_callback_param(param, &resolved_cs) {
                 let nominal_val = boundary_inputs.get(&param.name).cloned().unwrap_or(Value::Null);
-                let mut alt_val = synthesize_value_for_param(param, index, source_file, true, is_php, 0, max_depth);
+                let mut alt_val = synthesize_value_for_param(param, index, source_file, true, &profile, 0, max_depth);
                 if alt_val == nominal_val
                     && nominal_val.get("$type").and_then(|v| v.as_str()) == Some("Callback")
                 {
@@ -342,7 +343,7 @@ impl SymbolicSolver {
                 let fargs: Vec<Value> = f
                     .parameters
                     .iter()
-                    .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth))
+                    .map(|p| synthesize_value_for_param(p, index, source_file, false, &profile, 0, max_depth))
                     .collect();
                 let sc_name = format!("{}_via_{}", target_prefix, f.name);
                 push_unique_scenario(
@@ -371,13 +372,13 @@ impl SymbolicSolver {
                     .signature
                     .returned_callable_params
                     .iter()
-                    .map(|p| synthesize_returned_callable_arg(p, index, source_file, false, is_php, max_depth))
+                    .map(|p| synthesize_returned_callable_arg(p, index, source_file, false, &profile, max_depth))
                     .collect();
                 let alt_ret_args: Vec<Value> = target
                     .signature
                     .returned_callable_params
                     .iter()
-                    .map(|p| synthesize_returned_callable_arg(p, index, source_file, true, is_php, max_depth))
+                    .map(|p| synthesize_returned_callable_arg(p, index, source_file, true, &profile, max_depth))
                     .collect();
                 push_unique_scenario(
                     &mut scenarios,
@@ -544,7 +545,7 @@ impl SymbolicSolver {
                             {
                                 let post_args: Vec<Value> = m_params
                                     .iter()
-                                    .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth))
+                                    .map(|p| synthesize_value_for_param(p, index, source_file, false, &profile, 0, max_depth))
                                     .collect();
                                 push_unique_scenario(
                                     &mut scenarios,
@@ -720,7 +721,7 @@ impl SymbolicSolver {
                             inputs.insert(
                                 other.name.clone(),
                                 boundary_inputs.get(&other.name).cloned().unwrap_or_else(|| {
-                                    synthesize_value_for_param(other, index, source_file, false, is_php, 0, max_depth)
+                                    synthesize_value_for_param(other, index, source_file, false, &profile, 0, max_depth)
                                 }),
                             );
                         }
@@ -827,7 +828,7 @@ impl SymbolicSolver {
                     unroll_n,
                     index,
                     source_file,
-                    is_php,
+                    &profile,
                     max_depth,
                 );
                 let mut multi_inputs = boundary_inputs.clone();
@@ -956,15 +957,19 @@ impl SymbolicSolver {
                     || cp.default_value.is_some()
                     || cs.iter().any(|c| c == "nullable_guard")
                 {
-                    let present_val = synthesize_present_value_for_optional(cp, &cs, index, source_file, is_php, max_depth);
+                    let present_val = synthesize_present_value_for_optional(cp, &cs, index, source_file, &profile, max_depth);
                     candidates.push(("present".to_string(), present_val));
-                    if cp_t.starts_with('?')
-                        || cp_tl.contains("| null")
-                        || cp_tl.contains("|null")
-                        || cp_tl.contains("| undefined")
-                        || cs.iter().any(|c| c == "nullable_guard")
-                        || matches!(cp.default_value, None | Some(Value::Null))
-                    {
+                    let allow_ctor_null = if profile.strict_null_types {
+                        !is_strictly_non_nullable_typed(cp_t) || matches!(cp.default_value, Some(Value::Null))
+                    } else {
+                        cp_t.starts_with('?')
+                            || cp_tl.contains("| null")
+                            || cp_tl.contains("|null")
+                            || cp_tl.contains("| undefined")
+                            || cs.iter().any(|c| c == "nullable_guard")
+                            || matches!(cp.default_value, None | Some(Value::Null))
+                    };
+                    if allow_ctor_null {
                         candidates.push(("null".to_string(), Value::Null));
                     }
                 }
@@ -1035,7 +1040,7 @@ impl SymbolicSolver {
                     let mut fargs: Vec<Value> = f_sig
                         .parameters
                         .iter()
-                        .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth))
+                        .map(|p| synthesize_value_for_param(p, index, source_file, false, &profile, 0, max_depth))
                         .collect();
                     fargs[f_idx] = val;
                     if push_unique_scenario(
@@ -1079,7 +1084,7 @@ impl SymbolicSolver {
                 } else {
                     prop_inputs.insert(
                         p.name.clone(),
-                        synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth),
+                        synthesize_value_for_param(p, index, source_file, false, &profile, 0, max_depth),
                     );
                 }
             }
@@ -1106,7 +1111,7 @@ impl SymbolicSolver {
             &boundary_inputs,
             index,
             source_file,
-            is_php,
+            &profile,
             max_depth,
             &mut scenarios,
             &mut seen_fps,
@@ -1148,7 +1153,7 @@ impl SymbolicSolver {
                     .iter()
                     .map(|(eff_target, _m, ret_ty)| {
                         let mock_ret = if let Some(rt) = ret_ty {
-                            synthesize_value_for_type(rt, _m, index, source_file, true, is_php, 0, max_depth)
+                            synthesize_value_for_type(rt, _m, index, source_file, true, &profile, 0, max_depth)
                         } else {
                             synthesize_mock_return_for_target(eff_target)
                         };
@@ -1193,7 +1198,7 @@ impl SymbolicSolver {
                 for seq_target in target.sequential_mock_targets.iter().take(2) {
                     if let Some((_, dep_method, ret_ty)) = unique_effects.iter().find(|(t, _, _)| t == seq_target) {
                         let first_ret = if let Some(rt) = ret_ty {
-                            synthesize_value_for_type(rt, dep_method, index, source_file, false, is_php, 0, max_depth)
+                            synthesize_value_for_type(rt, dep_method, index, source_file, false, &profile, 0, max_depth)
                         } else {
                             synthesize_mock_return_for_target(seq_target)
                         };
@@ -1206,7 +1211,7 @@ impl SymbolicSolver {
                                     let fargs: Vec<Value> = f
                                         .parameters
                                         .iter()
-                                        .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 1, max_depth))
+                                        .map(|p| synthesize_value_for_param(p, index, source_file, false, &profile, 1, max_depth))
                                         .collect();
                                     json!({ "$type": ret_cls.name, "$factory": f.name, "$ctor": fargs })
                                 } else {
@@ -1236,7 +1241,7 @@ impl SymbolicSolver {
                         for (other_t, other_m, other_rt) in &unique_effects {
                             if other_t != seq_target {
                                 let v = if let Some(rt) = other_rt {
-                                    synthesize_value_for_type(rt, other_m, index, source_file, true, is_php, 0, max_depth)
+                                    synthesize_value_for_type(rt, other_m, index, source_file, true, &profile, 0, max_depth)
                                 } else {
                                     synthesize_mock_return_for_target(other_t)
                                 };
@@ -1280,7 +1285,7 @@ impl SymbolicSolver {
                 // Proactive error-path mock when method contains a try/catch block
                 if target.has_catch_block {
                     let (first_t, first_m, _) = unique_effects[0];
-                    let exc_type = if is_php { "RuntimeException" } else { "Error" };
+                    let exc_type = profile.default_exception_type;
                     let mut mocks = vec![MockReferenceOrInline::Inline(FixtureDefinition {
                         target: first_t.to_string(),
                         when_args: Vec::new(),
@@ -1296,7 +1301,7 @@ impl SymbolicSolver {
                     })];
                     for &(other_t, other_m, other_rt) in unique_effects.iter().skip(1) {
                         let v = if let Some(rt) = other_rt {
-                            synthesize_value_for_type(rt, other_m, index, source_file, true, is_php, 0, max_depth)
+                            synthesize_value_for_type(rt, other_m, index, source_file, true, &profile, 0, max_depth)
                         } else {
                             synthesize_mock_return_for_target(other_t)
                         };
@@ -1356,7 +1361,7 @@ impl SymbolicSolver {
                                 let val = if is_bool {
                                     json!(bool_val)
                                 } else if let Some(rt) = rt {
-                                    synthesize_value_for_type(rt, m, index, source_file, true, is_php, 0, max_depth)
+                                    synthesize_value_for_type(rt, m, index, source_file, true, &profile, 0, max_depth)
                                 } else {
                                     synthesize_mock_return_for_target(eff_target)
                                 };
@@ -1406,14 +1411,14 @@ impl SymbolicSolver {
                                     let fargs: Vec<Value> = f
                                         .parameters
                                         .iter()
-                                        .map(|p| synthesize_value_for_param(p, index, source_file, true, is_php, 1, max_depth))
+                                        .map(|p| synthesize_value_for_param(p, index, source_file, true, &profile, 1, max_depth))
                                         .collect();
                                     let mut dto = json!({
                                         "$type": ret_cls.name,
                                         "$factory": f.name,
                                         "$ctor": fargs
                                     });
-                                    if !is_php && !ret_cls.source_file.is_empty() {
+                                    if profile.emit_dto_source_file && !ret_cls.source_file.is_empty() {
                                         dto["$source_file"] = json!(ret_cls.source_file);
                                     }
                                     let mut mocks: Vec<MockReferenceOrInline> = Vec::new();
@@ -1422,7 +1427,7 @@ impl SymbolicSolver {
                                             mocks.push(make_inline_mock(other_target, dto.clone()));
                                         } else {
                                             let val = if let Some(ort) = other_rt {
-                                                synthesize_value_for_type(ort, other_m, index, source_file, true, is_php, 0, max_depth)
+                                                synthesize_value_for_type(ort, other_m, index, source_file, true, &profile, 0, max_depth)
                                             } else {
                                                 synthesize_mock_return_for_target(other_target)
                                             };
@@ -1485,7 +1490,7 @@ impl SymbolicSolver {
                                 make_inline_mock(eff_target, Value::Null)
                             } else {
                                 let v = if let Some(rt) = rt {
-                                    synthesize_value_for_type(rt, m, index, source_file, true, is_php, 0, max_depth)
+                                    synthesize_value_for_type(rt, m, index, source_file, true, &profile, 0, max_depth)
                                 } else {
                                     synthesize_mock_return_for_target(eff_target)
                                 };
@@ -1562,7 +1567,7 @@ impl SymbolicSolver {
                             for (idx_tup, tup) in arg_tuples.iter().enumerate() {
                                 let rv = if idx_tup == 0 {
                                     if let Some(rt) = ret_ty {
-                                        synthesize_value_for_type(rt, dep_m, index, source_file, false, is_php, 0, max_depth)
+                                        synthesize_value_for_type(rt, dep_m, index, source_file, false, &profile, 0, max_depth)
                                     } else {
                                         synthesize_mock_return_for_target(&dep_t)
                                     }
@@ -1580,7 +1585,7 @@ impl SymbolicSolver {
                             for (other_t, other_m, other_rt) in &unique_effects {
                                 if *other_t != dep_t {
                                     let v = if let Some(rt) = other_rt {
-                                        synthesize_value_for_type(rt, other_m, index, source_file, true, is_php, 0, max_depth)
+                                        synthesize_value_for_type(rt, other_m, index, source_file, true, &profile, 0, max_depth)
                                     } else {
                                         synthesize_mock_return_for_target(other_t)
                                     };
@@ -1649,7 +1654,7 @@ impl SymbolicSolver {
                         .next()
                     {
                         let val = if let Some(rt) = ret_ty {
-                            synthesize_value_for_type(rt, dep_m, index, source_file, true, is_php, 0, max_depth)
+                            synthesize_value_for_type(rt, dep_m, index, source_file, true, &profile, 0, max_depth)
                         } else {
                             synthesize_mock_return_for_target(&dep_t)
                         };
@@ -1663,7 +1668,7 @@ impl SymbolicSolver {
                         for (other_t, other_m, other_rt) in &unique_effects {
                             if *other_t != dep_t {
                                 let v = if let Some(rt) = other_rt {
-                                    synthesize_value_for_type(rt, other_m, index, source_file, true, is_php, 0, max_depth)
+                                    synthesize_value_for_type(rt, other_m, index, source_file, true, &profile, 0, max_depth)
                                 } else {
                                     synthesize_mock_return_for_target(other_t)
                                 };
@@ -1713,7 +1718,7 @@ impl SymbolicSolver {
                         let mut mutate_args = BTreeMap::new();
                         mutate_args.insert(arg_idx.to_string(), Value::Object(props.into_iter().collect()));
                         let val = if let Some(rt) = ret_ty {
-                            synthesize_value_for_type(rt, dep_m, index, source_file, true, is_php, 0, max_depth)
+                            synthesize_value_for_type(rt, dep_m, index, source_file, true, &profile, 0, max_depth)
                         } else {
                             json!(true)
                         };
@@ -1727,7 +1732,7 @@ impl SymbolicSolver {
                         for (other_t, other_m, other_rt) in &unique_effects {
                             if *other_t != dep_t {
                                 let v = if let Some(rt) = other_rt {
-                                    synthesize_value_for_type(rt, other_m, index, source_file, true, is_php, 0, max_depth)
+                                    synthesize_value_for_type(rt, other_m, index, source_file, true, &profile, 0, max_depth)
                                 } else {
                                     synthesize_mock_return_for_target(other_t)
                                 };
@@ -1827,7 +1832,7 @@ impl SymbolicSolver {
                 } else {
                     meta_inputs.insert(
                         p.name.clone(),
-                        synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth),
+                        synthesize_value_for_param(p, index, source_file, false, &profile, 0, max_depth),
                     );
                 }
             }
@@ -1982,7 +1987,7 @@ impl SymbolicSolver {
                             inputs.insert(
                                 other.name.clone(),
                                 boundary_inputs.get(&other.name).cloned().unwrap_or_else(|| {
-                                    synthesize_value_for_param(other, index, source_file, false, is_php, 0, max_depth)
+                                    synthesize_value_for_param(other, index, source_file, false, &profile, 0, max_depth)
                                 }),
                             );
                         }
@@ -2062,7 +2067,7 @@ impl SymbolicSolver {
     /// - Multi-class producer -> consumer chains (`constructor_overrides`)
     pub fn solve_document_with_index(&self, doc: &mut ScenarioDocument, index: &ProjectIndex) {
         let source_file = doc.source.file.clone();
-        let is_php = source_file.ends_with(".php");
+        let profile = LanguageProfile::infer(&source_file, "");
         let max_depth = self.config.max_depth.min(4);
 
         // Resolve inter-procedural forwarded and scoped lookup-table constraints before solving targets
@@ -2103,7 +2108,7 @@ impl SymbolicSolver {
                         .signature
                         .parameters
                         .iter()
-                        .map(|p| synthesize_value_for_param(p, index, &source_file, true, is_php, 0, max_depth))
+                        .map(|p| synthesize_value_for_param(p, index, &source_file, true, &profile, 0, max_depth))
                         .collect();
                     let list = class_mutators.entry(cls.to_string()).or_default();
                     if list.len() < 3 && !list.iter().any(|(m, _)| m == method) {
@@ -2207,7 +2212,7 @@ impl SymbolicSolver {
                             args: pm
                                 .parameters
                                 .iter()
-                                .map(|p| synthesize_value_for_param(p, index, &source_file, true, is_php, 0, max_depth))
+                                .map(|p| synthesize_value_for_param(p, index, &source_file, true, &profile, 0, max_depth))
                                 .collect(),
                         })
                         .collect();
@@ -2266,7 +2271,7 @@ impl SymbolicSolver {
                         .resolve_implementer(&ctor_p.param_type)
                         .or_else(|| index.resolve_class(&ctor_p.param_type));
                     if let Some(producer) = producer_entry {
-                        if let Some(producer_dto) = build_producer_dto(producer, index, &source_file, is_php, max_depth) {
+                        if let Some(producer_dto) = build_producer_dto(producer, index, &source_file, &profile, max_depth) {
                             overrides.insert(ctor_p.name.clone(), producer_dto);
                         }
                     }
@@ -2311,7 +2316,7 @@ impl SymbolicSolver {
                             true,
                             index,
                             &source_file,
-                            is_php,
+                            &profile,
                         );
                         if !alt_inputs.is_empty() && alt_inputs != nominal_inputs {
                             let alt_name = format!("{}_with_producer_chain_alt", target_prefix);
@@ -2356,12 +2361,12 @@ impl SymbolicSolver {
         alt: bool,
         index: &ProjectIndex,
         source_file: &str,
-        is_php: bool,
+        profile: &LanguageProfile,
     ) -> (Map<String, Value>, String) {
         let max_depth = self.config.max_depth.min(4);
         let mut map = Map::new();
         for p in params {
-            let val = synthesize_value_for_param(p, index, source_file, alt, is_php, 0, max_depth);
+            let val = synthesize_value_for_param(p, index, source_file, alt, profile, 0, max_depth);
             map.insert(p.name.clone(), val);
         }
         (map, if alt { "alt" } else { "nominal" }.to_string())
@@ -2505,7 +2510,7 @@ fn build_producer_dto(
     producer: &ClassIndexEntry,
     index: &ProjectIndex,
     source_file: &str,
-    is_php: bool,
+    profile: &LanguageProfile,
     max_depth: usize,
 ) -> Option<Value> {
     if producer.private_constructor && producer.static_factories.is_empty() {
@@ -2515,7 +2520,7 @@ fn build_producer_dto(
     for (m_name, m_params) in producer.mutators.iter().take(3) {
         let args: Vec<Value> = m_params
             .iter()
-            .map(|p| synthesize_value_for_param(p, index, source_file, true, is_php, 1, max_depth))
+            .map(|p| synthesize_value_for_param(p, index, source_file, true, profile, 1, max_depth))
             .collect();
         setup_calls.push(json!({
             "method": m_name,
@@ -2528,7 +2533,7 @@ fn build_producer_dto(
         let fargs: Vec<Value> = factory
             .parameters
             .iter()
-            .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 1, max_depth))
+            .map(|p| synthesize_value_for_param(p, index, source_file, false, profile, 1, max_depth))
             .collect();
         json!({
             "$type": producer.name,
@@ -2539,7 +2544,7 @@ fn build_producer_dto(
         let ctor_args: Vec<Value> = producer
             .constructor_params
             .iter()
-            .map(|p| synthesize_value_for_param(p, index, source_file, true, is_php, 1, max_depth))
+            .map(|p| synthesize_value_for_param(p, index, source_file, true, profile, 1, max_depth))
             .collect();
         if setup_calls.is_empty() && ctor_args.is_empty() {
             return None;
@@ -2552,7 +2557,7 @@ fn build_producer_dto(
     if !setup_calls.is_empty() {
         dto["$setup_calls"] = Value::Array(setup_calls);
     }
-    if !is_php && !producer.source_file.is_empty() {
+    if profile.emit_dto_source_file && !producer.source_file.is_empty() {
         dto["$source_file"] = json!(producer.source_file);
     }
     Some(dto)
@@ -2716,12 +2721,30 @@ fn contrasting_value_for_default(def: &Value) -> Option<Value> {
     }
 }
 
+fn is_strictly_non_nullable_typed(raw_type: &str) -> bool {
+    let t = raw_type.trim();
+    if t.is_empty() || t.starts_with('?') {
+        return false;
+    }
+    let tl = t.to_ascii_lowercase();
+    if tl.contains("| null")
+        || tl.contains("|null")
+        || tl.contains("null |")
+        || tl.contains("null|")
+        || tl.contains("| undefined")
+        || tl.contains("|undefined")
+    {
+        return false;
+    }
+    !matches!(tl.as_str(), "mixed" | "any" | "unknown" | "null" | "undefined" | "void")
+}
+
 fn synthesize_present_value_for_optional(
     param: &ParameterDefinition,
     resolved_cs: &[String],
     index: &ProjectIndex,
     source_file: &str,
-    is_php: bool,
+    profile: &LanguageProfile,
     max_depth: usize,
 ) -> Value {
     let t = param.param_type.trim();
@@ -2737,7 +2760,7 @@ fn synthesize_present_value_for_optional(
             }
         }
     }
-    let v = synthesize_value_for_type(inner, &param.name, index, source_file, false, is_php, 0, max_depth);
+    let v = synthesize_value_for_type(inner, &param.name, index, source_file, false, profile, 0, max_depth);
     if v.is_null() { json!("test") } else { v }
 }
 
@@ -2749,7 +2772,7 @@ fn synthesize_branch_polarity_scenarios(
     boundary_inputs: &Map<String, Value>,
     index: &ProjectIndex,
     source_file: &str,
-    is_php: bool,
+    profile: &LanguageProfile,
     max_depth: usize,
     scenarios: &mut Vec<ScenarioDefinition>,
     seen_fps: &mut HashSet<String>,
@@ -2781,7 +2804,7 @@ fn synthesize_branch_polarity_scenarios(
                         index,
                         source_file,
                         false,
-                        is_php,
+                        profile,
                         0,
                         max_depth,
                     );
@@ -2792,7 +2815,7 @@ fn synthesize_branch_polarity_scenarios(
                             index,
                             source_file,
                             true,
-                            is_php,
+                            profile,
                             0,
                             max_depth,
                         )
@@ -2837,7 +2860,7 @@ fn synthesize_branch_polarity_scenarios(
         if opt_toggled < 4 && (type_is_nullable || param.default_value.is_some() || has_nullable_guard) {
             let is_nominal_default = nominal.is_null() || param.default_value.as_ref() == Some(&nominal);
             if is_nominal_default {
-                let present = synthesize_present_value_for_optional(param, &resolved_cs, index, source_file, is_php, max_depth);
+                let present = synthesize_present_value_for_optional(param, &resolved_cs, index, source_file, profile, max_depth);
                 if !present.is_null() {
                     push_param_override_scenario(
                         scenarios,
@@ -2853,10 +2876,12 @@ fn synthesize_branch_polarity_scenarios(
                     opt_toggled += 1;
                 }
             }
-            let allow_null = type_is_nullable
-                || has_nullable_guard
-                || matches!(param.default_value, None | Some(Value::Null));
-            if allow_null && !nominal.is_null() && (!is_php || type_is_nullable || tl == "mixed" || tl == "any" || param.default_value.is_some()) {
+            let allow_null = if profile.strict_null_types {
+                !is_strictly_non_nullable_typed(t) || matches!(param.default_value, Some(Value::Null))
+            } else {
+                type_is_nullable || has_nullable_guard || matches!(param.default_value, None | Some(Value::Null))
+            };
+            if allow_null && !nominal.is_null() {
                 push_param_override_scenario(
                     scenarios,
                     seen_fps,
@@ -2886,7 +2911,7 @@ fn synthesize_branch_polarity_scenarios(
                 || base_type_lower.ends_with("config")
                 || base_type_lower.ends_with("settings")
                 || base_type_lower.ends_with("props");
-            let is_js_automock = !is_php
+            let is_js_automock = profile.supports_js_automock_props
                 && !is_options_bag
                 && nominal.get("$type").and_then(|v| v.as_str()) == Some("AutoMock");
             let wrap_opts_value = |val: Value| -> Value {
@@ -3000,12 +3025,12 @@ fn synthesize_branch_polarity_scenarios(
                         return_type,
                     );
                 } else if let Some(cls) = c.strip_prefix("instanceof:") {
-                    let matched = if !is_php && cls.eq_ignore_ascii_case("Date") {
+                    let matched = if !profile.supports_date_immutable && cls.eq_ignore_ascii_case("Date") {
                         json!({ "$type": "Date", "value": "2025-01-15T12:00:00Z" })
                     } else if cls.eq_ignore_ascii_case("DateTime") || cls.eq_ignore_ascii_case("DateTimeImmutable") || cls.eq_ignore_ascii_case("DateTimeInterface") {
                         json!({ "$type": "DateTimeImmutable", "value": "2025-01-15T12:00:00Z" })
                     } else {
-                        synthesize_value_for_type(cls, &param.name, index, source_file, false, is_php, 0, max_depth)
+                        synthesize_value_for_type(cls, &param.name, index, source_file, false, profile, 0, max_depth)
                     };
                     push_param_override_scenario(
                         scenarios,
@@ -3033,7 +3058,7 @@ fn synthesize_branch_polarity_scenarios(
             }
         }
 
-        if !is_php {
+        if profile.has_js_special_numbers {
             if resolved_cs.iter().any(|c| c == "check_nan") {
                 push_param_override_scenario(
                     scenarios,
@@ -3073,7 +3098,7 @@ fn synthesize_value_for_param(
     index: &ProjectIndex,
     source_file: &str,
     alt: bool,
-    is_php: bool,
+    profile: &LanguageProfile,
     depth: usize,
     max_depth: usize,
 ) -> Value {
@@ -3099,13 +3124,13 @@ fn synthesize_value_for_param(
                     pl != "null" && pl != "undefined"
                 })
                 .take(2)
-                .map(|part| synthesize_value_for_type(part.trim(), &param.name, index, source_file, true, is_php, depth + 1, max_depth))
+                .map(|part| synthesize_value_for_type(part.trim(), &param.name, index, source_file, true, profile, depth + 1, max_depth))
                 .collect();
             if !items.is_empty() {
                 return Value::Array(items);
             }
         }
-        let elem = synthesize_value_for_type(t, &param.name, index, source_file, true, is_php, depth + 1, max_depth);
+        let elem = synthesize_value_for_type(t, &param.name, index, source_file, true, profile, depth + 1, max_depth);
         return json!([elem]);
     }
 
@@ -3119,7 +3144,7 @@ fn synthesize_value_for_param(
                 index,
                 source_file,
                 alt,
-                is_php,
+                profile,
                 depth + 1,
                 max_depth,
             );
@@ -3190,7 +3215,7 @@ fn synthesize_value_for_param(
         return json!(2);
     }
 
-    synthesize_value_for_type(t, &param.name, index, source_file, alt, is_php, depth, max_depth)
+    synthesize_value_for_type(t, &param.name, index, source_file, alt, profile, depth, max_depth)
 }
 
 fn synthesize_value_for_type(
@@ -3199,7 +3224,7 @@ fn synthesize_value_for_type(
     index: &ProjectIndex,
     source_file: &str,
     alt: bool,
-    is_php: bool,
+    profile: &LanguageProfile,
     depth: usize,
     max_depth: usize,
 ) -> Value {
@@ -3280,7 +3305,7 @@ fn synthesize_value_for_type(
         if !alt && (inner.contains('\\') || index.resolve_class(inner).is_some()) {
             return json!(null);
         }
-        return synthesize_value_for_type(inner, param_name, index, source_file, alt, is_php, depth, max_depth);
+        return synthesize_value_for_type(inner, param_name, index, source_file, alt, profile, depth, max_depth);
     }
 
     // Union of array element types (e.g. `Group[]|Route[]`, `array[]|callable[]|string[]`)
@@ -3292,7 +3317,7 @@ fn synthesize_value_for_type(
         for part in t.split('|').take(2) {
             let p = part.trim().trim_end_matches("[]").trim();
             if !p.is_empty() && p != "null" {
-                items.push(synthesize_value_for_type(p, param_name, index, source_file, true, is_php, depth + 1, max_depth));
+                items.push(synthesize_value_for_type(p, param_name, index, source_file, true, profile, depth + 1, max_depth));
             }
         }
         return Value::Array(items);
@@ -3339,7 +3364,7 @@ fn synthesize_value_for_type(
         } else {
             "string"
         };
-        let elem = synthesize_value_for_type(elem_type, param_name, index, source_file, true, is_php, depth + 1, max_depth);
+        let elem = synthesize_value_for_type(elem_type, param_name, index, source_file, true, profile, depth + 1, max_depth);
         return json!([elem]);
     }
 
@@ -3376,7 +3401,7 @@ fn synthesize_value_for_type(
                 index,
                 source_file,
                 alt,
-                is_php,
+                profile,
                 depth + 1,
                 max_depth,
             );
@@ -3410,7 +3435,7 @@ fn synthesize_value_for_type(
                 .find(|c| is_known_or_primitive(c))
                 .or_else(|| candidates.first().copied())
         } {
-            return synthesize_value_for_type(chosen, param_name, index, source_file, alt, is_php, depth, max_depth);
+            return synthesize_value_for_type(chosen, param_name, index, source_file, alt, profile, depth, max_depth);
         }
     }
 
@@ -3423,7 +3448,7 @@ fn synthesize_value_for_type(
             let fargs: Vec<Value> = factory
                 .parameters
                 .iter()
-                .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, depth + 1, max_depth))
+                .map(|p| synthesize_value_for_param(p, index, source_file, false, profile, depth + 1, max_depth))
                 .collect();
             json!({
                 "$type": cls.name,
@@ -3434,7 +3459,7 @@ fn synthesize_value_for_type(
             let cargs: Vec<Value> = cls
                 .constructor_params
                 .iter()
-                .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, depth + 1, max_depth))
+                .map(|p| synthesize_value_for_param(p, index, source_file, false, profile, depth + 1, max_depth))
                 .collect();
             json!({
                 "$type": cls.name,
@@ -3446,7 +3471,7 @@ fn synthesize_value_for_type(
             for (m_name, m_params) in cls.mutators.iter().take(3) {
                 let args: Vec<Value> = m_params
                     .iter()
-                    .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, depth + 1, max_depth))
+                    .map(|p| synthesize_value_for_param(p, index, source_file, false, profile, depth + 1, max_depth))
                     .collect();
                 setup_calls.push(json!({ "method": m_name, "args": args }));
             }
@@ -3454,7 +3479,7 @@ fn synthesize_value_for_type(
                 dto["$setup_calls"] = Value::Array(setup_calls);
             }
         }
-        if !is_php && !cls.source_file.is_empty() {
+        if profile.emit_dto_source_file && !cls.source_file.is_empty() {
             dto["$source_file"] = json!(cls.source_file);
         }
         return dto;
@@ -3463,7 +3488,7 @@ fn synthesize_value_for_type(
     // Known interface in ProjectIndex
     if alt {
         if let Some(impl_cls) = index.resolve_implementer(t) {
-            return synthesize_value_for_type(&impl_cls.name, param_name, index, source_file, false, is_php, depth + 1, max_depth);
+            return synthesize_value_for_type(&impl_cls.name, param_name, index, source_file, false, profile, depth + 1, max_depth);
         }
     }
     if index.interface_methods.contains_key(t.trim_start_matches('\\')) || t.ends_with("Interface") {
@@ -3788,7 +3813,7 @@ fn build_receiver_peer_dto(
     index: &ProjectIndex,
     source_file: &str,
     alt: bool,
-    is_php: bool,
+    profile: &LanguageProfile,
     max_depth: usize,
 ) -> Option<Value> {
     let type_name = concrete_class.unwrap_or(owner_cls);
@@ -3812,12 +3837,12 @@ fn build_receiver_peer_dto(
                 .enumerate()
                 .map(|(i, fp)| {
                     let nom = df.args.get(i).cloned().unwrap_or_else(|| {
-                        synthesize_value_for_param(fp, index, source_file, false, is_php, 1, max_depth)
+                        synthesize_value_for_param(fp, index, source_file, false, profile, 1, max_depth)
                     });
                     if is_invariant_peer_param(fp) {
                         nom
                     } else {
-                        let mut v = synthesize_value_for_param(fp, index, source_file, true, is_php, 1, max_depth);
+                        let mut v = synthesize_value_for_param(fp, index, source_file, true, profile, 1, max_depth);
                         if v == nom {
                             if let Some(bumped) = bump_contrasting_scalar(&nom) {
                                 v = bumped;
@@ -3860,12 +3885,12 @@ fn build_receiver_peer_dto(
             .iter()
             .map(|cp| {
                 let nom = default_ctor_overrides.get(&cp.name).cloned().unwrap_or_else(|| {
-                    synthesize_value_for_param(cp, index, source_file, false, is_php, 1, max_depth)
+                    synthesize_value_for_param(cp, index, source_file, false, profile, 1, max_depth)
                 });
                 if !alt || is_invariant_peer_param(cp) {
                     nom
                 } else {
-                    let mut v = synthesize_value_for_param(cp, index, source_file, true, is_php, 1, max_depth);
+                    let mut v = synthesize_value_for_param(cp, index, source_file, true, profile, 1, max_depth);
                     if v == nom {
                         if let Some(bumped) = bump_contrasting_scalar(&nom) {
                             v = bumped;
@@ -3881,7 +3906,7 @@ fn build_receiver_peer_dto(
         })
     };
 
-    if !is_php {
+    if profile.emit_dto_source_file {
         if let Some(csf) = concrete_source_file {
             dto["$source_file"] = json!(csf);
         } else if let Some(ce) = cls_entry {
@@ -3910,7 +3935,7 @@ fn synthesize_returned_callable_arg(
     index: &ProjectIndex,
     source_file: &str,
     alt: bool,
-    is_php: bool,
+    profile: &LanguageProfile,
     max_depth: usize,
 ) -> Value {
     let pn = p.name.to_lowercase();
@@ -3952,7 +3977,7 @@ fn synthesize_returned_callable_arg(
         return json!(10);
     }
 
-    synthesize_value_for_param(p, index, source_file, alt, is_php, 0, max_depth)
+    synthesize_value_for_param(p, index, source_file, alt, profile, 0, max_depth)
 }
 
 fn synthesize_mock_return_for_target(effect_target: &str) -> Value {
@@ -4217,7 +4242,7 @@ fn multi_element_collection_for_type(
     count: usize,
     index: &ProjectIndex,
     source_file: &str,
-    is_php: bool,
+    profile: &LanguageProfile,
     max_depth: usize,
 ) -> Value {
     let t = raw_type.trim();
@@ -4246,8 +4271,8 @@ fn multi_element_collection_for_type(
     } else {
         "string"
     };
-    let e0 = synthesize_value_for_type(elem_type, param_name, index, source_file, false, is_php, 1, max_depth);
-    let e1 = synthesize_value_for_type(elem_type, param_name, index, source_file, true, is_php, 1, max_depth);
+    let e0 = synthesize_value_for_type(elem_type, param_name, index, source_file, false, profile, 1, max_depth);
+    let e1 = synthesize_value_for_type(elem_type, param_name, index, source_file, true, profile, 1, max_depth);
     let mut items = vec![e0.clone()];
     if count >= 2 {
         items.push(if e1 != e0 { e1 } else if e0.is_number() { json!(2) } else if e0.is_string() { json!("alt") } else { e0.clone() });
@@ -4914,6 +4939,7 @@ mod tests {
             reads_props: Vec::new(),
             writes_props: Vec::new(),
             mock_call_hints: Vec::new(),
+            line_range: None,
             scenarios: Vec::new(),
         }
     }
@@ -5777,5 +5803,52 @@ mod tests {
         assert_eq!(sse_false.inputs["response"]["props"]["writableEnded"], json!(false));
         let sse_plain_opts = sse_scs.iter().find(|s| s.name == "RouterResponseController_sse_opts_plainOpts_empty").unwrap();
         assert_eq!(sse_plain_opts.inputs["plainOpts"], json!({}));
+
+        // Strictly non-nullable typed PHP parameters with defaults must NOT emit `null` in Pass 3 or 1d-ctor
+        let mut php_non_null = make_target(
+            "Symfony\\Component\\HttpFoundation\\Request::create",
+            vec![
+                ParameterDefinition {
+                    name: "str".to_string(),
+                    param_type: "string".to_string(),
+                    constraints: vec!["nullable_guard".to_string()],
+                    default_value: Some(json!("")),
+                },
+                ParameterDefinition {
+                    name: "length".to_string(),
+                    param_type: "int".to_string(),
+                    constraints: vec![],
+                    default_value: Some(json!(16)),
+                },
+                ParameterDefinition {
+                    name: "optLabel".to_string(),
+                    param_type: "?string".to_string(),
+                    constraints: vec![],
+                    default_value: Some(Value::Null),
+                },
+            ],
+        );
+        php_non_null.kind = TargetKind::Method;
+        php_non_null.signature.constructor_args = vec![
+            ParameterDefinition {
+                name: "query".to_string(),
+                param_type: "array".to_string(),
+                constraints: vec!["nullable_guard".to_string()],
+                default_value: Some(json!([])),
+            },
+            ParameterDefinition {
+                name: "extra".to_string(),
+                param_type: "mixed".to_string(),
+                constraints: vec![],
+                default_value: Some(Value::Null),
+            },
+        ];
+        let php_scs = solver.solve_target_with_index(&php_non_null, "src/Request.php", &ProjectIndex::new());
+        assert!(!php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_opt_str_null"));
+        assert!(!php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_opt_length_null"));
+        assert!(!php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_ctor_query_null"));
+        assert!(php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_opt_optLabel_present"));
+        assert!(php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_ctor_extra_present"));
+        assert!(php_scs.iter().any(|s| s.name == "Symfony_Component_HttpFoundation_Request_create_ctor_extra_null"));
     }
 }

@@ -186,6 +186,12 @@
               "additionalProperties": false
             }
           },
+          "line_range": {
+            "type": ["array", "null"],
+            "items": { "type": "integer", "minimum": 1 },
+            "minItems": 2,
+            "maxItems": 2
+          },
           "scenarios": {
             "type": "array",
             "items": {

@@ -1,14 +1,15 @@
 pub mod config;
 pub mod coverage_feedback;
 pub mod external_extractor;
+pub mod language_driver;
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use autotest_core::{
-    EntrypointScaffolder, FixtureDeduplicator, MergeMode, ProjectIndex, ScenarioDocument,
-    ScenarioMerger, SolverConfig, SymbolicSolver,
+    FixtureDeduplicator, MergeMode, ProjectIndex, ScenarioDocument, ScenarioMerger, SolverConfig,
+    SymbolicSolver,
 };
 pub use config::AutotestConfig;
 
@@ -358,7 +359,7 @@ pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn compute_relative_posix_path(from_dir: &Path, to_file: &Path) -> String {
+pub(crate) fn compute_relative_posix_path(from_dir: &Path, to_file: &Path) -> String {
     let from_comps: Vec<std::path::Component> = from_dir
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
@@ -425,20 +426,6 @@ require_once __DIR__ . '/AutotestHydrator.php';\n";
     Ok(())
 }
 
-/// Detects the installed PHPUnit major version from `vendor/composer/installed.json`.
-fn detect_phpunit_major(dir: &Path) -> Option<u32> {
-    let raw = fs::read_to_string(dir.join("vendor/composer/installed.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let pkgs = v.get("packages").and_then(|p| p.as_array()).or_else(|| v.as_array())?;
-    for p in pkgs {
-        if p.get("name").and_then(|n| n.as_str()) == Some("phpunit/phpunit") {
-            let ver = p.get("version").and_then(|n| n.as_str())?;
-            return ver.trim_start_matches('v').split('.').next()?.parse().ok();
-        }
-    }
-    None
-}
-
 /// Picks the right bridge template for the language / runner / installed runner version.
 fn bridge_code_for(
     dir: &Path,
@@ -447,81 +434,11 @@ fn bridge_code_for(
     scenario_dir: &str,
     hydrator_install: &str,
 ) -> String {
-    let vendored = hydrator_install == "vendor";
-    let bridge_parent = Path::new(&lang_cfg.bridge_file)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
-
-    if lang_name == "typescript" || lang_name == "javascript" {
-        let fw = lang_cfg.test_framework.to_lowercase();
-        let rel_js = compute_relative_posix_path(bridge_parent, Path::new("tests/_autotest/js/index.js"));
-        if fw == "node" {
-            if vendored {
-                EntrypointScaffolder::generate_node_bridge_vendored(scenario_dir, &rel_js)
-            } else {
-                EntrypointScaffolder::generate_node_bridge(scenario_dir)
-            }
-        } else if fw == "jest"
-            && (lang_cfg.bridge_file.ends_with(".js") || lang_cfg.bridge_file.ends_with(".cjs"))
-        {
-            if vendored {
-                EntrypointScaffolder::generate_jest_js_bridge_vendored(scenario_dir, &rel_js)
-            } else {
-                EntrypointScaffolder::generate_jest_js_bridge(scenario_dir)
-            }
-        } else if vendored {
-            EntrypointScaffolder::generate_ts_bridge_vendored(scenario_dir, fw == "vitest", &rel_js)
-        } else {
-            EntrypointScaffolder::generate_ts_bridge(scenario_dir, fw == "vitest")
-        }
-    } else {
-        let rel_php = compute_relative_posix_path(bridge_parent, Path::new("tests/_autotest/php/autoload.php"));
-        let is_legacy = detect_phpunit_major(dir).map(|m| m < 10).unwrap_or(false);
-        if vendored {
-            let code = EntrypointScaffolder::generate_phpunit_bridge_vendored(scenario_dir, &rel_php);
-            if is_legacy {
-                code.replace(
-                    "#[DataProvider('scenarioProvider')]",
-                    "/**\n     * @dataProvider scenarioProvider\n     */",
-                )
-            } else {
-                code
-            }
-        } else if is_legacy {
-            EntrypointScaffolder::generate_phpunit_bridge_legacy(scenario_dir)
-        } else {
-            EntrypointScaffolder::generate_phpunit_bridge(scenario_dir)
-        }
-    }
+    language_driver::LanguageRegistry::driver_for(lang_name).bridge_code(dir, lang_cfg, scenario_dir, hydrator_install)
 }
 
 fn classify_empty_source(content: &str, is_php: bool) -> &'static str {
-    if is_php {
-        let has_class = content.contains("class ");
-        if !has_class && content.contains("interface ") {
-            "interface only (not directly executable)"
-        } else if !has_class && content.contains("trait ") {
-            "trait only (not directly executable)"
-        } else if !has_class && content.contains("enum ") {
-            "enum only (no testable methods)"
-        } else if content.contains("abstract class ") {
-            "abstract class (no concrete public methods)"
-        } else if has_class {
-            "class with no public non-magic methods (e.g. exception/DTO/marker class)"
-        } else {
-            "no extractable classes or functions"
-        }
-    } else if !content.contains("class ") && !content.contains("function ") && !content.contains("=>") {
-        if content.contains("interface ") || content.contains("type ") {
-            "type/interface definitions only"
-        } else if content.contains("export *") || content.contains("export {") {
-            "re-export / barrel file"
-        } else {
-            "no extractable public classes or functions"
-        }
-    } else {
-        "no extractable public classes or functions"
-    }
+    language_driver::LanguageRegistry::driver_for(if is_php { "php" } else { "typescript" }).classify_empty_source(content)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -759,7 +676,9 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                 };
 
                 // Always index interfaces/constants/lookup-tables even if excluded from target generation
-                project_index.index_source_metadata_with_dir(Some(dir), &rel_path_str, &content, is_php);
+                let driver = language_driver::LanguageRegistry::driver_for(if is_php { "php" } else { "typescript" });
+                let profile = driver.profile();
+                project_index.index_source_metadata_for_profile(Some(dir), &rel_path_str, &content, &profile);
 
                 // Scope filtering
                 if !effective_includes.is_empty()

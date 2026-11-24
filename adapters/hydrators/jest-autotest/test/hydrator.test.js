@@ -867,5 +867,51 @@ console.log('  Loader $ref resolution tests passed');
   }
   console.log('  Cross-module static state snapshot/restore test passed');
 
+  // Boxed String / Boolean serialization & hydration test (HtmlEscapedString-like)
+  {
+    const hook = new RecorderHook();
+    const asserter = new OutcomeAsserter();
+    const boxed = new String('hello');
+    boxed.isEscaped = true;
+    boxed.callbacks = undefined;
+    const serialized = hook._serializeValue(boxed);
+    assert.strictEqual(serialized.$type, 'String');
+    assert.strictEqual(serialized.value, 'hello');
+    assert.strictEqual(serialized.$props.isEscaped, true);
+    assert.deepStrictEqual(serialized.$props.callbacks, { $type: 'Undefined' });
+    const hydrated = asserter._hydrateExpectedForActual(serialized, boxed, {}, null);
+    assert.strictEqual(String.prototype.toString.call(hydrated), 'hello');
+    assert.strictEqual(hydrated.isEscaped, true);
+    assert.strictEqual(hydrated.callbacks, undefined);
+    // Legacy index-props format (before $type: 'String' stored value)
+    const legacy = { $type: 'String', $props: { '0': 'h', '1': 'i', isEscaped: true } };
+    const hydratedLegacy = asserter._hydrateExpectedForActual(legacy, boxed, {}, null);
+    assert.strictEqual(String.prototype.toString.call(hydratedLegacy), 'hi');
+    assert.strictEqual(hydratedLegacy.isEscaped, true);
+    const serBool = hook._serializeValue(new Boolean(true));
+    assert.deepStrictEqual(serBool, { $type: 'Boolean', value: true });
+    assert.strictEqual(Boolean.prototype.valueOf.call(asserter._hydrateExpectedForActual(serBool, new Boolean(true), {}, null)), true);
+
+    // Key-order independent assertion for boxed String with extra own properties (Vitest expect-style)
+    const boxedActual = new String('s=""');
+    boxedActual.isEscaped = true;
+    boxedActual.callbacks = [];
+    const boxedRecorded = {
+      outcome: 'return',
+      value: { $type: 'String', value: 's=""', $props: { callbacks: [], isEscaped: true } },
+    };
+    const mockExpect = (got) => ({
+      toBe: (want) => assert.strictEqual(got, want),
+      toEqual: (want) => assert.deepStrictEqual(got, want),
+    });
+    asserter.assert({ outcome: 'return', result: boxedActual }, boxedRecorded, {}, mockExpect);
+
+    const boxedUndef = new String('hello');
+    boxedUndef.isEscaped = true;
+    boxedUndef.callbacks = undefined;
+    asserter.assert({ outcome: 'return', result: boxedUndef }, { outcome: 'return', value: hook._serializeValue(boxedUndef) }, {}, mockExpect);
+  }
+  console.log('  Boxed String / Boolean record/hydrate test passed');
+
   console.log('\nAll @autotest/jest hydrator tests passed!');
 })();

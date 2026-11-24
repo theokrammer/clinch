@@ -140,12 +140,17 @@ class Worker {
           let rawParamsStr = '';
           let returnType = null;
           let fnBody = '';
+          let fnEndOffset = lineOffsets[i] + lines[i].length;
           let returnedCallableParams = [];
 
           if (fnDeclData) {
             rawParamsStr = fnDeclData.rawParams;
             returnType = fnDeclData.returnType;
             fnBody = this._extractBracedBody(source, fnDeclData.braceOffset);
+            const openIdx = source.indexOf('{', fnDeclData.braceOffset);
+            if (openIdx >= 0) {
+              fnEndOffset = openIdx + fnBody.length + 1;
+            }
             returnedCallableParams = this._extractReturnedCallableParams(fnBody, returnType);
           } else {
             rawParamsStr = arrowMatch[2] !== undefined ? arrowMatch[2] : (arrowMatch[3] || '');
@@ -154,14 +159,20 @@ class Worker {
             const arrowEndOffset = lineOffsets[i] + (arrowIdxInLine >= 0 ? arrowIdxInLine + 2 : lines[i].length);
             if (arrowMatch[5]) {
               fnBody = this._extractBracedBody(source, arrowEndOffset);
+              const openIdx = source.indexOf('{', arrowEndOffset);
+              if (openIdx >= 0) {
+                fnEndOffset = openIdx + fnBody.length + 1;
+              }
               returnedCallableParams = this._extractReturnedCallableParams(fnBody, returnType);
             } else {
               const curried = this._extractCurriedArrowBody(source.slice(arrowEndOffset));
               if (curried) {
                 fnBody = curried.fullOuterBody;
+                fnEndOffset = arrowEndOffset + fnBody.length;
                 returnedCallableParams = this._enrichReturnedCallableFromType(curried.innerParams, returnType);
               } else {
                 fnBody = source.slice(arrowEndOffset).split('\n')[0] || '';
+                fnEndOffset = arrowEndOffset + fnBody.length;
                 returnedCallableParams = this._extractReturnedCallableFromType(returnType);
               }
             }
@@ -173,6 +184,8 @@ class Worker {
           const params = this._parseParams(rawParamsStr);
           this._extractParamConstraints(fnBody, params);
           const meta = this._extractBodyMetadata(fnBody, params, []);
+          const startLine = i + 1;
+          const endLine = Math.max(startLine, this._lineAtOffset(source, fnEndOffset));
           targets.push({
             id: fnName,
             kind: 'function',
@@ -191,6 +204,7 @@ class Worker {
             reads_props: [],
             writes_props: [],
             mock_call_hints: [],
+            line_range: [startLine, endLine],
             scenarios: []
           });
         }
@@ -212,6 +226,10 @@ class Worker {
           const returnedCallableParams = this._extractReturnedCallableParams(methodBody, returnType);
           this._extractParamConstraints(methodBody, params);
           const meta = this._extractBodyMetadata(methodBody, params, constructorArgs);
+          const startLine = i + 1;
+          const openIdx = source.indexOf('{', lineOffsets[i]);
+          const endOffset = openIdx >= 0 ? openIdx + methodBody.length + 1 : lineOffsets[i] + lines[i].length;
+          const endLine = Math.max(startLine, this._lineAtOffset(source, endOffset));
 
           targets.push({
             id: `${currentClass}.${methodName}`,
@@ -231,8 +249,28 @@ class Worker {
             reads_props: meta.reads_props,
             writes_props: meta.writes_props,
             mock_call_hints: meta.mock_call_hints,
+            line_range: [startLine, endLine],
             scenarios: []
           });
+        }
+      }
+    }
+
+    // Bottom-of-file export promotion: `export { Local as Alias }` renames the target id prefix.
+    const exportListRe = /^\s*export\s*\{([^}]*)\}\s*(from\b)?/gm;
+    let exm;
+    while ((exm = exportListRe.exec(source)) !== null) {
+      if (exm[2]) continue;
+      for (const rawItem of exm[1].split(',')) {
+        const item = rawItem.trim();
+        if (!item || item.startsWith('type ')) continue;
+        const parts = item.split(/\s+as\s+/);
+        const local = parts[0].trim();
+        const alias = (parts[1] || parts[0]).trim();
+        if (!alias || alias === 'default' || alias === local) continue;
+        for (const t of targets) {
+          if (t.id === local) t.id = alias;
+          else if (t.id.startsWith(local + '.')) t.id = alias + t.id.slice(local.length);
         }
       }
     }
@@ -248,6 +286,15 @@ class Worker {
       targets,
       diagnostics
     };
+  }
+
+  _lineAtOffset(source, offset) {
+    const hi = Math.max(0, Math.min(offset, source.length));
+    let count = 1;
+    for (let i = 0; i < hi; i++) {
+      if (source.charCodeAt(i) === 10) count++;
+    }
+    return count;
   }
 
   _extractBracedBody(source, fromIndex) {
@@ -863,17 +910,27 @@ class Worker {
 
   _extractStructSamples(body, esc) {
     const unesc = s => s.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r');
-    const collect = (re) => {
+    const collect = (re, accept) => {
       const arr = [];
       let m;
       while ((m = re.exec(body)) !== null) {
+        if (accept && !accept(m)) continue;
         const tok = unesc(m[1]);
         if (!arr.includes(tok)) arr.push(tok);
       }
       return arr;
     };
     const splitDelims = collect(new RegExp(`\\b${esc}\\.split\\s*\\(\\s*['"]([^'"]{1,8})['"]`, 'g'));
-    const searchTokens = collect(new RegExp(`\\b${esc}\\.(?:indexOf|lastIndexOf|includes)\\s*\\(\\s*['"]([^'"]{1,16})['"]`, 'g'));
+    const guardsThrow = (end) => {
+      const tail = body.slice(end, end + 160);
+      const stmtEnd = tail.includes(';') ? tail.indexOf(';') : tail.length;
+      const b = tail.indexOf('{');
+      const afterIf = b !== -1 && b < stmtEnd + 40 ? tail.slice(b) : '';
+      const t = afterIf.indexOf('throw ');
+      const r = afterIf.indexOf('return ');
+      return t !== -1 && (r === -1 || t < r);
+    };
+    const searchTokens = collect(new RegExp(`\\b${esc}\\.(?:indexOf|lastIndexOf|includes)\\s*\\(\\s*['"]([^'"]{1,16})['"]`, 'g'), (m) => !m[1].includes('\\\\') && !guardsThrow(m.index + m[0].length));
     const prefixes = collect(new RegExp(`\\b${esc}\\.startsWith\\s*\\(\\s*['"]([^'"]{1,16})['"]`, 'g'));
     const suffixes = collect(new RegExp(`\\b${esc}\\.endsWith\\s*\\(\\s*['"]([^'"]{1,16})['"]`, 'g'));
 

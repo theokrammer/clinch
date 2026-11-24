@@ -137,7 +137,7 @@ impl StagingManager {
                             new_scenario.insert("mode".to_string(), serde_json::Value::String("recorded".to_string()));
                             new_scenario.insert("locked".to_string(), serde_json::Value::Bool(false));
                             new_scenario.insert("stale".to_string(), serde_json::Value::Bool(false));
-                            new_scenario.insert("inputs".to_string(), serde_json::Value::Array(vec![]));
+                            new_scenario.insert("inputs".to_string(), serde_json::Value::Object(serde_json::Map::new()));
                             new_scenario.insert("expected".to_string(), expected_val);
                             scenarios.push(serde_json::Value::Object(new_scenario));
                         }

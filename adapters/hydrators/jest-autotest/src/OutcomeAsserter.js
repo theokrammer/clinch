@@ -119,6 +119,21 @@ class OutcomeAsserter {
         if (expect) {
           expect(Number.isNaN(normalizedActual.getTime())).toBe(true);
         }
+      } else if (
+        (normalizedActual instanceof String && expectedValue instanceof String)
+        || (normalizedActual instanceof Boolean && expectedValue instanceof Boolean)
+      ) {
+        const actualPrim = normalizedActual.valueOf();
+        const expectedPrim = expectedValue.valueOf();
+        const actualProps = this._extractBoxedExtraProps(normalizedActual);
+        const expectedProps = this._extractBoxedExtraProps(expectedValue);
+        if (expect) {
+          expect(actualPrim).toBe(expectedPrim);
+          expect(actualProps).toEqual(expectedProps);
+        } else {
+          this._assertDeepEqual(actualPrim, expectedPrim);
+          this._assertDeepEqual(actualProps, expectedProps);
+        }
       } else if (expect) {
         expect(normalizedActual).toEqual(expectedValue);
       } else {
@@ -223,6 +238,29 @@ class OutcomeAsserter {
       if (type === 'Number') {
         return Number(rawExpected.value);
       }
+      if (type === 'String') {
+        const props = rawExpected['$props'] && typeof rawExpected['$props'] === 'object' ? rawExpected['$props'] : null;
+        let prim = typeof rawExpected.value === 'string' ? rawExpected.value : '';
+        if (typeof rawExpected.value !== 'string' && props) {
+          let i = 0;
+          while (Object.prototype.hasOwnProperty.call(props, String(i)) && typeof props[String(i)] === 'string') {
+            prim += props[String(i)];
+            i++;
+          }
+        }
+        const strObj = new String(prim);
+        if (props) {
+          for (const [k, v] of Object.entries(props)) {
+            const n = Number(k);
+            if (Number.isInteger(n) && n >= 0 && n < prim.length && String(n) === k) continue;
+            strObj[k] = this._hydrateExpectedForActual(v, actual ? actual[k] : undefined, classRegistry, expect);
+          }
+        }
+        return strObj;
+      }
+      if (type === 'Boolean') {
+        return new Boolean(Boolean(rawExpected.value));
+      }
       if (type === 'Date' || type === 'DateTimeImmutable') {
         if (rawExpected.value === 'NaN') return new Date(NaN);
         return new Date(rawExpected.value || Date.now());
@@ -301,6 +339,21 @@ class OutcomeAsserter {
       );
     }
     return out;
+  }
+
+  _extractBoxedExtraProps(boxed) {
+    const props = {};
+    if (!boxed || typeof boxed !== 'object') return props;
+    const isStr = boxed instanceof String;
+    const len = isStr ? boxed.length : 0;
+    for (const k of Object.keys(boxed).sort()) {
+      if (isStr) {
+        const n = Number(k);
+        if (Number.isInteger(n) && n >= 0 && n < len && String(n) === k) continue;
+      }
+      props[k] = boxed[k];
+    }
+    return props;
   }
 
   _normalizeNegativeZero(val, depth = 0) {

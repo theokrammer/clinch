@@ -142,7 +142,7 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
   for (const full of files) {{
     const content = JSON.parse(fs.readFileSync(full, 'utf-8'));
     const srcFile = ((content.source && content.source.file) || '').toLowerCase();
-    if (srcFile.endsWith('.php')) {{
+    if (srcFile && !/\.(?:[mc]?[jt]sx?)$/.test(srcFile)) {{
       continue;
     }}
     for (const target of content.targets || []) {{
@@ -227,7 +227,7 @@ function collectScenarios(dir: string, fileFilter?: string, indexFilter?: number
   for (const full of files) {{
     const content = JSON.parse(fs.readFileSync(full, 'utf-8'));
     const srcFile = ((content.source && content.source.file) || '').toLowerCase();
-    if (srcFile.endsWith('.php')) {{
+    if (srcFile && !/\.(?:[mc]?[jt]sx?)$/.test(srcFile)) {{
       continue;
     }}
     for (const target of content.targets || []) {{
@@ -316,7 +316,7 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
   for (const full of files) {{
     const content = JSON.parse(fs.readFileSync(full, 'utf-8'));
     const srcFile = ((content.source && content.source.file) || '').toLowerCase();
-    if (srcFile.endsWith('.php')) {{
+    if (srcFile && !/\.(?:[mc]?[jt]sx?)$/.test(srcFile)) {{
       continue;
     }}
     for (const target of content.targets || []) {{
@@ -429,5 +429,20 @@ mod tests {
         );
         assert!(node_esm.contains("require('../tests/_autotest/js/index.js')"));
         assert!(!node_esm.contains("require('@autotest/jest')"));
+    }
+
+    #[test]
+    fn test_bridges_use_extension_allowlist_for_polyglot_repos() {
+        let php = EntrypointScaffolder::generate_phpunit_bridge("tests/scenarios");
+        assert!(php.contains("!str_ends_with($srcFile, '.php')"));
+
+        let jest_js = EntrypointScaffolder::generate_jest_js_bridge("tests/scenarios");
+        assert!(jest_js.contains(r"!/\.(?:[mc]?[jt]sx?)$/.test(srcFile)"));
+
+        let ts_vitest = EntrypointScaffolder::generate_ts_bridge("tests/scenarios", true);
+        assert!(ts_vitest.contains(r"!/\.(?:[mc]?[jt]sx?)$/.test(srcFile)"));
+
+        let node_esm = EntrypointScaffolder::generate_node_bridge("tests/scenarios");
+        assert!(node_esm.contains(r"!/\.(?:[mc]?[jt]sx?)$/.test(srcFile)"));
     }
 }

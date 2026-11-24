@@ -659,10 +659,16 @@ fn synthesize_targeted_scenarios_from_coverage(
                 .rsplit(|c| c == ':' || c == '.')
                 .next()
                 .unwrap_or(&target.id);
-            let Some(&(start_line, end_line)) = short_cls_method
-                .as_deref()
-                .and_then(|k| method_ranges.get(k))
-                .or_else(|| method_ranges.get(method_name))
+            let Some((start_line, end_line)) = target
+                .line_range
+                .map(|[a, b]| (a, b))
+                .or_else(|| {
+                    short_cls_method
+                        .as_deref()
+                        .and_then(|k| method_ranges.get(k))
+                        .or_else(|| method_ranges.get(method_name))
+                        .copied()
+                })
             else {
                 continue;
             };
@@ -986,7 +992,7 @@ fn synthesize_scenario_for_snippet(
 ) -> Option<ScenarioDefinition> {
     let base = target.scenarios.first()?.clone();
     let target_prefix = target.id.replace("::", "_").replace('\\', "_").replace('.', "_");
-    let is_php = target.id.contains("::") || src_rel.ends_with(".php");
+    let is_php = autotest_core::LanguageProfile::infer(src_rel, &target.id).is_php();
     let line_num = target_cov.line;
     let arm_suffix = target_cov
         .missed_arm
@@ -1844,6 +1850,7 @@ mod tests {
             reads_props: vec![],
             writes_props: vec![],
             mock_call_hints: vec![],
+            line_range: None,
             scenarios: vec![ScenarioDefinition {
                 name: "base".to_string(),
                 mode: ScenarioMode::SymbolicContract,

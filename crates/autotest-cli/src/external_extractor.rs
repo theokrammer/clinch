@@ -33,7 +33,7 @@ impl ExternalExtractorClient {
             return None;
         }
         if let Some(cmd_rest) = trimmed.strip_prefix("external:") {
-            let parts: Vec<String> = cmd_rest.split_whitespace().map(|s| s.to_string()).collect();
+            let parts = split_shell_words(cmd_rest);
             if parts.is_empty() {
                 return None;
             }
@@ -51,7 +51,15 @@ impl ExternalExtractorClient {
                 "phpstan-extractor/bin/phpstan-extractor",
                 "phpstan-extractor",
             ),
-            _ => return None,
+            other => {
+                // Generic `rpc:<name>`: look for `<name>/bin/<name>` next to the project, else a PATH executable.
+                let name = other.strip_prefix("rpc:").filter(|n| !n.is_empty() && !n.contains(char::is_whitespace))?;
+                let rel = format!("{name}/bin/{name}");
+                if let Some(script_path) = find_extractor_script(&rel, project_dir) {
+                    return Some((script_path.to_string_lossy().to_string(), Vec::new()));
+                }
+                return Some((name.to_string(), Vec::new()));
+            }
         };
 
         if let Some(script_path) = find_extractor_script(worker_rel, project_dir) {
@@ -288,4 +296,83 @@ fn normalize_target_json(mut val: Value) -> Value {
         }
     }
     val
+}
+
+/// Minimal shell-style word splitting supporting single/double quotes and backslash escapes.
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some('"') if c == '\\' => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                in_word = true;
+            }
+            None if c == '\\' => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    in_word = true;
+                }
+            }
+            None if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn external_spec_honors_quotes() {
+        let (prog, args) =
+            ExternalExtractorClient::resolve_worker_command("external:python3 \"my worker.py\" --flag", Path::new("."))
+                .unwrap();
+        assert_eq!(prog, "python3");
+        assert_eq!(args, vec!["my worker.py".to_string(), "--flag".to_string()]);
+    }
+
+    #[test]
+    fn generic_rpc_name_falls_back_to_path_executable() {
+        let (prog, args) =
+            ExternalExtractorClient::resolve_worker_command("rpc:zz-no-such-extractor", Path::new("/nonexistent")).unwrap();
+        assert_eq!(prog, "zz-no-such-extractor");
+        assert!(args.is_empty());
+        assert!(ExternalExtractorClient::resolve_worker_command("bogus", Path::new(".")).is_none());
+    }
+
+    #[test]
+    fn normalize_target_json_preserves_line_range() {
+        let raw = serde_json::json!({
+            "id": "OrderService.create",
+            "kind": "method",
+            "line_range": [12, 24]
+        });
+        let normalized = normalize_target_json(raw);
+        let parsed: TargetDefinition = serde_json::from_value(normalized).unwrap();
+        assert_eq!(parsed.line_range, Some([12, 24]));
+    }
 }

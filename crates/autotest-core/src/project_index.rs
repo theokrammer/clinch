@@ -209,14 +209,33 @@ impl ProjectIndex {
         content: &str,
         is_php: bool,
     ) {
-        if is_php {
-            self.index_php_interfaces(content);
-            self.index_php_enums(content);
-            self.index_php_lookup_tables(project_dir, source_file, content);
+        let profile = if is_php {
+            crate::language::LanguageProfile::php()
         } else {
-            self.index_ts_constants_and_interfaces(content);
-            self.index_ts_enums_and_literals(content);
-            self.index_ts_lookup_tables(source_file, content);
+            crate::language::LanguageProfile::typescript()
+        };
+        self.index_source_metadata_for_profile(project_dir, source_file, content, &profile);
+    }
+
+    pub fn index_source_metadata_for_profile(
+        &mut self,
+        project_dir: Option<&std::path::Path>,
+        source_file: &str,
+        content: &str,
+        profile: &crate::language::LanguageProfile,
+    ) {
+        match profile.id {
+            crate::language::LangId::Php => {
+                self.index_php_interfaces(content);
+                self.index_php_enums(content);
+                self.index_php_lookup_tables(project_dir, source_file, content);
+            }
+            crate::language::LangId::TypeScript | crate::language::LangId::JavaScript => {
+                self.index_ts_constants_and_interfaces(content);
+                self.index_ts_enums_and_literals(content);
+                self.index_ts_lookup_tables(source_file, content);
+            }
+            crate::language::LangId::Custom(_) => {}
         }
     }
 
@@ -1889,6 +1908,7 @@ mod tests {
             reads_props: vec![],
             writes_props: vec!["connected".to_string()],
             mock_call_hints: vec![],
+            line_range: None,
             scenarios: vec![],
         });
         idx.index_document(&base_doc);

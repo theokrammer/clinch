@@ -271,3 +271,10 @@ Wire the new language into `crates/autotest-cli`:
 - **Uninitialized Readonly / Final Objects**: Never pass `newInstanceWithoutConstructor()` (or raw `Object.create`) into typed methods when static factories or constructors are available; prefer `static_factories` or constructor invocation.
 - **Non-Deterministic Outputs**: Always tag RNG, UUID, and clock calls as `rng`/`clock_read` side effects (or detect random/opaque runtime types in `RecorderHook`) so `expected` asserts `type` rather than a changing literal value.
 - **Variadic Parameters**: Strip `...` in the extractor, tag the parameter with `"variadic"`, and unpack list arguments in `TargetInvoker` / `DtoHydrator` only when the parameter type does not accept a raw array.
+
+## Language seams (multi-language readiness)
+
+- **`LanguageProfile`** (`crates/autotest-core/src/language.rs`): per-language solver switches (enum style, whether DTOs carry `$source_file`, etc.). Add a constructor (e.g. `LanguageProfile::go()`) and a match arm in `from_lang_name` / `infer`; the solver no longer branches on `is_php`.
+- **`LanguageDriver` / `LanguageRegistry`** (`crates/autotest-cli/src/language_driver.rs`): per-language bridge scaffolding (`bridge_code`) and empty-source classification. A new language implements the trait and adds one arm in `LanguageRegistry::driver_for` (and `all`).
+- **`line_range`** (optional `TargetDefinition` field, `[start_line, end_line]`, 1-based): extractors should emit it. `--coverage-guided` uses it to map uncovered lines to targets and only falls back to brace-based heuristics when it is absent.
+- **External extractors**: `rpc:<name>` resolves `<name>/bin/<name>` (searched from the project dir) or a `<name>` executable on `PATH`. `external:<cmd> [args]` supports shell-style quoting (`external:python3 "my worker.py" --flag`).

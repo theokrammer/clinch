@@ -221,3 +221,24 @@ assert(structT.signature.parameters[0].constraints.includes('struct_sample:a=1;b
 assert(structT.signature.parameters[1].constraints.includes('struct_sample:{a,b}'));
 
 console.log('All ts-extractor worker tests passed!');
+
+// Test 7: bottom-of-file export alias promotion + throw-guard struct sample hardening
+const aliasTs = `
+class Hono {
+  run(a: string): string {
+    if (a.includes('x')) { throw new Error('bad') }
+    return a
+  }
+}
+export { Hono as HonoBase }
+`;
+const aliasRes = worker.handleRequest({
+  jsonrpc: '2.0',
+  id: 7,
+  method: 'extract_file',
+  params: { file_path: 'src/hono.ts', source_content: aliasTs }
+});
+const aliasT = aliasRes.result.targets.find(t => t.id === 'HonoBase.run');
+assert(aliasT, 'export { Hono as HonoBase } should rename Hono.run to HonoBase.run');
+assert(!aliasT.signature.parameters[0].constraints.some(c => c.startsWith('struct_sample:')), 'throw-guard token must not seed struct_sample');
+assert.deepStrictEqual(aliasT.line_range, [3, 6]);

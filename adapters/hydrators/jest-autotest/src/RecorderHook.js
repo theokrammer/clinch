@@ -436,6 +436,29 @@ class RecorderHook {
         return { $type: value.constructor ? value.constructor.name : 'Error', $error: true, $props: props };
       }
 
+      if (value instanceof String) {
+        const extraProps = {};
+        let hasExtra = false;
+        const len = value.length;
+        for (const k of Object.keys(value)) {
+          const n = Number(k);
+          if (Number.isInteger(n) && n >= 0 && n < len && String(n) === k) continue;
+          try {
+            extraProps[k] = this._serializeValue(value[k], depth + 1, seen);
+          } catch (_) {
+            extraProps[k] = null;
+          }
+          hasExtra = true;
+        }
+        return hasExtra
+          ? { $type: 'String', value: value.valueOf(), $props: extraProps }
+          : { $type: 'String', value: value.valueOf() };
+      }
+
+      if (value instanceof Boolean) {
+        return { $type: 'Boolean', value: value.valueOf() };
+      }
+
       if (value.constructor && value.constructor.name !== 'Object') {
         const obj = { $type: value.constructor.name, $props: {} };
         for (const key of Object.keys(value)) {

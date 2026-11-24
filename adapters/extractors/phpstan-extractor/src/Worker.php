@@ -87,6 +87,7 @@ final class Worker
                 if ($classBody === null) {
                     continue;
                 }
+                $classBodyStart = $openBracePos + 1;
                 $classSpans[] = [$openBracePos, $openBracePos + strlen($classBody) + 2];
 
                 $implements = [];
@@ -167,10 +168,15 @@ final class Worker
 
                         $docblock = $this->extractPrecedingDocblock(substr($classBody, 0, $mFull[1]));
                         $methodBody = '';
+                        $bracePos = null;
                         if ($rtMatch[2][0] === '{') {
                             $bracePos = $afterClose + $rtMatch[2][1];
                             $methodBody = $this->extractBracedSlice($classBody, $bracePos) ?? '';
                         }
+                        $absStart = $classBodyStart + $mFull[1];
+                        $absEnd = $bracePos !== null ? ($classBodyStart + $bracePos + strlen($methodBody) + 1) : $absStart;
+                        $startLine = $this->lineAtOffset($source, $absStart);
+                        $endLine = max($startLine, $this->lineAtOffset($source, $absEnd));
                         $params = $this->parseParams($rawParams, $docblock, $useMap, $methodBody);
                         $returnedCallableParams = $this->extractReturnedCallableParams($methodBody, $docblock, $useMap);
 
@@ -199,6 +205,7 @@ final class Worker
                             'params' => $params,
                             'return_type' => $returnType,
                             'returned_callable_params' => $returnedCallableParams,
+                            'line_range' => [$startLine, $endLine],
                             'body' => $methodBody,
                         ];
                     }
@@ -227,6 +234,7 @@ final class Worker
                         'reads_props' => $meta['reads_props'],
                         'writes_props' => $meta['writes_props'],
                         'mock_call_hints' => $meta['mock_call_hints'],
+                        'line_range' => $pm['line_range'],
                         'scenarios' => [],
                     ];
                 }
@@ -271,6 +279,8 @@ final class Worker
                     : $nativeRt;
                 $meta = $this->extractBodyMetadata($fnBody, $params, [], $fnName);
                 $fnId = $namespace !== '' ? $namespace . '\\' . $fnName : $fnName;
+                $fnStartLine = $this->lineAtOffset($source, $pos);
+                $fnEndLine = max($fnStartLine, $this->lineAtOffset($source, $bracePos + strlen($fnBody) + 1));
 
                 $targets[] = [
                     'id' => $fnId,
@@ -293,6 +303,7 @@ final class Worker
                     'reads_props' => [],
                     'writes_props' => [],
                     'mock_call_hints' => [],
+                    'line_range' => [$fnStartLine, $fnEndLine],
                     'scenarios' => [],
                 ];
             }
@@ -1100,6 +1111,12 @@ final class Worker
             $out[] = $cur;
         }
         return $out;
+    }
+
+    private function lineAtOffset(string $source, int $offset): int
+    {
+        $len = max(0, min($offset, strlen($source)));
+        return $len === 0 ? 1 : substr_count($source, "\n", 0, $len) + 1;
     }
 
     private function extractPrecedingDocblock(string $before): ?string

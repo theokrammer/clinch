@@ -201,6 +201,8 @@ assert($byId['App\\Advanced\\AbstractWorker::clear']['signature']['is_abstract']
 assert(in_array('state', $byId['App\\Advanced\\AbstractWorker::clear']['writes_props'], true));
 
 $pipe = $byId['App\\Advanced\\AbstractWorker::pipeline'];
+assert(isset($pipe['line_range']) && is_array($pipe['line_range']) && count($pipe['line_range']) === 2);
+assert($pipe['line_range'][0] >= 1 && $pipe['line_range'][1] >= $pipe['line_range'][0]);
 assert($pipe['signature']['is_abstract'] === true);
 assert(in_array('cb_return:App\\Dto\\Outcome', $pipe['signature']['parameters'][0]['constraints'], true));
 assert(in_array('cb_return:bool', $pipe['signature']['parameters'][1]['constraints'], true));

@@ -47,6 +47,7 @@ pub struct PhpMethodMetadata {
     pub reads_props: Vec<String>,
     pub writes_props: Vec<String>,
     pub mock_call_hints: Vec<MockCallHint>,
+    pub line_range: Option<[usize; 2]>,
 }
 
 pub struct PhpExtractor;
@@ -111,6 +112,7 @@ impl PhpExtractor {
                     reads_props: method.reads_props.clone(),
                     writes_props: method.writes_props.clone(),
                     mock_call_hints: method.mock_call_hints.clone(),
+                    line_range: method.line_range,
                     scenarios: Vec::new(),
                 };
 
@@ -158,6 +160,7 @@ impl PhpExtractor {
                 reads_props: Vec::new(),
                 writes_props: Vec::new(),
                 mock_call_hints: method.mock_call_hints.clone(),
+                line_range: method.line_range,
                 scenarios: Vec::new(),
             });
         }
@@ -890,6 +893,18 @@ impl PhpExtractor {
         None
     }
 
+    /// 1-based line number of byte offset `off` in `content`.
+    fn line_at(content: &str, off: usize) -> usize {
+        let off = off.min(content.len());
+        content.as_bytes()[..off].iter().filter(|&&b| b == b'\n').count() + 1
+    }
+
+    /// Byte offset (in `content`) just past the closing brace of `body`, a subslice of `content`.
+    fn subslice_end(content: &str, body: &str) -> usize {
+        let start = (body.as_ptr() as usize).saturating_sub(content.as_ptr() as usize);
+        (start + body.len() + 1).min(content.len())
+    }
+
     fn extract_structural_string_samples(scope: &str, escaped_param: &str) -> Vec<String> {
         let mut explode_delims: Vec<String> = Vec::new();
         let mut contains_tokens: Vec<String> = Vec::new();
@@ -897,7 +912,11 @@ impl PhpExtractor {
         let mut suffixes: Vec<String> = Vec::new();
 
         let push_unique = |vec: &mut Vec<String>, val: String| {
-            if !val.is_empty() && !vec.contains(&val) {
+            if !val.is_empty()
+                && !val.contains('\\')
+                && !val.chars().any(|c| c.is_control())
+                && !vec.contains(&val)
+            {
                 vec.push(val);
             }
         };
@@ -917,6 +936,21 @@ impl PhpExtractor {
             escaped_param
         )) {
             for cap in re.captures_iter(scope) {
+                // Skip tokens that merely guard a `throw` (they select the failing path).
+                let end = cap.get(0).unwrap().end();
+                let mut hi = (end + 160).min(scope.len());
+                while hi > end && !scope.is_char_boundary(hi) {
+                    hi -= 1;
+                }
+                let tail = &scope[end..hi];
+                let stmt_end = tail.find(';').unwrap_or(tail.len());
+                let after_if = tail.find('{').filter(|&b| b < stmt_end + 40).map(|b| &tail[b..]).unwrap_or("");
+                let throw_pos = after_if.find("throw ");
+                let ret_pos = after_if.find("return ");
+                let guards_throw = matches!((throw_pos, ret_pos), (Some(t), Some(r)) if t < r) || (throw_pos.is_some() && ret_pos.is_none());
+                if guards_throw {
+                    continue;
+                }
                 if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
                     push_unique(&mut contains_tokens, m.as_str().to_string());
                 }
@@ -948,6 +982,16 @@ impl PhpExtractor {
             && prefixes.is_empty()
             && suffixes.is_empty()
         {
+            let preg = Regex::new(&format!(
+                r"preg_(?:match|match_all|replace|replace_callback|split|grep)\s*\(\s*\$(?:this->)?{}\b",
+                escaped_param
+            ));
+            let lname = escaped_param.to_ascii_lowercase();
+            let is_dynamic_preg = (lname.contains("regexp") || matches!(lname.as_str(), "regex" | "pattern"))
+                && scope.contains("preg_");
+            if is_dynamic_preg || preg.map(|re| re.is_match(scope)).unwrap_or(false) {
+                return vec!["/test/".to_string()];
+            }
             return Vec::new();
         }
 
@@ -1347,6 +1391,10 @@ impl PhpExtractor {
                     reads_props: Vec::new(),
                     writes_props: Vec::new(),
                     mock_call_hints: Vec::new(),
+                    line_range: Some([
+                        Self::line_at(content, whole.start()),
+                        Self::line_at(content, Self::subslice_end(content, body).max(whole.end())),
+                    ]),
                 },
             ));
         }
@@ -1406,6 +1454,7 @@ impl PhpExtractor {
         for (class_name, is_abstract, implements) in class_headers {
             let class_content = Self::extract_class_body(content, &class_name).unwrap_or(content);
             let regex_consts = Self::harvest_php_regex_consts(class_content);
+            let class_off = (class_content.as_ptr() as usize).saturating_sub(content.as_ptr() as usize);
 
             let mut constructor_params = Vec::new();
             let mut private_constructor = false;
@@ -1610,6 +1659,17 @@ impl PhpExtractor {
                     reads_props,
                     writes_props,
                     mock_call_hints,
+                    line_range: Some([
+                        Self::line_at(content, class_off + m_start),
+                        Self::line_at(
+                            content,
+                            if method_body.is_empty() {
+                                class_off + after_close
+                            } else {
+                                Self::subslice_end(content, method_body)
+                            },
+                        ),
+                    ]),
                 });
             }
 
@@ -2124,6 +2184,20 @@ impl PhpExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_php_line_ranges_and_structural_sample_hardening() {
+        let src = "<?php\nnamespace A;\nclass K {\n    public function a(string $u): string {\n        if (strpos($u, '\\\\') !== false) {\n            throw new \\Exception('x');\n        }\n        return $u;\n    }\n    public function b(string $p): int {\n        return preg_match($p, 'x');\n    }\n    public function c(string $fromRegexp): string {\n        $match = 'preg_replace';\n        return $match($fromRegexp, 'y', 'x');\n    }\n}\n";
+        let classes = PhpExtractor::parse_php(src).unwrap();
+        let m = &classes[0].methods[0];
+        assert_eq!(m.line_range, Some([4, 9]));
+        let a = &m.parameters[0];
+        assert!(!a.constraints.iter().any(|c| c.contains('\\')), "{:?}", a.constraints);
+        let b = &classes[0].methods[1].parameters[0];
+        assert!(b.constraints.iter().any(|c| c == "struct_sample:/test/"), "{:?}", b.constraints);
+        let c = &classes[0].methods[2].parameters[0];
+        assert!(c.constraints.iter().any(|x| x == "struct_sample:/test/"), "{:?}", c.constraints);
+    }
 
     #[test]
     fn test_php_variadic_private_ctor_match_and_phpdoc() {

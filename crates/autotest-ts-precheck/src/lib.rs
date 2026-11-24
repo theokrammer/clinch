@@ -50,6 +50,7 @@ pub struct TsMethodMetadata {
     pub reads_props: Vec<String>,
     pub writes_props: Vec<String>,
     pub mock_call_hints: Vec<MockCallHint>,
+    pub line_range: Option<[usize; 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +69,7 @@ pub struct TsFunctionMetadata {
     pub has_catch_block: bool,
     pub emitted_events: Vec<String>,
     pub mock_call_hints: Vec<MockCallHint>,
+    pub line_range: Option<[usize; 2]>,
 }
 
 pub struct TsPrecheckExtractor;
@@ -76,6 +78,8 @@ impl TsPrecheckExtractor {
     pub fn extract_source(file_path: &str, content: &str) -> Result<ScenarioDocument, TsExtractorError> {
         let (classes, interfaces, functions) = Self::parse_typescript(content)?;
         let (impl_hash, _public_contract_hash) = Self::compute_hashes(content, &classes, &interfaces, &functions);
+        let clean_for_globals = Self::strip_decorators(&Self::strip_comments(content));
+        let non_node_global = Self::has_top_level_non_node_global(&clean_for_globals);
 
         let mut targets = Vec::new();
         let mut dependencies = BTreeMap::new();
@@ -143,6 +147,7 @@ impl TsPrecheckExtractor {
                     reads_props: method.reads_props.clone(),
                     writes_props: method.writes_props.clone(),
                     mock_call_hints: method.mock_call_hints.clone(),
+                    line_range: method.line_range,
                     scenarios: Vec::new(),
                 });
             }
@@ -176,6 +181,7 @@ impl TsPrecheckExtractor {
                 reads_props: Vec::new(),
                 writes_props: Vec::new(),
                 mock_call_hints: func.mock_call_hints.clone(),
+                line_range: func.line_range,
                 scenarios: Vec::new(),
             });
         }
@@ -185,6 +191,22 @@ impl TsPrecheckExtractor {
         } else {
             "oxc-parser@1.0.0"
         };
+
+        if non_node_global {
+            for target in &mut targets {
+                if !target
+                    .detected_side_effects
+                    .iter()
+                    .any(|e| e.target == "runtime.non_node_global")
+                {
+                    target.detected_side_effects.push(DetectedSideEffect {
+                        effect_type: "unmockable_side_effect".to_string(),
+                        target: "runtime.non_node_global".to_string(),
+                        mockable: false,
+                    });
+                }
+            }
+        }
 
         Ok(ScenarioDocument {
             schema: Some("https://autotest.dev/schema/scenario.v1.schema.json".to_string()),
@@ -414,15 +436,42 @@ impl TsPrecheckExtractor {
                 r"(?m)^\s*((?:(?:public|private|protected|static|async|readonly|override|abstract|get|set)\s+)*)(\w+)\s*(?:<[^;{]+?>)?\s*\("
             ).unwrap();
 
+            // Candidates: (match_start, name_offset, modifiers, name, open_paren_idx, is_arrow_field)
+            let mut method_cands: Vec<(usize, usize, String, String, usize, bool)> = Vec::new();
             for m_cap in method_re.captures_iter(&class_body) {
                 let full_match = m_cap.get(0).unwrap();
-                let match_start = full_match.start();
+                let lead = full_match.as_str().len() - full_match.as_str().trim_start().len();
+                method_cands.push((
+                    full_match.start(),
+                    full_match.start() + lead,
+                    m_cap.get(1).map_or("", |m| m.as_str()).to_string(),
+                    m_cap[2].to_string(),
+                    full_match.end() - 1,
+                    false,
+                ));
+            }
+            // Class-field arrow methods: `name = (args): T => { ... }` / `name: Type = <T>(args) => { ... }`
+            let field_arrow_re = Regex::new(
+                r"(?m)^\s*((?:(?:public|private|protected|static|readonly|override)\s+)*)(\w+)\s*(?::\s*[^=\n]+?)?=\s*(?:async\s+)?(?:<[^()]*?>\s*)?\("
+            ).unwrap();
+            for m_cap in field_arrow_re.captures_iter(&class_body) {
+                let full_match = m_cap.get(0).unwrap();
+                let lead = full_match.as_str().len() - full_match.as_str().trim_start().len();
+                method_cands.push((
+                    full_match.start(),
+                    full_match.start() + lead,
+                    m_cap.get(1).map_or("", |m| m.as_str()).to_string(),
+                    m_cap[2].to_string(),
+                    full_match.end() - 1,
+                    true,
+                ));
+            }
+
+            for (match_start, name_off, modifiers, method_name, open_paren_idx, is_arrow_field) in method_cands {
+                let modifiers = modifiers.as_str();
                 if Self::brace_depth_at(&class_body, match_start) != 0 {
                     continue;
                 }
-
-                let modifiers = m_cap.get(1).map_or("", |m| m.as_str());
-                let method_name = m_cap[2].to_string();
 
                 if method_name == "constructor"
                     || ["if", "while", "for", "switch", "catch", "function", "return"].contains(&method_name.as_str())
@@ -438,12 +487,20 @@ impl TsPrecheckExtractor {
                     continue;
                 }
 
-                let open_paren_idx = full_match.end() - 1;
                 let Some((raw_params, mut return_type, body_brace_idx)) =
                     Self::extract_signature_from_paren(&class_body, open_paren_idx)
                 else {
                     continue;
                 };
+                if is_arrow_field {
+                    let after_close = open_paren_idx + raw_params.len() + 2;
+                    if after_close > body_brace_idx || !class_body[after_close..body_brace_idx].trim_end().ends_with("=>") {
+                        continue;
+                    }
+                    return_type = return_type
+                        .map(|r| r.trim_end_matches("=>").trim().to_string())
+                        .filter(|r| !r.is_empty());
+                }
 
                 let is_static = modifiers.contains("static");
                 let is_async = modifiers.contains("async");
@@ -539,6 +596,13 @@ impl TsPrecheckExtractor {
                     reads_props,
                     writes_props,
                     mock_call_hints,
+                    line_range: Some([
+                        Self::line_at(&clean_source, class_start + name_off),
+                        Self::line_at(
+                            &clean_source,
+                            class_start + body_brace_idx + if method_body.is_empty() { 0 } else { method_body.len() + 1 },
+                        ),
+                    ]),
                 };
                 if let Some(existing) = methods.iter_mut().find(|m| m.name == method_name && m.is_static == is_static) {
                     *existing = meta;
@@ -627,6 +691,10 @@ impl TsPrecheckExtractor {
                 has_catch_block,
                 emitted_events,
                 mock_call_hints: Vec::new(),
+                line_range: Some([
+                    Self::line_at(&clean_source, full_match.start() + (full_match.as_str().len() - full_match.as_str().trim_start().len())),
+                    Self::line_at(&clean_source, body_brace_idx + if fn_body.is_empty() { 0 } else { fn_body.len() + 1 }),
+                ]),
             };
             if let Some(existing) = functions.iter_mut().find(|f| f.name == fn_name) {
                 *existing = meta;
@@ -640,21 +708,69 @@ impl TsPrecheckExtractor {
             r"(?m)^\s*(export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*(?::\s*([^=>\{\n]+))?\s*=>\s*(\{)?"
         ).unwrap();
 
+        // (start, name_offset, is_exported, name, raw_params, ret_type, fn_start, has_brace, is_async)
+        let mut expr_cands: Vec<(usize, usize, bool, String, String, Option<String>, usize, bool, bool)> = Vec::new();
         for f_cap in fn_expr_re.captures_iter(&clean_source) {
-            if Self::brace_depth_at(&clean_source, f_cap.get(0).unwrap().start()) != 0 {
+            let whole = f_cap.get(0).unwrap();
+            let lead = whole.as_str().len() - whole.as_str().trim_start().len();
+            expr_cands.push((
+                whole.start(),
+                whole.start() + lead,
+                f_cap.get(1).is_some(),
+                f_cap[2].to_string(),
+                f_cap.get(3).map_or_else(|| f_cap.get(4).map_or("", |m| m.as_str()), |m| m.as_str()).to_string(),
+                f_cap.get(5).map(|m| m.as_str().trim().to_string()),
+                whole.end(),
+                f_cap.get(6).is_some(),
+                whole.as_str().contains("async"),
+            ));
+        }
+        // Generic / multi-line / nested-paren arrows: `export const f = <T extends X = X>(...): (...) => R => { ... }`
+        let fn_generic_re = Regex::new(
+            r"(?m)^\s*(export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(async\s+)?(?:<[^()]*?>\s*)?\("
+        ).unwrap();
+        for f_cap in fn_generic_re.captures_iter(&clean_source) {
+            let whole = f_cap.get(0).unwrap();
+            let name = f_cap[2].to_string();
+            if expr_cands.iter().any(|c| c.3 == name) {
                 continue;
             }
-            let is_exported = f_cap.get(1).is_some();
-            let fn_name = f_cap[2].to_string();
+            let open = whole.end() - 1;
+            let Some((raw_params, rt, brace_idx)) = Self::extract_signature_from_paren(&clean_source, open) else {
+                continue;
+            };
+            let after_close = open + raw_params.len() + 2;
+            if after_close > brace_idx || !clean_source[after_close..brace_idx].trim_end().ends_with("=>") {
+                continue;
+            }
+            let rt = rt
+                .map(|r| r.trim_end_matches("=>").trim().to_string())
+                .filter(|r| !r.is_empty());
+            let lead = whole.as_str().len() - whole.as_str().trim_start().len();
+            expr_cands.push((
+                whole.start(),
+                whole.start() + lead,
+                f_cap.get(1).is_some(),
+                name,
+                raw_params,
+                rt,
+                brace_idx + 1,
+                true,
+                f_cap.get(3).is_some(),
+            ));
+        }
+
+        for (cand_start, name_off, is_exported, fn_name, raw_params, ret_type0, fn_start, has_brace, is_async) in expr_cands {
+            if Self::brace_depth_at(&clean_source, cand_start) != 0 {
+                continue;
+            }
             if functions.iter().any(|f| f.name == fn_name) {
                 continue;
             }
-            let raw_params = f_cap.get(3).map_or_else(|| f_cap.get(4).map_or("", |m| m.as_str()), |m| m.as_str());
-            let mut ret_type = f_cap.get(5).map(|m| m.as_str().trim().to_string());
+            let raw_params = raw_params.as_str();
+            let mut ret_type = ret_type0;
             let mut parameters = Self::parse_parameters(raw_params);
 
-            let fn_start = f_cap.get(0).unwrap().end();
-            let has_brace = f_cap.get(6).is_some();
             let returned_callable_params;
             let fn_body = if has_brace {
                 let body = Self::extract_braced_block(&clean_source[fn_start - 1..]).unwrap_or_default();
@@ -700,7 +816,7 @@ impl TsPrecheckExtractor {
             functions.push(TsFunctionMetadata {
                 name: fn_name,
                 is_exported,
-                is_async: f_cap.get(0).map_or(false, |m| m.as_str().contains("async")),
+                is_async,
                 parameters,
                 return_type: ret_type,
                 returned_callable_params,
@@ -712,7 +828,42 @@ impl TsPrecheckExtractor {
                 has_catch_block,
                 emitted_events,
                 mock_call_hints: Vec::new(),
+                line_range: Some([
+                    Self::line_at(&clean_source, name_off),
+                    Self::line_at(
+                        &clean_source,
+                        fn_start + fn_body.len(),
+                    ),
+                ]),
             });
+        }
+
+        // Bottom-of-file export promotion: `export { Local [as Alias], ... }` (not re-exports).
+        let export_list_re = Regex::new(r"(?m)^\s*export\s*\{([^}]*)\}\s*(from\b)?").unwrap();
+        for cap in export_list_re.captures_iter(&clean_source) {
+            if cap.get(2).is_some() {
+                continue;
+            }
+            for item in cap[1].split(',') {
+                let item = item.trim();
+                if item.is_empty() || item.starts_with("type ") {
+                    continue;
+                }
+                let (local, alias) = match item.split_once(" as ") {
+                    Some((l, a)) => (l.trim(), a.trim()),
+                    None => (item, item),
+                };
+                if alias == "default" || alias.is_empty() {
+                    continue;
+                }
+                if let Some(c) = classes.iter_mut().find(|c| c.class_name == local) {
+                    c.class_name = alias.to_string();
+                    c.is_exported = true;
+                } else if let Some(f) = functions.iter_mut().find(|f| f.name == local) {
+                    f.name = alias.to_string();
+                    f.is_exported = true;
+                }
+            }
         }
 
         Ok((classes, interfaces, functions))
@@ -1500,6 +1651,34 @@ impl TsPrecheckExtractor {
         throws
     }
 
+    /// 1-based line number of byte offset `off` in `source`.
+    fn line_at(source: &str, off: usize) -> usize {
+        let off = off.min(source.len());
+        source.as_bytes()[..off].iter().filter(|&&b| b == b'\n').count() + 1
+    }
+
+    /// Returns true if top-level statements reference foreign-runtime globals (`Deno` or `Bun`)
+    /// outside `typeof Deno` / `typeof Bun` guards, making Node import fail at module load.
+    fn has_top_level_non_node_global(clean_source: &str) -> bool {
+        let re = Regex::new(
+            r"(?m)^\s*(?:(?:const|let|var)\s+[^=\n]+=\s*(?:Deno|Bun)\b|(?:Deno|Bun)\.[A-Za-z_])"
+        )
+        .unwrap();
+        for m in re.find_iter(clean_source) {
+            if Self::brace_depth_at(clean_source, m.start()) == 0 {
+                let line_end = clean_source[m.start()..]
+                    .find('\n')
+                    .map(|off| m.start() + off)
+                    .unwrap_or(clean_source.len());
+                let line = &clean_source[m.start()..line_end];
+                if !line.contains("typeof Deno") && !line.contains("typeof Bun") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn brace_depth_at(source: &str, byte_offset: usize) -> usize {
         let mut depth = 0usize;
         let mut in_single = false;
@@ -1672,6 +1851,9 @@ impl TsPrecheckExtractor {
                     // Block comment: skip until */
                     i += 2;
                     while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+                        if chars[i] == '\n' {
+                            result.push('\n');
+                        }
                         i += 1;
                     }
                     i += 2; // skip * and /
@@ -1735,6 +1917,9 @@ impl TsPrecheckExtractor {
                     if k < n && chars[k] == '(' {
                         let mut depth = 0;
                         while k < n {
+                            if chars[k] == '\n' {
+                                result.push('\n');
+                            }
                             if chars[k] == '(' {
                                 depth += 1;
                             } else if chars[k] == ')' {
@@ -2461,6 +2646,23 @@ impl TsPrecheckExtractor {
             escaped_param
         )) {
             for cap in re.captures_iter(body) {
+                if cap[1].contains("\\\\") {
+                    continue;
+                }
+                // Skip tokens that merely guard a `throw` (they select the failing path).
+                let end = cap.get(0).unwrap().end();
+                let mut hi = (end + 160).min(body.len());
+                while hi > end && !body.is_char_boundary(hi) {
+                    hi -= 1;
+                }
+                let tail = &body[end..hi];
+                let stmt_end = tail.find(';').unwrap_or(tail.len());
+                let after_if = tail.find('{').filter(|&b| b < stmt_end + 40).map(|b| &tail[b..]).unwrap_or("");
+                let throw_pos = after_if.find("throw ");
+                let ret_pos = after_if.find("return ");
+                if matches!((throw_pos, ret_pos), (Some(t), Some(r)) if t < r) || (throw_pos.is_some() && ret_pos.is_none()) {
+                    continue;
+                }
                 let tok = unescape_lit(&cap[1]);
                 if !search_tokens.contains(&tok) {
                     search_tokens.push(tok);
@@ -2559,6 +2761,40 @@ impl TsPrecheckExtractor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ts_arrow_fields_generic_arrows_export_alias_and_line_ranges() {
+        let src = "/* c\n c */\nexport class Hono {\n  fire = (): void => {\n    go()\n  }\n  run(a: string): string {\n    if (a.includes('\\\\')) { throw new Error('x') }\n    return a\n  }\n}\nexport const compose = <E extends Env = Env>(\n  mw: Array<(c: E) => void>,\n): ((c: E) => Promise<void>) => {\n  return async (c) => {}\n}\nexport { Hono as HonoBase }\n";
+        let (classes, _i, functions) = TsPrecheckExtractor::parse_typescript(src).unwrap();
+        let c = &classes[0];
+        assert_eq!(c.class_name, "HonoBase");
+        assert!(c.is_exported);
+        let fire = c.methods.iter().find(|m| m.name == "fire").expect("fire");
+        assert_eq!(fire.line_range, Some([4, 6]));
+        let run = c.methods.iter().find(|m| m.name == "run").expect("run");
+        assert_eq!(run.line_range, Some([7, 10]));
+        assert!(!run.parameters[0].constraints.iter().any(|x| x.contains("\\\\")), "{:?}", run.parameters[0].constraints);
+        let compose = functions.iter().find(|f| f.name == "compose").expect("compose");
+        assert!(compose.is_exported);
+        assert_eq!(compose.line_range.unwrap()[0], 12);
+    }
+
+    #[test]
+    fn test_ts_top_level_non_node_global_side_effect() {
+        let deno_top = "const { open } = Deno;\nexport const serveStatic = <E extends Env = Env>(o: E) => { return o; };\n";
+        let doc_top = TsPrecheckExtractor::extract_source("src/adapter/deno/serve-static.ts", deno_top).unwrap();
+        assert!(doc_top.targets[0]
+            .detected_side_effects
+            .iter()
+            .any(|e| !e.mockable && e.target == "runtime.non_node_global"));
+
+        let deno_fn = "export const upgrade = () => {\n  return Deno.upgradeWebSocket();\n};\n";
+        let doc_fn = TsPrecheckExtractor::extract_source("src/adapter/deno/ws.ts", deno_fn).unwrap();
+        assert!(!doc_fn.targets[0]
+            .detected_side_effects
+            .iter()
+            .any(|e| e.target == "runtime.non_node_global"));
+    }
 
     #[test]
     fn test_ts_class_extraction_with_parameter_properties() {
@@ -2664,6 +2900,7 @@ mod tests {
                     reads_props: vec![],
                     writes_props: vec![],
                     mock_call_hints: vec![],
+                    line_range: None,
                 }],
                 requires_fallback: false,
             }],
@@ -2702,6 +2939,7 @@ mod tests {
                     reads_props: vec![],
                     writes_props: vec![],
                     mock_call_hints: vec![],
+                    line_range: None,
                 }],
                 requires_fallback: false,
             }],

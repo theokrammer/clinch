@@ -141,6 +141,8 @@ pub struct TargetDefinition {
     pub writes_props: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mock_call_hints: Vec<MockCallHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<[usize; 2]>,
     #[serde(default)]
     pub scenarios: Vec<ScenarioDefinition>,
 }

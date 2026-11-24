@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod ir;
+pub mod language;
 pub mod merger;
 pub mod mock;
 pub mod project_index;
@@ -9,6 +10,7 @@ pub mod solver;
 pub use autotest_proto as proto;
 pub use cache::{AstHashes, DependencyGraph};
 pub use ir::*;
+pub use language::{EnumStyle, LangId, LanguageProfile};
 pub use merger::{MergeMode, MergeReport, ScenarioMerger, StaleAssertionDrift};
 pub use mock::FixtureDeduplicator;
 pub use project_index::{

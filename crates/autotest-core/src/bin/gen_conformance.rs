@@ -67,6 +67,7 @@ fn create_doc(
             reads_props: vec![],
             writes_props: vec![],
             mock_call_hints: vec![],
+            line_range: None,
             scenarios,
         }],
     }
