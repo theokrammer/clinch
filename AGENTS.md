@@ -15,17 +15,19 @@ For step-by-step instructions on adding a new language or adapter, see [LANGUAGE
 | `crates/autotest-core/src/solver.rs` | `SymbolicSolver`: boundary, interval/cmp, regex/counter-example, enum, loop-unroll, relational/MC-DC, static factory, higher-order, sequential/null/exception mock, metadata-seed, seam, event, stateful property-flow, and producer-chain synthesis |
 | `crates/autotest-core/src/merger.rs` | `ScenarioMerger`: preserves `locked: true` scenarios and detects `stale: true` signature/mock drift |
 | `crates/autotest-core/src/cache.rs` | AST hashes (`sha256:` / `contract_sha256:`) and Tarjan SCC `DependencyGraph` invalidation |
-| `crates/autotest-core/src/scaffolder.rs` | `EntrypointScaffolder`: emits PHPUnit (`#[DataProvider]`), Vitest/Jest (`it.each`), and `node --test` bridges |
+| `crates/autotest-core/src/scaffolder.rs` | `EntrypointScaffolder`: emits PHPUnit (`#[DataProvider]`), Vitest/Jest (`it.each`), `node --test`, and offline vendored (`tests/_autotest/`) bridges |
 | `crates/autotest-proto/src/lib.rs` | JSON-RPC 2.0 protocol types (`ping`, `extract_file`) for external extractor workers |
 | `crates/autotest-sandbox/` | `SandboxRunner` (Landlock/network isolation + timeouts) and `StagingManager` (`*.autotest.staging.json`) |
 | `crates/autotest-php-extractor/src/lib.rs` | Built-in PHP AST extractor (PHP 8.1+ promotion, `match` arms, PHPDoc array types, variadics, private ctors, static factories, relational/MC-DC, seams/events, `reads_props`/`writes_props`) |
 | `crates/autotest-ts-precheck/src/lib.rs` | Built-in TS/JS extractor (classes, generics, standalone functions, decorators, `Reflect.getMetadata`, `prop:*` shapes, relational/MC-DC, seams/events, `reads_props`/`writes_props`) |
-| `crates/autotest-cli/src/` | CLI binary (`autotest`): `config.rs`, 2-pass `lib.rs` (`--include`/`--exclude`), `external_extractor.rs` (JSON-RPC 2.0 `rpc:`/`external:`), `coverage_feedback.rs` (`--coverage-guided`) |
+| `crates/autotest-cli/src/` | CLI binary (`autotest`): `config.rs`, 2-pass `lib.rs` (`--include`/`--exclude`, `init --vendor` scaffolding `tests/_autotest/`), `external_extractor.rs` (JSON-RPC 2.0 `rpc:`/`external:`), `coverage_feedback.rs` (`--coverage-guided`) |
 | `adapters/extractors/` | External JSON-RPC 2.0 workers (`ts-extractor/`, `phpstan-extractor/`) |
 | `adapters/hydrators/phpunit-autotest/` | 8-module PHP runtime hydrator (`Loader`, `DtoHydrator`, `MockBinder`, `TargetInvoker`, `OutcomeAsserter`, `RecorderHook`, `SeamController`, `AutotestHydrator`) |
 | `adapters/hydrators/jest-autotest/` | 8-module JS/TS runtime hydrator (`@autotest/jest`, including `SeamController`) |
 | `schema/scenario.v1.schema.json` | JSON Schema (v1.0) |
-| `conformance/` | 30 core conformance specs (`conformance/core/01..30`) + PHP/TS profile fixtures (`conformance/profiles/`) |
+| `conformance/` | 32 core conformance specs (`conformance/core/01..32`) + PHP/TS profile fixtures (`conformance/profiles/`) |
+| `tests/fixtures/` | Checked-in zero-dependency polyglot fixture projects (`js-esm`, `php-basic`, `ts-advanced`) verified offline by `crates/autotest-cli/tests/fixtures_e2e_test.rs` |
+| `.github/workflows/` | Automated CI (`ci.yml`: Rust/polyglot E2E on Linux & macOS, adapter/worker suites, JSON Schema conformance) and 5-target release pipeline (`release.yml`) |
 | `.tmp-repos/` | Gitignored local testbench containing PHP (`router`, `brick-money`, `ramsey-uuid`, `league-uri`, `symfony-string`, `symfony-http-foundation`) and JS/TS (`nanoid`, `hono`, `nest`, `class-validator`, `luxon`, `date-fns`, `zod`) repos |
 
 ---

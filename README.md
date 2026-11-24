@@ -36,8 +36,10 @@
 │       ├── jest-autotest/            # Runtime hydrator & mock binder for Jest/Vitest (@autotest/jest)
 │       └── phpunit-autotest/         # Runtime hydrator & mock binder for PHPUnit
 ├── conformance/
-│   ├── core/                         # 25 reference contract scenarios (01..25)
+│   ├── core/                         # 32 reference contract scenarios (01..32)
 │   └── profiles/                     # Language-specific edge case conformance profiles (PHP & TS)
+├── tests/fixtures/                   # Zero-dependency polyglot E2E fixture projects (js-esm, php-basic, ts-advanced)
+├── .github/workflows/                # CI (`ci.yml`) and multi-target release (`release.yml`) workflows
 └── tests/
     ├── autotest.bridge.test.ts       # TypeScript bridge test suite
     └── AutotestBridgeTest.php        # PHPUnit bridge test suite
@@ -50,8 +52,10 @@
 ### 1. Initialize Project
 ```bash
 autotest init
+# Or offline vendored runtime hydrators (scaffolds tests/_autotest/{php,js}):
+autotest init --vendor
 ```
-Generates `autotest.toml` with detected project ecosystems (PHP and/or TypeScript) and scaffolds `tests/scenarios`.
+Generates `autotest.toml` with detected project ecosystems (PHP and/or TypeScript) and scaffolds `tests/scenarios`. With `--vendor`, sets `hydrator_install = "vendor"` and writes self-contained PHP and CommonJS hydrators under `tests/_autotest/` (usable without Composer or npm).
 
 ### 2. Generate Scenarios from Source
 ```bash
@@ -66,8 +70,8 @@ Scans `source_roots` (e.g. `src/`), extracts targets and dependencies, solves bo
 ```bash
 autotest sync-tests
 ```
-Generates native test bridges:
-- `tests/autotest.bridge.test.ts` (Vitest / Jest)
+Generates native test bridges (rewritten to load from `tests/_autotest/` when `hydrator_install = "vendor"`):
+- `tests/autotest.bridge.test.ts` (Vitest / Jest) or `tests/autotest.bridge.test.mjs` (`node --test`)
 - `tests/AutotestBridgeTest.php` (PHPUnit)
 
 ### 4. Record Outcomes in OS Sandbox
@@ -131,15 +135,17 @@ bridge_file = "tests/AutotestBridgeTest.php"
 
 ## Development & Testing
 
-Run all Rust test suites (unit, conformance, and CLI integration tests):
+Run all Rust test suites (unit, conformance, CLI pipeline, and offline polyglot E2E fixture tests):
 ```bash
-cargo test
+cargo test --workspace
 ```
 
-Run JavaScript adapter tests:
+Run PHP and JavaScript runtime adapter & JSON-RPC worker tests:
 ```bash
-npm test --prefix adapters/extractors/ts-extractor
+php adapters/hydrators/phpunit-autotest/tests/hydrator_test.php
 npm test --prefix adapters/hydrators/jest-autotest
+npm test --prefix adapters/extractors/ts-extractor
+php adapters/extractors/phpstan-extractor/tests/worker_test.php
 ```
 
 ---
