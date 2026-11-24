@@ -64,16 +64,15 @@ impl SymbolicSolver {
         let target_prefix = target.id.replace("::", "_").replace('\\', "_").replace('.', "_");
 
         // Determine default static factory for private-constructor classes
-        let target_short_cls = split_class_method(&target.id)
-            .map(|(c, _)| c.rsplit('\\').next().unwrap_or(c).rsplit('.').next().unwrap_or(c))
-            .unwrap_or("");
-        let chosen_factory_sig = if target.signature.private_constructor && !target.signature.static_factories.is_empty() {
+        let owner_cls = split_class_method(&target.id).map(|(c, _)| c);
+        let target_short_cls = owner_cls.map(short_name_of).unwrap_or("");
+        let mut chosen_factory_sig = if target.signature.private_constructor && !target.signature.static_factories.is_empty() {
             choose_best_static_factory(&target.signature.static_factories, target_short_cls)
                 .or_else(|| target.signature.static_factories.first())
         } else {
             None
         };
-        let default_factory = chosen_factory_sig.map(|chosen| {
+        let mut default_factory = chosen_factory_sig.map(|chosen| {
             let fargs: Vec<Value> = chosen
                 .parameters
                 .iter()
@@ -85,14 +84,89 @@ impl SymbolicSolver {
             }
         });
 
-        // 1. Happy-path boundary scenario
-        let (boundary_inputs, _) = self.generate_boundary_inputs_with_index(
+        // Stage 2: Abstract class resolution -> concrete subclass, factory fallback, or ctor overrides
+        let mut concrete_class: Option<String> = None;
+        let mut concrete_source_file: Option<String> = None;
+        let mut default_ctor_overrides: BTreeMap<String, Value> = BTreeMap::new();
+        if target.kind == TargetKind::Method && target.signature.is_abstract {
+            if let Some(concrete_entry) = owner_cls.and_then(|cls| index.resolve_concrete_subclass(cls)) {
+                concrete_class = Some(concrete_entry.name.clone());
+                concrete_source_file = (!is_php
+                    && !concrete_entry.source_file.is_empty()
+                    && concrete_entry.source_file != source_file)
+                    .then(|| concrete_entry.source_file.clone());
+                if default_factory.is_none() {
+                    let picked = if concrete_entry.private_constructor {
+                        choose_best_static_factory(&concrete_entry.static_factories, &concrete_entry.short_name)
+                    } else {
+                        None
+                    };
+                    if let Some(cf) = picked {
+                        chosen_factory_sig = Some(cf);
+                        let fargs: Vec<Value> = cf
+                            .parameters
+                            .iter()
+                            .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth))
+                            .collect();
+                        default_factory = Some(SetupCall {
+                            method: cf.name.clone(),
+                            args: fargs,
+                        });
+                    } else {
+                        for cp in &concrete_entry.constructor_params {
+                            if cp.default_value.is_none()
+                                && !target.signature.constructor_args.iter().any(|tp| tp.name == cp.name)
+                            {
+                                default_ctor_overrides.insert(
+                                    cp.name.clone(),
+                                    synthesize_value_for_param(cp, index, source_file, false, is_php, 0, max_depth),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let receiver_names: Vec<String> = if target.kind == TargetKind::Method {
+            owner_cls
+                .map(|cls| collect_receiver_names(cls, &target.signature.implements, index))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // 1. Happy-path boundary scenario (preferring receiver peer DTOs for self-typed params)
+        let (mut boundary_inputs, _) = self.generate_boundary_inputs_with_index(
             &target.signature.parameters,
             false,
             index,
             source_file,
             is_php,
         );
+        if target.kind == TargetKind::Method {
+            if let Some(cls) = owner_cls {
+                for param in &target.signature.parameters {
+                    if param_matches_receiver(&param.param_type, &receiver_names) {
+                        if let Some(peer_dto) = build_receiver_peer_dto(
+                            target,
+                            cls,
+                            concrete_class.as_deref(),
+                            concrete_source_file.as_deref(),
+                            default_factory.as_ref(),
+                            &default_ctor_overrides,
+                            index,
+                            source_file,
+                            false,
+                            is_php,
+                            max_depth,
+                        ) {
+                            boundary_inputs.insert(param.name.clone(), peer_dto);
+                        }
+                    }
+                }
+            }
+        }
         push_unique_scenario(
             &mut scenarios,
             &mut seen_fps,
@@ -104,8 +178,11 @@ impl SymbolicSolver {
                 tags: vec!["boundary".to_string(), "happy_path".to_string()],
                 mocks: Vec::new(),
                 setup_calls: Vec::new(),
+                post_calls: Vec::new(),
                 invoke_returned_args: None,
                 factory: default_factory.clone(),
+                concrete_class: None,
+                concrete_source_file: None,
                 constructor_overrides: BTreeMap::new(),
                 metadata_seeds: Vec::new(),
                 seams: SeamConfig::default(),
@@ -123,14 +200,29 @@ impl SymbolicSolver {
         );
 
         // 1b. Contrasting boundary scenario
-        let (alt_inputs, _) = self.generate_boundary_inputs_with_index(
+        let (mut alt_inputs, _) = self.generate_boundary_inputs_with_index(
             &target.signature.parameters,
             true,
             index,
             source_file,
             is_php,
         );
-        if !alt_inputs.is_empty() && alt_inputs != boundary_inputs {
+        if target.kind == TargetKind::Method {
+            for param in &target.signature.parameters {
+                if param_matches_receiver(&param.param_type, &receiver_names) {
+                    if let Some(nom_peer) = boundary_inputs.get(&param.name) {
+                        alt_inputs.insert(param.name.clone(), nom_peer.clone());
+                    }
+                }
+            }
+        }
+        let non_special_alt_differs = target.signature.parameters.iter().any(|p| {
+            let is_peer = target.kind == TargetKind::Method && param_matches_receiver(&p.param_type, &receiver_names);
+            let resolved_cs = index.resolve_dynamic_constraints_for_file(source_file, &p.constraints, 0);
+            let is_cb = is_callback_param(p, &resolved_cs);
+            !is_peer && !is_cb && alt_inputs.get(&p.name) != boundary_inputs.get(&p.name)
+        });
+        if !alt_inputs.is_empty() && alt_inputs != boundary_inputs && non_special_alt_differs {
             push_unique_scenario(
                 &mut scenarios,
                 &mut seen_fps,
@@ -142,8 +234,11 @@ impl SymbolicSolver {
                     tags: vec!["boundary".to_string(), "branch_coverage".to_string()],
                     mocks: Vec::new(),
                     setup_calls: Vec::new(),
+                    post_calls: Vec::new(),
                     invoke_returned_args: None,
                     factory: default_factory.clone(),
+                    concrete_class: None,
+                    concrete_source_file: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: Vec::new(),
                     seams: SeamConfig::default(),
@@ -159,6 +254,86 @@ impl SymbolicSolver {
                 },
                 MAX_SCENARIOS_PER_TARGET,
             );
+        }
+
+        // Stage 3: Contrasting peer self-typed argument scenarios (`_peer_alt_{param}`)
+        if target.kind == TargetKind::Method {
+            if let Some(cls) = owner_cls {
+                for param in &target.signature.parameters {
+                    if param_matches_receiver(&param.param_type, &receiver_names) {
+                        if let Some(peer_alt) = build_receiver_peer_dto(
+                            target,
+                            cls,
+                            concrete_class.as_deref(),
+                            concrete_source_file.as_deref(),
+                            default_factory.as_ref(),
+                            &default_ctor_overrides,
+                            index,
+                            source_file,
+                            true,
+                            is_php,
+                            max_depth,
+                        ) {
+                            if Some(&peer_alt) != boundary_inputs.get(&param.name) {
+                                let mut inputs = boundary_inputs.clone();
+                                inputs.insert(param.name.clone(), peer_alt);
+                                push_unique_scenario(
+                                    &mut scenarios,
+                                    &mut seen_fps,
+                                    make_simple_scenario(
+                                        format!("{}_peer_alt_{}", target_prefix, param.name),
+                                        vec!["peer_dto".to_string(), "branch_coverage".to_string()],
+                                        default_factory.clone(),
+                                        BTreeMap::new(),
+                                        Value::Object(inputs),
+                                        target.signature.return_type.as_deref(),
+                                    ),
+                                    MAX_SCENARIOS_PER_TARGET,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 5: Contrasting typed callback scenarios (`_cb_alt_{param}`)
+        for param in &target.signature.parameters {
+            let resolved_cs = index.resolve_dynamic_constraints_for_file(source_file, &param.constraints, 0);
+            if is_callback_param(param, &resolved_cs) {
+                let nominal_val = boundary_inputs.get(&param.name).cloned().unwrap_or(Value::Null);
+                let mut alt_val = synthesize_value_for_param(param, index, source_file, true, is_php, 0, max_depth);
+                if alt_val == nominal_val
+                    && nominal_val.get("$type").and_then(|v| v.as_str()) == Some("Callback")
+                {
+                    let has_void = resolved_cs.iter().any(|c| c == "cb_return:void")
+                        || extract_arrow_return_type(&param.param_type)
+                            .map(|r| r.eq_ignore_ascii_case("void"))
+                            .unwrap_or(false);
+                    if !has_void {
+                        let nom_ret = nominal_val.get("returns");
+                        let alt_ret = if nom_ret == Some(&json!(true)) { json!(false) } else { json!(true) };
+                        alt_val = json!({ "$type": "Callback", "returns": alt_ret });
+                    }
+                }
+                if alt_val != nominal_val {
+                    let mut inputs = boundary_inputs.clone();
+                    inputs.insert(param.name.clone(), alt_val);
+                    push_unique_scenario(
+                        &mut scenarios,
+                        &mut seen_fps,
+                        make_simple_scenario(
+                            format!("{}_cb_alt_{}", target_prefix, param.name),
+                            vec!["callback_alt".to_string(), "branch_coverage".to_string()],
+                            default_factory.clone(),
+                            BTreeMap::new(),
+                            Value::Object(inputs),
+                            target.signature.return_type.as_deref(),
+                        ),
+                        MAX_SCENARIOS_PER_TARGET,
+                    );
+                }
+            }
         }
 
         // 1b-factory. Named static factory variants when class exposes multiple factories
@@ -189,54 +364,41 @@ impl SymbolicSolver {
             }
         }
 
-        // 1c. Higher-order / callable return invocation
+        // 1c. Stage 4: Higher-order / callable return invocation
         if is_higher_order_target(target) {
-            push_unique_scenario(
-                &mut scenarios,
-                &mut seen_fps,
-                ScenarioDefinition {
-                    name: format!("{}_invoke_returned", target_prefix),
-                    mode: ScenarioMode::SymbolicContract,
-                    locked: false,
-                    stale: false,
-                    tags: vec!["higher_order".to_string(), "branch_coverage".to_string()],
-                    mocks: Vec::new(),
-                    setup_calls: Vec::new(),
-                    invoke_returned_args: Some(Vec::new()),
-                    factory: default_factory.clone(),
-                    constructor_overrides: BTreeMap::new(),
-                    metadata_seeds: Vec::new(),
-                    seams: SeamConfig::default(),
-                    inputs: Value::Object(boundary_inputs.clone()),
-                    expected: ExpectedOutcome {
-                        outcome: OutcomeKind::Return,
-                        expected_type: None,
-                        value: None,
-                        exception_type: None,
-                        message_contains: None,
-                        expected_events: Vec::new(),
-                    },
-                },
-                MAX_SCENARIOS_PER_TARGET,
-            );
-            if !alt_inputs.is_empty() && alt_inputs != boundary_inputs {
+            if !target.signature.returned_callable_params.is_empty() {
+                let nominal_ret_args: Vec<Value> = target
+                    .signature
+                    .returned_callable_params
+                    .iter()
+                    .map(|p| synthesize_returned_callable_arg(p, index, source_file, false, is_php, max_depth))
+                    .collect();
+                let alt_ret_args: Vec<Value> = target
+                    .signature
+                    .returned_callable_params
+                    .iter()
+                    .map(|p| synthesize_returned_callable_arg(p, index, source_file, true, is_php, max_depth))
+                    .collect();
                 push_unique_scenario(
                     &mut scenarios,
                     &mut seen_fps,
                     ScenarioDefinition {
-                        name: format!("{}_invoke_returned_alt", target_prefix),
+                        name: format!("{}_invoke_returned", target_prefix),
                         mode: ScenarioMode::SymbolicContract,
                         locked: false,
                         stale: false,
                         tags: vec!["higher_order".to_string(), "branch_coverage".to_string()],
                         mocks: Vec::new(),
                         setup_calls: Vec::new(),
-                        invoke_returned_args: Some(vec![json!(10)]),
+                        post_calls: Vec::new(),
+                        invoke_returned_args: Some(nominal_ret_args.clone()),
                         factory: default_factory.clone(),
+                        concrete_class: None,
+                        concrete_source_file: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: Vec::new(),
                         seams: SeamConfig::default(),
-                        inputs: Value::Object(alt_inputs.clone()),
+                        inputs: Value::Object(boundary_inputs.clone()),
                         expected: ExpectedOutcome {
                             outcome: OutcomeKind::Return,
                             expected_type: None,
@@ -248,6 +410,180 @@ impl SymbolicSolver {
                     },
                     MAX_SCENARIOS_PER_TARGET,
                 );
+                if (!alt_inputs.is_empty() && alt_inputs != boundary_inputs) || alt_ret_args != nominal_ret_args {
+                    let alt_in = if !alt_inputs.is_empty() {
+                        alt_inputs.clone()
+                    } else {
+                        boundary_inputs.clone()
+                    };
+                    push_unique_scenario(
+                        &mut scenarios,
+                        &mut seen_fps,
+                        ScenarioDefinition {
+                            name: format!("{}_invoke_returned_alt", target_prefix),
+                            mode: ScenarioMode::SymbolicContract,
+                            locked: false,
+                            stale: false,
+                            tags: vec!["higher_order".to_string(), "branch_coverage".to_string()],
+                            mocks: Vec::new(),
+                            setup_calls: Vec::new(),
+                            post_calls: Vec::new(),
+                            invoke_returned_args: Some(alt_ret_args),
+                            factory: default_factory.clone(),
+                            concrete_class: None,
+                            concrete_source_file: None,
+                            constructor_overrides: BTreeMap::new(),
+                            metadata_seeds: Vec::new(),
+                            seams: SeamConfig::default(),
+                            inputs: Value::Object(alt_in),
+                            expected: ExpectedOutcome {
+                                outcome: OutcomeKind::Return,
+                                expected_type: None,
+                                value: None,
+                                exception_type: None,
+                                message_contains: None,
+                                expected_events: Vec::new(),
+                            },
+                        },
+                        MAX_SCENARIOS_PER_TARGET,
+                    );
+                }
+            } else {
+                push_unique_scenario(
+                    &mut scenarios,
+                    &mut seen_fps,
+                    ScenarioDefinition {
+                        name: format!("{}_invoke_returned", target_prefix),
+                        mode: ScenarioMode::SymbolicContract,
+                        locked: false,
+                        stale: false,
+                        tags: vec!["higher_order".to_string(), "branch_coverage".to_string()],
+                        mocks: Vec::new(),
+                        setup_calls: Vec::new(),
+                        post_calls: Vec::new(),
+                        invoke_returned_args: Some(Vec::new()),
+                        factory: default_factory.clone(),
+                        concrete_class: None,
+                        concrete_source_file: None,
+                        constructor_overrides: BTreeMap::new(),
+                        metadata_seeds: Vec::new(),
+                        seams: SeamConfig::default(),
+                        inputs: Value::Object(boundary_inputs.clone()),
+                        expected: ExpectedOutcome {
+                            outcome: OutcomeKind::Return,
+                            expected_type: None,
+                            value: None,
+                            exception_type: None,
+                            message_contains: None,
+                            expected_events: Vec::new(),
+                        },
+                    },
+                    MAX_SCENARIOS_PER_TARGET,
+                );
+                if !alt_inputs.is_empty() && alt_inputs != boundary_inputs {
+                    push_unique_scenario(
+                        &mut scenarios,
+                        &mut seen_fps,
+                        ScenarioDefinition {
+                            name: format!("{}_invoke_returned_alt", target_prefix),
+                            mode: ScenarioMode::SymbolicContract,
+                            locked: false,
+                            stale: false,
+                            tags: vec!["higher_order".to_string(), "branch_coverage".to_string()],
+                            mocks: Vec::new(),
+                            setup_calls: Vec::new(),
+                            post_calls: Vec::new(),
+                            invoke_returned_args: Some(vec![json!(10)]),
+                            factory: default_factory.clone(),
+                            concrete_class: None,
+                            concrete_source_file: None,
+                            constructor_overrides: BTreeMap::new(),
+                            metadata_seeds: Vec::new(),
+                            seams: SeamConfig::default(),
+                            inputs: Value::Object(alt_inputs.clone()),
+                            expected: ExpectedOutcome {
+                                outcome: OutcomeKind::Return,
+                                expected_type: None,
+                                value: None,
+                                exception_type: None,
+                                message_contains: None,
+                                expected_events: Vec::new(),
+                            },
+                        },
+                        MAX_SCENARIOS_PER_TARGET,
+                    );
+                }
+            }
+        }
+
+        // 1c-post. Stage 1: Post-call chaining on returned builders / query objects (`post_calls`)
+        if let Some(ref raw_rt) = target.signature.return_type {
+            if let Some(rt) = unwrap_return_type(raw_rt) {
+                if let Some(ret_cls) = index.resolve_class(rt).or_else(|| index.resolve_implementer(rt)) {
+                    if !ret_cls.consumer_methods.is_empty() {
+                        let target_method_name = split_class_method(&target.id).map(|(_, m)| m);
+                        let same_class = target.kind == TargetKind::Method
+                            && owner_cls
+                                .map(|o| o == ret_cls.name || short_name_of(o) == ret_cls.short_name)
+                                .unwrap_or(false);
+                        let is_static_factory = target_method_name
+                            .map(|tm| {
+                                target.signature.static_factories.iter().any(|f| f.name == tm)
+                                    || ret_cls.static_factories.iter().any(|f| f.name == tm)
+                            })
+                            .unwrap_or(false);
+                        let is_fluent_builder = target_method_name
+                            .map(is_fluent_builder_method)
+                            .unwrap_or(false);
+                        if !same_class || is_static_factory || is_fluent_builder {
+                            for (m_name, m_params) in ret_cls
+                                .consumer_methods
+                                .iter()
+                                .filter(|(m, _)| !(same_class && Some(m.as_str()) == target_method_name))
+                                .take(2)
+                            {
+                                let post_args: Vec<Value> = m_params
+                                    .iter()
+                                    .map(|p| synthesize_value_for_param(p, index, source_file, false, is_php, 0, max_depth))
+                                    .collect();
+                                push_unique_scenario(
+                                    &mut scenarios,
+                                    &mut seen_fps,
+                                    ScenarioDefinition {
+                                        name: format!("{}_post_{}", target_prefix, sanitize_tag(m_name)),
+                                        mode: ScenarioMode::SymbolicContract,
+                                        locked: false,
+                                        stale: false,
+                                        tags: vec!["post_call_chain".to_string(), "branch_coverage".to_string()],
+                                        mocks: Vec::new(),
+                                        setup_calls: Vec::new(),
+                                        post_calls: vec![SetupCall {
+                                            method: m_name.clone(),
+                                            args: post_args,
+                                        }],
+                                        invoke_returned_args: None,
+                                        factory: default_factory.clone(),
+                                        concrete_class: None,
+                                        concrete_source_file: None,
+                                        constructor_overrides: BTreeMap::new(),
+                                        metadata_seeds: Vec::new(),
+                                        seams: SeamConfig::default(),
+                                        inputs: Value::Object(boundary_inputs.clone()),
+                                        expected: ExpectedOutcome {
+                                            outcome: OutcomeKind::Return,
+                                            expected_type: None,
+                                            value: None,
+                                            exception_type: None,
+                                            message_contains: None,
+                                            expected_events: Vec::new(),
+                                        },
+                                    },
+                                    MAX_SCENARIOS_PER_TARGET,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -383,7 +719,9 @@ impl SymbolicSolver {
                         } else {
                             inputs.insert(
                                 other.name.clone(),
-                                synthesize_value_for_param(other, index, source_file, false, is_php, 0, max_depth),
+                                boundary_inputs.get(&other.name).cloned().unwrap_or_else(|| {
+                                    synthesize_value_for_param(other, index, source_file, false, is_php, 0, max_depth)
+                                }),
                             );
                         }
                     }
@@ -402,6 +740,34 @@ impl SymbolicSolver {
                         MAX_SCENARIOS_PER_TARGET,
                     ) {
                         branch_count += 1;
+                    }
+                }
+            }
+
+            // Stage 6: Structural string token samples (`struct_sample:<sample>`)
+            let mut struct_count = 0usize;
+            for constraint in &resolved_cs {
+                if struct_count >= 2 {
+                    break;
+                }
+                if let Some(sample) = constraint.strip_prefix("struct_sample:") {
+                    let mut inputs = boundary_inputs.clone();
+                    inputs.insert(param.name.clone(), json!(sample));
+                    let sc_name = format!("{}_struct_{}_{}", target_prefix, param.name, struct_count + 1);
+                    if push_unique_scenario(
+                        &mut scenarios,
+                        &mut seen_fps,
+                        make_simple_scenario(
+                            sc_name,
+                            vec!["struct_token".to_string(), "branch_coverage".to_string()],
+                            default_factory.clone(),
+                            BTreeMap::new(),
+                            Value::Object(inputs),
+                            target.signature.return_type.as_deref(),
+                        ),
+                        MAX_SCENARIOS_PER_TARGET,
+                    ) {
+                        struct_count += 1;
                     }
                 }
             }
@@ -750,8 +1116,11 @@ impl SymbolicSolver {
                         tags: vec!["mocked_dependency".to_string(), "branch_coverage".to_string()],
                         mocks: inline_mocks,
                         setup_calls: Vec::new(),
+                        post_calls: Vec::new(),
                         invoke_returned_args: None,
                         factory: default_factory.clone(),
+                        concrete_class: None,
+                        concrete_source_file: None,
                         constructor_overrides: BTreeMap::new(),
                         metadata_seeds: Vec::new(),
                         seams: SeamConfig::default(),
@@ -834,8 +1203,11 @@ impl SymbolicSolver {
                                 tags: vec!["mock_sequential".to_string(), "branch_coverage".to_string()],
                                 mocks,
                                 setup_calls: Vec::new(),
+                                post_calls: Vec::new(),
                                 invoke_returned_args: None,
                                 factory: default_factory.clone(),
+                                concrete_class: None,
+                                concrete_source_file: None,
                                 constructor_overrides: BTreeMap::new(),
                                 metadata_seeds: Vec::new(),
                                 seams: SeamConfig::default(),
@@ -890,8 +1262,11 @@ impl SymbolicSolver {
                             tags: vec!["mock_exception".to_string(), "exception_path".to_string()],
                             mocks,
                             setup_calls: Vec::new(),
+                            post_calls: Vec::new(),
                             invoke_returned_args: None,
                             factory: default_factory.clone(),
+                            concrete_class: None,
+                            concrete_source_file: None,
                             constructor_overrides: BTreeMap::new(),
                             metadata_seeds: Vec::new(),
                             seams: SeamConfig::default(),
@@ -948,8 +1323,11 @@ impl SymbolicSolver {
                                 tags: vec!["mock_branch_flip".to_string(), "branch_coverage".to_string()],
                                 mocks,
                                 setup_calls: Vec::new(),
+                                post_calls: Vec::new(),
                                 invoke_returned_args: None,
                                 factory: default_factory.clone(),
+                                concrete_class: None,
+                                concrete_source_file: None,
                                 constructor_overrides: BTreeMap::new(),
                                 metadata_seeds: Vec::new(),
                                 seams: SeamConfig::default(),
@@ -1011,8 +1389,11 @@ impl SymbolicSolver {
                                             tags: vec!["mock_factory_variant".to_string(), "branch_coverage".to_string()],
                                             mocks,
                                             setup_calls: Vec::new(),
+                                            post_calls: Vec::new(),
                                             invoke_returned_args: None,
                                             factory: default_factory.clone(),
+                                            concrete_class: None,
+                                            concrete_source_file: None,
                                             constructor_overrides: BTreeMap::new(),
                                             metadata_seeds: Vec::new(),
                                             seams: SeamConfig::default(),
@@ -1072,8 +1453,11 @@ impl SymbolicSolver {
                             tags: vec!["mock_nullable".to_string(), "branch_coverage".to_string()],
                             mocks,
                             setup_calls: Vec::new(),
+                            post_calls: Vec::new(),
                             invoke_returned_args: None,
                             factory: default_factory.clone(),
+                            concrete_class: None,
+                            concrete_source_file: None,
                             constructor_overrides: BTreeMap::new(),
                             metadata_seeds: Vec::new(),
                             seams: SeamConfig::default(),
@@ -1163,8 +1547,11 @@ impl SymbolicSolver {
                                     tags: vec!["mock_when_args".to_string(), "branch_coverage".to_string()],
                                     mocks,
                                     setup_calls: Vec::new(),
+                                    post_calls: Vec::new(),
                                     invoke_returned_args: None,
                                     factory: default_factory.clone(),
+                                    concrete_class: None,
+                                    concrete_source_file: None,
                                     constructor_overrides: BTreeMap::new(),
                                     metadata_seeds: Vec::new(),
                                     seams: SeamConfig::default(),
@@ -1243,8 +1630,11 @@ impl SymbolicSolver {
                                 tags: vec!["mock_expect_calls".to_string(), "branch_coverage".to_string()],
                                 mocks,
                                 setup_calls: Vec::new(),
+                                post_calls: Vec::new(),
                                 invoke_returned_args: None,
                                 factory: default_factory.clone(),
+                                concrete_class: None,
+                                concrete_source_file: None,
                                 constructor_overrides: BTreeMap::new(),
                                 metadata_seeds: Vec::new(),
                                 seams: SeamConfig::default(),
@@ -1304,8 +1694,11 @@ impl SymbolicSolver {
                                 tags: vec!["mock_mutate_args".to_string(), "branch_coverage".to_string()],
                                 mocks,
                                 setup_calls: Vec::new(),
+                                post_calls: Vec::new(),
                                 invoke_returned_args: None,
                                 factory: default_factory.clone(),
+                                concrete_class: None,
+                                concrete_source_file: None,
                                 constructor_overrides: BTreeMap::new(),
                                 metadata_seeds: Vec::new(),
                                 seams: SeamConfig::default(),
@@ -1399,8 +1792,11 @@ impl SymbolicSolver {
                     tags: vec!["metadata_seed".to_string(), "branch_coverage".to_string()],
                     mocks: Vec::new(),
                     setup_calls: Vec::new(),
+                    post_calls: Vec::new(),
                     invoke_returned_args: None,
                     factory: default_factory.clone(),
+                    concrete_class: None,
+                    concrete_source_file: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: seeds,
                     seams: SeamConfig::default(),
@@ -1462,8 +1858,11 @@ impl SymbolicSolver {
                     tags: vec!["io_seam".to_string(), "branch_coverage".to_string()],
                     mocks: Vec::new(),
                     setup_calls: Vec::new(),
+                    post_calls: Vec::new(),
                     invoke_returned_args: None,
                     factory: default_factory.clone(),
+                    concrete_class: None,
+                    concrete_source_file: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: Vec::new(),
                     seams,
@@ -1498,8 +1897,11 @@ impl SymbolicSolver {
                     tags: vec!["events".to_string(), "branch_coverage".to_string()],
                     mocks: Vec::new(),
                     setup_calls: Vec::new(),
+                    post_calls: Vec::new(),
                     invoke_returned_args: None,
                     factory: default_factory.clone(),
+                    concrete_class: None,
+                    concrete_source_file: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: Vec::new(),
                     seams: SeamConfig::default(),
@@ -1528,7 +1930,9 @@ impl SymbolicSolver {
                         } else {
                             inputs.insert(
                                 other.name.clone(),
-                                synthesize_value_for_param(other, index, source_file, false, is_php, 0, max_depth),
+                                boundary_inputs.get(&other.name).cloned().unwrap_or_else(|| {
+                                    synthesize_value_for_param(other, index, source_file, false, is_php, 0, max_depth)
+                                }),
                             );
                         }
                     }
@@ -1544,8 +1948,11 @@ impl SymbolicSolver {
                             tags: vec!["guard_clause".to_string(), "negative".to_string()],
                             mocks: Vec::new(),
                             setup_calls: Vec::new(),
+                            post_calls: Vec::new(),
                             invoke_returned_args: None,
                             factory: default_factory.clone(),
+                            concrete_class: None,
+                            concrete_source_file: None,
                             constructor_overrides: BTreeMap::new(),
                             metadata_seeds: Vec::new(),
                             seams: SeamConfig::default(),
@@ -1561,6 +1968,32 @@ impl SymbolicSolver {
                         },
                         MAX_SCENARIOS_PER_TARGET,
                     );
+                }
+            }
+        }
+
+        // Propagate resolved concrete class / constructor overrides onto all generated scenarios
+        if concrete_class.is_some() || !default_ctor_overrides.is_empty() {
+            for sc in &mut scenarios {
+                if sc.concrete_class.is_none() {
+                    sc.concrete_class = concrete_class.clone();
+                }
+                if sc.concrete_source_file.is_none() {
+                    sc.concrete_source_file = concrete_source_file.clone();
+                }
+                if sc.constructor_overrides.is_empty() && !default_ctor_overrides.is_empty() {
+                    sc.constructor_overrides = default_ctor_overrides.clone();
+                }
+            }
+        }
+
+        for sc in &mut scenarios {
+            if sc.seams.clock_iso.is_none() {
+                if let Some(ref f) = sc.factory {
+                    let fm = f.method.to_lowercase();
+                    if matches!(fm.as_str(), "now" | "local" | "utc" | "fromdatetimes") {
+                        sc.seams.clock_iso = Some("2024-01-15T12:00:00.000Z".to_string());
+                    }
                 }
             }
         }
@@ -1653,6 +2086,14 @@ impl SymbolicSolver {
             }
             let target_prefix = target.id.replace("::", "_").replace('\\', "_").replace('.', "_");
             let base_factory = target.scenarios[0].factory.clone();
+            let base_concrete_class = target.scenarios[0].concrete_class.clone();
+            let base_concrete_source_file = target.scenarios[0].concrete_source_file.clone();
+            let base_ctor_overrides = if target.signature.is_abstract {
+                target.scenarios[0].constructor_overrides.clone()
+            } else {
+                BTreeMap::new()
+            };
+            let base_inputs = target.scenarios[0].inputs.clone();
 
             // A. Single-class multi-mutator chains for reader/getter methods
             if let Some((cls, method)) = split_class_method(&target.id) {
@@ -1670,13 +2111,6 @@ impl SymbolicSolver {
                             let first_mut = &setup_calls[0].method;
                             let sc_name = format!("{}_after_{}", target_prefix, first_mut);
                             if !target.scenarios.iter().any(|s| s.name == sc_name) {
-                                let (boundary_inputs, _) = self.generate_boundary_inputs_with_index(
-                                    &target.signature.parameters,
-                                    false,
-                                    index,
-                                    &source_file,
-                                    is_php,
-                                );
                                 target.scenarios.push(ScenarioDefinition {
                                     name: sc_name,
                                     mode: ScenarioMode::SymbolicContract,
@@ -1685,12 +2119,15 @@ impl SymbolicSolver {
                                     tags: vec!["stateful_chain".to_string(), "branch_coverage".to_string()],
                                     mocks: Vec::new(),
                                     setup_calls,
+                                    post_calls: Vec::new(),
                                     invoke_returned_args: None,
                                     factory: base_factory.clone(),
-                                    constructor_overrides: BTreeMap::new(),
+                                    concrete_class: base_concrete_class.clone(),
+                                    concrete_source_file: base_concrete_source_file.clone(),
+                                    constructor_overrides: base_ctor_overrides.clone(),
                                     metadata_seeds: Vec::new(),
                                     seams: SeamConfig::default(),
-                                    inputs: Value::Object(boundary_inputs),
+                                    inputs: base_inputs.clone(),
                                     expected: ExpectedOutcome {
                                         outcome: OutcomeKind::Return,
                                         expected_type: target.signature.return_type.clone(),
@@ -1735,13 +2172,6 @@ impl SymbolicSolver {
                             )
                         };
                         if !target.scenarios.iter().any(|s| s.name == sc_name) {
-                            let (boundary_inputs, _) = self.generate_boundary_inputs_with_index(
-                                &target.signature.parameters,
-                                false,
-                                index,
-                                &source_file,
-                                is_php,
-                            );
                             let sc = ScenarioDefinition {
                                 name: sc_name,
                                 mode: ScenarioMode::SymbolicContract,
@@ -1750,12 +2180,15 @@ impl SymbolicSolver {
                                 tags: vec!["stateful_prop_chain".to_string(), "branch_coverage".to_string()],
                                 mocks: Vec::new(),
                                 setup_calls: prop_setup_calls,
+                                post_calls: Vec::new(),
                                 invoke_returned_args: None,
                                 factory: base_factory.clone(),
-                                constructor_overrides: BTreeMap::new(),
+                                concrete_class: base_concrete_class.clone(),
+                                concrete_source_file: base_concrete_source_file.clone(),
+                                constructor_overrides: base_ctor_overrides.clone(),
                                 metadata_seeds: Vec::new(),
                                 seams: SeamConfig::default(),
-                                inputs: Value::Object(boundary_inputs),
+                                inputs: base_inputs.clone(),
                                 expected: ExpectedOutcome {
                                     outcome: OutcomeKind::Return,
                                     expected_type: target.signature.return_type.clone(),
@@ -1789,15 +2222,12 @@ impl SymbolicSolver {
                 }
 
                 if !overrides.is_empty() {
+                    for (k, v) in &base_ctor_overrides {
+                        overrides.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
                     let sc_name = format!("{}_with_producer_chain", target_prefix);
                     if !target.scenarios.iter().any(|s| s.name == sc_name) {
-                        let (nominal_inputs, _) = self.generate_boundary_inputs_with_index(
-                            &target.signature.parameters,
-                            false,
-                            index,
-                            &source_file,
-                            is_php,
-                        );
+                        let nominal_inputs = base_inputs.as_object().cloned().unwrap_or_default();
                         target.scenarios.push(ScenarioDefinition {
                             name: sc_name,
                             mode: ScenarioMode::SymbolicContract,
@@ -1806,8 +2236,11 @@ impl SymbolicSolver {
                             tags: vec!["producer_chain".to_string(), "branch_coverage".to_string()],
                             mocks: Vec::new(),
                             setup_calls: Vec::new(),
+                            post_calls: Vec::new(),
                             invoke_returned_args: None,
                             factory: base_factory.clone(),
+                            concrete_class: base_concrete_class.clone(),
+                            concrete_source_file: base_concrete_source_file.clone(),
                             constructor_overrides: overrides.clone(),
                             metadata_seeds: Vec::new(),
                             seams: SeamConfig::default(),
@@ -1840,8 +2273,11 @@ impl SymbolicSolver {
                                     tags: vec!["producer_chain".to_string(), "branch_coverage".to_string()],
                                     mocks: Vec::new(),
                                     setup_calls: Vec::new(),
+                                    post_calls: Vec::new(),
                                     invoke_returned_args: None,
                                     factory: base_factory,
+                                    concrete_class: base_concrete_class,
+                                    concrete_source_file: base_concrete_source_file,
                                     constructor_overrides: overrides,
                                     metadata_seeds: Vec::new(),
                                     seams: SeamConfig::default(),
@@ -1886,7 +2322,9 @@ fn scenario_fingerprint(sc: &ScenarioDefinition) -> String {
         &sc.inputs,
         &sc.mocks,
         &sc.setup_calls,
+        &sc.post_calls,
         &sc.factory,
+        &sc.concrete_class,
         &sc.constructor_overrides,
         &sc.invoke_returned_args,
         &sc.metadata_seeds,
@@ -1932,8 +2370,11 @@ fn make_simple_scenario(
         tags,
         mocks: Vec::new(),
         setup_calls: Vec::new(),
+        post_calls: Vec::new(),
         invoke_returned_args: None,
         factory,
+        concrete_class: None,
+        concrete_source_file: None,
         constructor_overrides,
         metadata_seeds: Vec::new(),
         seams: SeamConfig::default(),
@@ -1978,9 +2419,21 @@ fn choose_best_static_factory<'a>(
             pt == class_short_name || pt.ends_with(&format!("\\{}", class_short_name))
         })
     };
+    let is_deterministic = |f: &&crate::ir::FactorySignature| -> bool {
+        let fl = f.name.to_lowercase();
+        !fl.contains("random") && !matches!(fl.as_str(), "now" | "local" | "utc")
+    };
     let priority = [
         "fromSuccess", "of", "fromString", "new", "create", "get", "from", "fromISO", "zero", "fromFailure",
     ];
+    for name in priority {
+        if let Some(f) = factories.iter().filter(|f| is_non_recursive(f) && is_deterministic(f)).find(|f| f.name == name) {
+            return Some(f);
+        }
+    }
+    if let Some(f) = factories.iter().find(|f| is_non_recursive(f) && is_deterministic(f)) {
+        return Some(f);
+    }
     for name in priority {
         if let Some(f) = factories.iter().filter(is_non_recursive).find(|f| f.name == name) {
             return Some(f);
@@ -2095,6 +2548,12 @@ fn synthesize_object_from_prop_constraints(constraints: &[String]) -> Value {
             obj.insert(field.to_string(), val);
         }
     }
+    for (field, b) in bool_hints {
+        obj.entry(field).or_insert_with(|| json!(b));
+    }
+    for field in arr_hints {
+        obj.entry(field).or_insert_with(|| json!(["test"]));
+    }
     Value::Object(obj)
 }
 
@@ -2139,6 +2598,24 @@ fn synthesize_value_for_param(
         return json!([elem]);
     }
 
+    // Stage 5: Typed callback return synthesis (`cb_return:<ret_ty>`)
+    if !is_collection_type(t) {
+        if let Some(ret_ty) = resolved_constraints.iter().find_map(|c| c.strip_prefix("cb_return:")) {
+            let unwrapped = unwrap_promise_type(ret_ty.trim());
+            let ret_val = synthesize_value_for_type(
+                unwrapped,
+                &param.name,
+                index,
+                source_file,
+                alt,
+                is_php,
+                depth + 1,
+                max_depth,
+            );
+            return json!({ "$type": "Callback", "returns": ret_val });
+        }
+    }
+
     // Object property constraints when param is an interface/object/any (skip if param name clearly indicates a primitive)
     let has_prim_name_hint = n_lower.contains("alphabet")
         || n_lower.contains("size")
@@ -2164,7 +2641,7 @@ fn synthesize_value_for_param(
     }
 
     // Check parameter constraints for exact string length (`length == N` / `len == N`)
-    if t_lower.contains("string") || t_lower == "mixed" || t_lower == "any" {
+    if t_lower.contains("string") || t_lower == "mixed" || t_lower == "any" || t_lower == "unknown" {
         for c in &resolved_constraints {
             if let Some(num_str) = c.strip_prefix("length == ").or_else(|| c.strip_prefix("len == ")) {
                 if let Ok(len) = num_str.trim().parse::<usize>() {
@@ -2176,10 +2653,13 @@ fn synthesize_value_for_param(
                 }
             }
         }
-        // Valid domain samples parsed from regex guards or lookup tables (`valid:...`)
+        // Valid domain samples parsed from regex guards or lookup tables (`valid:...`), or structural samples (`struct_sample:...`)
         if !alt || depth > 0 {
             if let Some(valid_sample) = resolved_constraints.iter().find_map(|c| c.strip_prefix("valid:")) {
                 return json!(valid_sample);
+            }
+            if let Some(struct_sample) = resolved_constraints.iter().find_map(|c| c.strip_prefix("struct_sample:")) {
+                return json!(struct_sample);
             }
         }
         if depth > 0 {
@@ -2379,8 +2859,21 @@ fn synthesize_value_for_type(
                     "data": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
                 }
             });
+        } else if let Some(ret_ty) = extract_arrow_return_type(t) {
+            let unwrapped = unwrap_promise_type(ret_ty);
+            let ret_val = synthesize_value_for_type(
+                unwrapped,
+                param_name,
+                index,
+                source_file,
+                alt,
+                is_php,
+                depth + 1,
+                max_depth,
+            );
+            return json!({ "$type": "Callback", "returns": ret_val });
         } else if nl == "predicate" {
-            return json!({ "$type": "Callback", "returns": true });
+            return json!({ "$type": "Callback", "returns": !alt });
         }
         return json!({ "$type": "Callback", "returns": null });
     }
@@ -2529,9 +3022,19 @@ fn sanitize_tag(s: &str) -> String {
 }
 
 fn is_higher_order_target(target: &TargetDefinition) -> bool {
+    if !target.signature.returned_callable_params.is_empty() {
+        return true;
+    }
     if let Some(ref rt) = target.signature.return_type {
         let r = rt.to_lowercase();
-        if r.contains("=>") || r.contains("function") || r.contains("callable") || r.contains("closure") || r.contains("decorator") {
+        if r.contains("=>")
+            || r.contains("function")
+            || r.contains("callable")
+            || r.contains("closure")
+            || r.contains("decorator")
+            || r.contains("middleware")
+            || r.contains("handler")
+        {
             return true;
         }
     }
@@ -2541,6 +3044,406 @@ fn is_higher_order_target(target: &TargetDefinition) -> bool {
         || id_lower.ends_with("decorator")
         || id_lower.ends_with("interceptor")
         || id_lower.ends_with("factory")
+}
+
+fn short_name_of(name: &str) -> &str {
+    name.rsplit('\\')
+        .next()
+        .unwrap_or(name)
+        .rsplit('.')
+        .next()
+        .unwrap_or(name)
+}
+
+fn unwrap_promise_type(raw: &str) -> &str {
+    let mut t = raw.trim();
+    loop {
+        let tl = t.to_lowercase();
+        if tl.starts_with("promise<") && t.ends_with('>') {
+            t = t[8..t.len() - 1].trim();
+        } else {
+            break;
+        }
+    }
+    t
+}
+
+fn unwrap_return_type(raw: &str) -> Option<&str> {
+    let t = unwrap_promise_type(raw).trim_start_matches('?').trim();
+    if t.is_empty() {
+        return None;
+    }
+    let primary = if t.contains('|') {
+        t.split('|')
+            .map(|s| s.trim())
+            .find(|s| {
+                let sl = s.to_lowercase();
+                !sl.is_empty() && sl != "null" && sl != "undefined" && sl != "void" && sl != "never"
+            })?
+    } else {
+        t
+    };
+    let unwrapped = unwrap_promise_type(primary).trim_start_matches('?').trim();
+    let ul = unwrapped.to_lowercase();
+    if ul.is_empty() || matches!(ul.as_str(), "null" | "undefined" | "void" | "never") {
+        None
+    } else {
+        Some(unwrapped)
+    }
+}
+
+fn extract_arrow_return_type(raw: &str) -> Option<&str> {
+    let mut t = raw.trim();
+    while t.starts_with('(') && t.ends_with(')') {
+        let inner = &t[1..t.len() - 1];
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '(' | '<' | '{' | '[' => depth += 1,
+                ')' | '>' | '}' | ']' => {
+                    depth -= 1;
+                    if depth < 0 && idx < inner.len() - 1 {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            t = inner.trim();
+        } else {
+            break;
+        }
+    }
+
+    let bytes = t.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'(' | b'<' | b'{' | b'[' => depth += 1,
+            b')' | b'>' | b'}' | b']' => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            b'=' if bytes[i + 1] == b'>' && depth == 0 => {
+                let ret = t[i + 2..].trim();
+                return if ret.is_empty() { None } else { Some(ret) };
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_fluent_builder_method(method: &str) -> bool {
+    let ml = method.to_lowercase();
+    ml.starts_with("with")
+        || ml.starts_with("add")
+        || ml.starts_with("set")
+        || is_mutator_method(method)
+}
+
+fn collect_receiver_names(owner_cls: &str, implements: &[String], index: &ProjectIndex) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_name = |n: &str| {
+        let clean = n.trim().trim_start_matches('\\');
+        if !clean.is_empty() && !names.iter().any(|x| x == clean) {
+            names.push(clean.to_string());
+        }
+        let short = short_name_of(clean);
+        if !short.is_empty() && !names.iter().any(|x| x == short) {
+            names.push(short.to_string());
+        }
+    };
+    push_name(owner_cls);
+    for imp in implements {
+        push_name(imp);
+    }
+    let mut cur = Some(owner_cls.trim_start_matches('\\').to_string());
+    let mut hops = 0usize;
+    while let Some(cname) = cur {
+        if hops >= 5 {
+            break;
+        }
+        let next = index
+            .class_extends
+            .get(&cname)
+            .or_else(|| index.class_extends.get(short_name_of(&cname)))
+            .cloned();
+        if let Some(ref sup) = next {
+            push_name(sup);
+        }
+        cur = next;
+        hops += 1;
+    }
+    names
+}
+
+fn param_matches_receiver(param_type: &str, receiver_names: &[String]) -> bool {
+    if receiver_names.is_empty() {
+        return false;
+    }
+    for raw_arm in param_type.split('|') {
+        let arm = raw_arm
+            .trim()
+            .trim_start_matches('?')
+            .trim_start_matches('\\')
+            .split('<')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if arm.is_empty() {
+            continue;
+        }
+        let al = arm.to_lowercase();
+        if matches!(
+            al.as_str(),
+            "null" | "undefined" | "void" | "mixed" | "any" | "unknown" | "int" | "integer"
+                | "number" | "float" | "double" | "string" | "bool" | "boolean" | "array" | "object"
+        ) {
+            continue;
+        }
+        if matches!(al.as_str(), "self" | "static" | "this" | "$this") {
+            return true;
+        }
+        let arm_short = short_name_of(arm);
+        if receiver_names.iter().any(|rn| rn == arm || short_name_of(rn) == arm_short) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_invariant_peer_param(p: &ParameterDefinition) -> bool {
+    let nl = p.name.to_lowercase();
+    if nl.contains("currency")
+        || nl.contains("unit")
+        || nl.contains("timezone")
+        || nl.contains("tz")
+        || nl.contains("locale")
+        || nl.contains("zone")
+        || nl.contains("context")
+        || nl.contains("scale")
+        || nl.contains("rounding")
+        || nl.contains("precision")
+        || nl.contains("format")
+    {
+        return true;
+    }
+    let tl = p.param_type.to_lowercase();
+    !tl.contains("int")
+        && !tl.contains("float")
+        && !tl.contains("double")
+        && !tl.contains("number")
+        && !tl.contains("string")
+        && !tl.contains("bool")
+}
+
+fn bump_contrasting_scalar(v: &Value) -> Option<Value> {
+    match v {
+        Value::Bool(b) => Some(json!(!b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(json!(if i <= 0 { 2 } else { i + 1 }))
+            } else {
+                n.as_f64()
+                    .map(|f| json!(if f <= 0.0 { 2.0 } else { f + 1.0 }))
+            }
+        }
+        Value::String(s) => {
+            if s.parse::<i64>().is_ok() {
+                Some(json!("2"))
+            } else if s == "alt" {
+                Some(json!("other"))
+            } else {
+                Some(json!("alt"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn build_receiver_peer_dto(
+    target: &TargetDefinition,
+    owner_cls: &str,
+    concrete_class: Option<&str>,
+    concrete_source_file: Option<&str>,
+    default_factory: Option<&SetupCall>,
+    default_ctor_overrides: &BTreeMap<String, Value>,
+    index: &ProjectIndex,
+    source_file: &str,
+    alt: bool,
+    is_php: bool,
+    max_depth: usize,
+) -> Option<Value> {
+    let type_name = concrete_class.unwrap_or(owner_cls);
+    let cls_entry = index.resolve_class(type_name).or_else(|| index.resolve_class(owner_cls));
+
+    let mut dto = if let Some(df) = default_factory {
+        let f_sig = target
+            .signature
+            .static_factories
+            .iter()
+            .find(|f| f.name == df.method)
+            .or_else(|| {
+                cls_entry.and_then(|ce| ce.static_factories.iter().find(|f| f.name == df.method))
+            });
+        let args = if !alt || f_sig.is_none() {
+            df.args.clone()
+        } else {
+            let fs = f_sig.unwrap();
+            fs.parameters
+                .iter()
+                .enumerate()
+                .map(|(i, fp)| {
+                    let nom = df.args.get(i).cloned().unwrap_or_else(|| {
+                        synthesize_value_for_param(fp, index, source_file, false, is_php, 1, max_depth)
+                    });
+                    if is_invariant_peer_param(fp) {
+                        nom
+                    } else {
+                        let mut v = synthesize_value_for_param(fp, index, source_file, true, is_php, 1, max_depth);
+                        if v == nom {
+                            if let Some(bumped) = bump_contrasting_scalar(&nom) {
+                                v = bumped;
+                            }
+                        }
+                        v
+                    }
+                })
+                .collect()
+        };
+        json!({
+            "$type": type_name,
+            "$factory": df.method,
+            "$ctor": args
+        })
+    } else {
+        let is_priv = if concrete_class.is_some() {
+            cls_entry.map(|e| e.private_constructor).unwrap_or(target.signature.private_constructor)
+        } else {
+            target.signature.private_constructor
+        };
+        if is_priv {
+            return None;
+        }
+        let mut ctor_params: Vec<ParameterDefinition> = if !target.signature.constructor_args.is_empty() {
+            target.signature.constructor_args.clone()
+        } else if let Some(ce) = cls_entry {
+            ce.constructor_params.clone()
+        } else {
+            Vec::new()
+        };
+        if let Some(ce) = cls_entry {
+            for cp in &ce.constructor_params {
+                if !ctor_params.iter().any(|tp| tp.name == cp.name) && default_ctor_overrides.contains_key(&cp.name) {
+                    ctor_params.push(cp.clone());
+                }
+            }
+        }
+        let cargs: Vec<Value> = ctor_params
+            .iter()
+            .map(|cp| {
+                let nom = default_ctor_overrides.get(&cp.name).cloned().unwrap_or_else(|| {
+                    synthesize_value_for_param(cp, index, source_file, false, is_php, 1, max_depth)
+                });
+                if !alt || is_invariant_peer_param(cp) {
+                    nom
+                } else {
+                    let mut v = synthesize_value_for_param(cp, index, source_file, true, is_php, 1, max_depth);
+                    if v == nom {
+                        if let Some(bumped) = bump_contrasting_scalar(&nom) {
+                            v = bumped;
+                        }
+                    }
+                    v
+                }
+            })
+            .collect();
+        json!({
+            "$type": type_name,
+            "$ctor": cargs
+        })
+    };
+
+    if !is_php {
+        if let Some(csf) = concrete_source_file {
+            dto["$source_file"] = json!(csf);
+        } else if let Some(ce) = cls_entry {
+            if !ce.source_file.is_empty() && ce.source_file != source_file {
+                dto["$source_file"] = json!(ce.source_file);
+            }
+        }
+    }
+    Some(dto)
+}
+
+fn is_callback_param(param: &ParameterDefinition, resolved_cs: &[String]) -> bool {
+    if is_collection_type(&param.param_type) {
+        return false;
+    }
+    if resolved_cs.iter().any(|c| c.starts_with("cb_return:")) {
+        return true;
+    }
+    let pt = param.param_type.trim();
+    let ptl = pt.to_lowercase();
+    pt.contains("=>") || ptl.contains("callable") || ptl.contains("closure")
+}
+
+fn synthesize_returned_callable_arg(
+    p: &ParameterDefinition,
+    index: &ProjectIndex,
+    source_file: &str,
+    alt: bool,
+    is_php: bool,
+    max_depth: usize,
+) -> Value {
+    let pn = p.name.to_lowercase();
+    let pt = p.param_type.trim();
+    let ptl = pt.to_lowercase();
+
+    let is_next_like = matches!(pn.as_str(), "next" | "done" | "cb" | "callback")
+        && (ptl.is_empty()
+            || ptl == "any"
+            || ptl == "unknown"
+            || ptl == "next"
+            || ptl.contains("function")
+            || ptl.contains("callable")
+            || ptl.contains("closure")
+            || pt.contains("=>"));
+    if is_next_like {
+        return json!({ "$type": "Callback", "returns": null });
+    }
+
+    let resolved_cs = index.resolve_dynamic_constraints_for_file(source_file, &p.constraints, 0);
+    let has_props = resolved_cs
+        .iter()
+        .any(|c| c.starts_with("prop:") || c.starts_with("prop_bool:") || c.starts_with("prop_arr:"));
+    if has_props {
+        let is_class_or_method_obj = (pt.starts_with('{') && pt.contains('('))
+            || index.interface_methods.contains_key(pt.trim_start_matches('\\'))
+            || pt.ends_with("Interface")
+            || index.resolve_class(pt).is_some();
+        if is_class_or_method_obj {
+            return json!({ "$type": "AutoMock", "class": pt.trim_start_matches('\\') });
+        }
+        return synthesize_object_from_prop_constraints(&resolved_cs);
+    }
+
+    if alt
+        && (ptl.is_empty() || matches!(ptl.as_str(), "any" | "unknown" | "number" | "int" | "integer"))
+        && (pn.contains("size") || pn.contains("length") || pn.contains("bytes") || pn.contains("count"))
+    {
+        return json!(10);
+    }
+
+    synthesize_value_for_param(p, index, source_file, alt, is_php, 0, max_depth)
 }
 
 fn synthesize_mock_return_for_target(effect_target: &str) -> Value {
@@ -2928,10 +3831,26 @@ fn plan_prop_setup_chain(
                 })
                 .collect();
             candidates.sort_by_key(|pm| {
-                pm.reads_props
+                let unsat = pm
+                    .reads_props
                     .iter()
                     .filter(|rp| !pm.writes_props.contains(rp) && !satisfied.contains(*rp))
-                    .count()
+                    .count();
+                let is_zero_lifecycle = pm.parameters.is_empty()
+                    && matches!(
+                        pm.method.to_lowercase().as_str(),
+                        "start"
+                            | "init"
+                            | "initialize"
+                            | "open"
+                            | "connect"
+                            | "compile"
+                            | "begin"
+                            | "boot"
+                            | "enable"
+                            | "register"
+                    );
+                (unsat, if is_zero_lifecycle { 0usize } else { 1usize }, pm.parameters.len())
             });
             if let Some(writer) = candidates.into_iter().next() {
                 visited.insert(writer.method.clone());
@@ -3474,6 +4393,8 @@ mod tests {
                 static_factories: Vec::new(),
                 implements: Vec::new(),
                 private_constructor: false,
+                is_abstract: false,
+                returned_callable_params: Vec::new(),
             },
             detected_side_effects: Vec::new(),
             metadata_keys: Vec::new(),
@@ -3822,5 +4743,407 @@ mod tests {
         // Public condition solver helper (true and negated for else)
         let neg_joint = solve_condition_for_params("a > 0 && b > 0", &doc.targets[1].signature.parameters, false).unwrap();
         assert!(neg_joint.iter().any(|(k, v)| (k == "a" || k == "b") && v == 0));
+    }
+
+    #[test]
+    fn test_stage1_post_calls_and_fingerprinting() {
+        use crate::ir::FactorySignature;
+        use crate::project_index::ClassIndexEntry;
+
+        let mut idx = ProjectIndex::new();
+        idx.classes.insert(
+            "SchemaBuilder".to_string(),
+            ClassIndexEntry {
+                name: "SchemaBuilder".to_string(),
+                short_name: "SchemaBuilder".to_string(),
+                source_file: "src/schema.ts".to_string(),
+                implements: vec![],
+                private_constructor: false,
+                is_abstract: false,
+                constructor_params: vec![],
+                static_factories: vec![FactorySignature {
+                    name: "create".to_string(),
+                    parameters: vec![],
+                }],
+                mutators: vec![],
+                consumer_methods: vec![
+                    (
+                        "safeParse".to_string(),
+                        vec![ParameterDefinition {
+                            name: "input".to_string(),
+                            param_type: "string".to_string(),
+                            constraints: vec![],
+                            default_value: None,
+                        }],
+                    ),
+                    ("build".to_string(), vec![]),
+                ],
+                method_return_types: BTreeMap::new(),
+                prop_methods: vec![],
+            },
+        );
+        idx.short_name_map
+            .insert("SchemaBuilder".to_string(), "SchemaBuilder".to_string());
+
+        let solver = SymbolicSolver::new(SolverConfig::default());
+
+        // 1. Standalone function returning Promise<SchemaBuilder | null> -> chains post_calls
+        let mut fn_target = make_target("makeSchema", vec![]);
+        fn_target.kind = TargetKind::Function;
+        fn_target.signature.return_type = Some("Promise<SchemaBuilder | null>".to_string());
+        let fn_scs = solver.solve_target_with_index(&fn_target, "src/schema.ts", &idx);
+        assert!(
+            fn_scs.iter().any(|s| {
+                s.name == "makeSchema_post_safeParse"
+                    && s.tags.contains(&"post_call_chain".to_string())
+                    && s.post_calls == vec![SetupCall { method: "safeParse".to_string(), args: vec![json!("test")] }]
+            }),
+            "Expected makeSchema_post_safeParse scenario"
+        );
+        assert!(fn_scs.iter().any(|s| s.name == "makeSchema_post_build"));
+
+        // 2. Fluent builder method on same class (`withStrict`) -> chains post_calls
+        let mut fluent_target = make_target("SchemaBuilder.withStrict", vec![]);
+        fluent_target.signature.return_type = Some("SchemaBuilder".to_string());
+        let fluent_scs = solver.solve_target_with_index(&fluent_target, "src/schema.ts", &idx);
+        assert!(fluent_scs.iter().any(|s| s.name == "SchemaBuilder_withStrict_post_safeParse"));
+
+        // 3. Static factory on same class (`create`) -> chains post_calls
+        let mut factory_target = make_target("SchemaBuilder.create", vec![]);
+        factory_target.signature.return_type = Some("SchemaBuilder".to_string());
+        factory_target.signature.static_factories = vec![FactorySignature {
+            name: "create".to_string(),
+            parameters: vec![],
+        }];
+        let factory_scs = solver.solve_target_with_index(&factory_target, "src/schema.ts", &idx);
+        assert!(factory_scs.iter().any(|s| s.name == "SchemaBuilder_create_post_safeParse"));
+
+        // 4. Non-factory, non-builder method on same class returning SchemaBuilder -> skips post_calls
+        let mut plain_target = make_target("SchemaBuilder.getCopy", vec![]);
+        plain_target.signature.return_type = Some("SchemaBuilder".to_string());
+        let plain_scs = solver.solve_target_with_index(&plain_target, "src/schema.ts", &idx);
+        assert!(!plain_scs.iter().any(|s| s.tags.contains(&"post_call_chain".to_string())));
+
+        // 5. Fingerprinting distinguishes post_calls and concrete_class
+        let base_sc = fn_scs[0].clone();
+        let mut with_post = base_sc.clone();
+        with_post.post_calls = vec![SetupCall { method: "build".to_string(), args: vec![] }];
+        let mut with_concrete = base_sc.clone();
+        with_concrete.concrete_class = Some("ConcreteA".to_string());
+        assert_ne!(scenario_fingerprint(&base_sc), scenario_fingerprint(&with_post));
+        assert_ne!(scenario_fingerprint(&base_sc), scenario_fingerprint(&with_concrete));
+    }
+
+    #[test]
+    fn test_stage2_abstract_class_resolution_and_propagation() {
+        use crate::ir::FactorySignature;
+        use crate::project_index::ClassIndexEntry;
+
+        // Case A: Abstract TS class resolved to cross-file concrete subclass with extra ctor param
+        let mut idx = ProjectIndex::new();
+        idx.classes.insert(
+            "ConcreteHandler".to_string(),
+            ClassIndexEntry {
+                name: "ConcreteHandler".to_string(),
+                short_name: "ConcreteHandler".to_string(),
+                source_file: "src/ConcreteHandler.ts".to_string(),
+                implements: vec!["BaseHandler".to_string()],
+                private_constructor: false,
+                is_abstract: false,
+                constructor_params: vec![
+                    ParameterDefinition {
+                        name: "prefix".to_string(),
+                        param_type: "string".to_string(),
+                        constraints: vec![],
+                        default_value: None,
+                    },
+                    ParameterDefinition {
+                        name: "extra".to_string(),
+                        param_type: "number".to_string(),
+                        constraints: vec![],
+                        default_value: None,
+                    },
+                ],
+                static_factories: vec![],
+                mutators: vec![],
+                consumer_methods: vec![],
+                method_return_types: BTreeMap::new(),
+                prop_methods: vec![],
+            },
+        );
+        idx.interface_impls
+            .insert("BaseHandler".to_string(), vec!["ConcreteHandler".to_string()]);
+
+        let mut init_t = make_target("BaseHandler.init", vec![]);
+        init_t.signature.is_abstract = true;
+        init_t.writes_props = vec!["ready".to_string()];
+
+        let mut handle_t = make_target(
+            "BaseHandler.handle",
+            vec![ParameterDefinition {
+                name: "path".to_string(),
+                param_type: "string".to_string(),
+                constraints: vec![],
+                default_value: None,
+            }],
+        );
+        handle_t.signature.is_abstract = true;
+        handle_t.signature.constructor_args = vec![ParameterDefinition {
+            name: "prefix".to_string(),
+            param_type: "string".to_string(),
+            constraints: vec![],
+            default_value: None,
+        }];
+        handle_t.reads_props = vec!["ready".to_string()];
+
+        let mut doc = ScenarioDocument {
+            schema: None,
+            schema_version: "1.0".to_string(),
+            source: SourceMetadata {
+                file: "src/BaseHandler.ts".to_string(),
+                content_hash: "sha256:abs".to_string(),
+                analyzer: "test".to_string(),
+                dependencies: BTreeMap::new(),
+            },
+            fixtures: BTreeMap::new(),
+            targets: vec![init_t, handle_t],
+        };
+
+        let solver = SymbolicSolver::new(SolverConfig::default());
+        solver.solve_document_with_index(&mut doc, &idx);
+
+        let handle_scs = &doc.targets[1].scenarios;
+        assert!(!handle_scs.is_empty());
+        for sc in handle_scs {
+            assert_eq!(sc.concrete_class.as_deref(), Some("ConcreteHandler"));
+            assert_eq!(sc.concrete_source_file.as_deref(), Some("src/ConcreteHandler.ts"));
+            if sc.name.contains("_after_init") || sc.name.ends_with("_boundary_nominal") {
+                assert_eq!(sc.constructor_overrides.get("extra"), Some(&json!(1)));
+            }
+        }
+        // Also ensure post-pass stateful_prop_chain scenario received concrete_class
+        assert!(handle_scs
+            .iter()
+            .any(|s| s.tags.contains(&"stateful_prop_chain".to_string()) && s.concrete_class.as_deref() == Some("ConcreteHandler")));
+
+        // Case B: Abstract PHP class falling back to concrete subclass static factory
+        let mut php_idx = ProjectIndex::new();
+        php_idx.classes.insert(
+            "App\\Math\\ConcreteNum".to_string(),
+            ClassIndexEntry {
+                name: "App\\Math\\ConcreteNum".to_string(),
+                short_name: "ConcreteNum".to_string(),
+                source_file: "src/ConcreteNum.php".to_string(),
+                implements: vec!["App\\Math\\AbstractNum".to_string()],
+                private_constructor: true,
+                is_abstract: false,
+                constructor_params: vec![],
+                static_factories: vec![FactorySignature {
+                    name: "of".to_string(),
+                    parameters: vec![ParameterDefinition {
+                        name: "val".to_string(),
+                        param_type: "int".to_string(),
+                        constraints: vec![],
+                        default_value: None,
+                    }],
+                }],
+                mutators: vec![],
+                consumer_methods: vec![],
+                method_return_types: BTreeMap::new(),
+                prop_methods: vec![],
+            },
+        );
+        php_idx
+            .interface_impls
+            .insert("AbstractNum".to_string(), vec!["App\\Math\\ConcreteNum".to_string()]);
+
+        let mut abs_method = make_target("App\\Math\\AbstractNum::isPositive", vec![]);
+        abs_method.signature.is_abstract = true;
+        let php_scs = solver.solve_target_with_index(&abs_method, "src/AbstractNum.php", &php_idx);
+        assert_eq!(php_scs[0].concrete_class.as_deref(), Some("App\\Math\\ConcreteNum"));
+        assert_eq!(php_scs[0].concrete_source_file, None);
+        assert_eq!(
+            php_scs[0].factory,
+            Some(SetupCall {
+                method: "of".to_string(),
+                args: vec![json!(1)]
+            })
+        );
+    }
+
+    #[test]
+    fn test_stage3_peer_self_typed_dto_and_lifecycle_priority() {
+        use crate::ir::FactorySignature;
+
+        // 1. Peer self-typed DTO with static factory preserving currency invariant
+        let mut money_target = make_target(
+            "App\\Money\\Money::plus",
+            vec![ParameterDefinition {
+                name: "other".to_string(),
+                param_type: "self".to_string(),
+                constraints: vec![],
+                default_value: None,
+            }],
+        );
+        money_target.signature.private_constructor = true;
+        money_target.signature.static_factories = vec![FactorySignature {
+            name: "of".to_string(),
+            parameters: vec![
+                ParameterDefinition {
+                    name: "amount".to_string(),
+                    param_type: "int".to_string(),
+                    constraints: vec![">= 0".to_string()],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "currency".to_string(),
+                    param_type: "string".to_string(),
+                    constraints: vec!["valid:USD".to_string()],
+                    default_value: None,
+                },
+            ],
+        }];
+
+        let solver = SymbolicSolver::new(SolverConfig::default());
+        let scs = solver.solve_target_with_index(&money_target, "src/Money.php", &ProjectIndex::new());
+
+        let nominal = scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(nominal.inputs["other"]["$type"], "App\\Money\\Money");
+        assert_eq!(nominal.inputs["other"]["$factory"], "of");
+        assert_eq!(nominal.inputs["other"]["$ctor"], json!([0, "USD"]));
+
+        let peer_alt = scs.iter().find(|s| s.name.ends_with("_peer_alt_other")).unwrap();
+        assert_eq!(peer_alt.inputs["other"]["$type"], "App\\Money\\Money");
+        assert_eq!(peer_alt.inputs["other"]["$factory"], "of");
+        // Currency invariant preserved ("USD"), amount contrasted (2 != 0)
+        assert_eq!(peer_alt.inputs["other"]["$ctor"][1], json!("USD"));
+        assert_ne!(peer_alt.inputs["other"]["$ctor"][0], json!(0));
+
+        // 2. Lifecycle prioritization in plan_prop_setup_chain
+        let available = vec![
+            ClassPropMethodEntry {
+                method: "configure".to_string(),
+                parameters: vec![ParameterDefinition {
+                    name: "mode".to_string(),
+                    param_type: "string".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                }],
+                reads_props: vec![],
+                writes_props: vec!["ready".to_string()],
+            },
+            ClassPropMethodEntry {
+                method: "open".to_string(),
+                parameters: vec![],
+                reads_props: vec![],
+                writes_props: vec!["ready".to_string()],
+            },
+        ];
+        let chain = plan_prop_setup_chain("send", &["ready".to_string()], &available, 4);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].method, "open");
+    }
+
+    #[test]
+    fn test_stage4_stage5_stage6_higher_order_callbacks_and_struct_tokens() {
+        let solver = SymbolicSolver::new(SolverConfig::default());
+
+        // Stage 4: Middleware creator with structured returned_callable_params
+        let mut mw = make_target(
+            "corsMiddleware",
+            vec![ParameterDefinition {
+                name: "origin".to_string(),
+                param_type: "string".to_string(),
+                constraints: vec![],
+                default_value: Some(json!("*")),
+            }],
+        );
+        mw.kind = TargetKind::Function;
+        mw.signature.return_type = Some("MiddlewareHandler".to_string());
+        mw.signature.returned_callable_params = vec![
+            ParameterDefinition {
+                name: "ctx".to_string(),
+                param_type: "any".to_string(),
+                constraints: vec!["prop:req".to_string(), "prop_bool:isAdmin:true".to_string()],
+                default_value: None,
+            },
+            ParameterDefinition {
+                name: "next".to_string(),
+                param_type: "Next".to_string(),
+                constraints: vec![],
+                default_value: None,
+            },
+        ];
+        let mw_scs = solver.solve_target_with_index(&mw, "src/cors.ts", &ProjectIndex::new());
+        let inv = mw_scs.iter().find(|s| s.name == "corsMiddleware_invoke_returned").unwrap();
+        let ret_args = inv.invoke_returned_args.as_ref().unwrap();
+        assert_eq!(ret_args.len(), 2);
+        assert_eq!(ret_args[0]["isAdmin"], json!(true));
+        assert_eq!(ret_args[1], json!({ "$type": "Callback", "returns": null }));
+
+        // Stage 4: alt_ret_args differs even when outer function has no alt_inputs diff
+        let mut curried = make_target("makeChecker", vec![]);
+        curried.kind = TargetKind::Function;
+        curried.signature.returned_callable_params = vec![ParameterDefinition {
+            name: "value".to_string(),
+            param_type: "string".to_string(),
+            constraints: vec![],
+            default_value: None,
+        }];
+        let curried_scs = solver.solve_target_with_index(&curried, "src/check.ts", &ProjectIndex::new());
+        assert!(curried_scs.iter().any(|s| s.name == "makeChecker_invoke_returned" && s.invoke_returned_args == Some(vec![json!("test")])));
+        assert!(curried_scs.iter().any(|s| s.name == "makeChecker_invoke_returned_alt" && s.invoke_returned_args == Some(vec![json!("")])));
+
+        // Stage 5: Typed callback synthesis via cb_return: and arrow => Promise<...>
+        let mut cb_target = make_target(
+            "Filter.apply",
+            vec![
+                ParameterDefinition {
+                    name: "pred".to_string(),
+                    param_type: "(item: string) => Promise<boolean>".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "mapper".to_string(),
+                    param_type: "callable".to_string(),
+                    constraints: vec!["cb_return:int".to_string()],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "nested".to_string(),
+                    param_type: "(fn: (a: string) => number) => string".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+            ],
+        );
+        cb_target.kind = TargetKind::Function;
+        let cb_scs = solver.solve_target_with_index(&cb_target, "src/filter.ts", &ProjectIndex::new());
+        let cb_nom = cb_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(cb_nom.inputs["pred"], json!({ "$type": "Callback", "returns": true }));
+        assert_eq!(cb_nom.inputs["mapper"], json!({ "$type": "Callback", "returns": 1 }));
+        assert_eq!(cb_nom.inputs["nested"], json!({ "$type": "Callback", "returns": "test" }));
+        assert!(cb_scs.iter().any(|s| s.name == "Filter_apply_cb_alt_pred" && s.inputs["pred"]["returns"] == json!(false)));
+        assert!(cb_scs.iter().any(|s| s.name == "Filter_apply_cb_alt_mapper" && s.inputs["mapper"]["returns"] == json!(0)));
+        assert!(cb_scs.iter().any(|s| s.name == "Filter_apply_cb_alt_nested" && s.inputs["nested"]["returns"] == json!("")));
+
+        // Stage 6: Structural string token samples (`struct_sample:`)
+        let mut tok_target = make_target(
+            "parseHeader",
+            vec![ParameterDefinition {
+                name: "header".to_string(),
+                param_type: "string".to_string(),
+                constraints: vec![
+                    "struct_sample:foo=bar;baz=1".to_string(),
+                    "struct_sample:a:b".to_string(),
+                ],
+                default_value: None,
+            }],
+        );
+        tok_target.kind = TargetKind::Function;
+        let tok_scs = solver.solve_target_with_index(&tok_target, "src/parse.ts", &ProjectIndex::new());
+        assert_eq!(tok_scs[0].inputs["header"], json!("foo=bar;baz=1"));
+        assert!(tok_scs.iter().any(|s| s.name == "parseHeader_struct_header_1" && s.inputs["header"] == json!("a:b") && s.tags.contains(&"struct_token".to_string())));
     }
 }

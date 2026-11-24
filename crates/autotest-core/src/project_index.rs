@@ -24,9 +24,11 @@ pub struct ClassIndexEntry {
     pub source_file: String,
     pub implements: Vec<String>,
     pub private_constructor: bool,
+    pub is_abstract: bool,
     pub constructor_params: Vec<ParameterDefinition>,
     pub static_factories: Vec<FactorySignature>,
     pub mutators: Vec<(String, Vec<ParameterDefinition>)>,
+    pub consumer_methods: Vec<(String, Vec<ParameterDefinition>)>,
     pub method_return_types: BTreeMap<String, String>,
     pub prop_methods: Vec<ClassPropMethodEntry>,
 }
@@ -115,9 +117,11 @@ impl ProjectIndex {
                 source_file: source_file.clone(),
                 implements: target.signature.implements.clone(),
                 private_constructor: target.signature.private_constructor,
+                is_abstract: target.signature.is_abstract,
                 constructor_params: target.signature.constructor_args.clone(),
                 static_factories: target.signature.static_factories.clone(),
                 mutators: Vec::new(),
+                consumer_methods: Vec::new(),
                 method_return_types: BTreeMap::new(),
                 prop_methods: Vec::new(),
             });
@@ -137,6 +141,9 @@ impl ProjectIndex {
             if target.signature.private_constructor {
                 entry.private_constructor = true;
             }
+            if target.signature.is_abstract {
+                entry.is_abstract = true;
+            }
 
             if let Some(ref rt) = target.signature.return_type {
                 entry.method_return_types.insert(method_name.to_string(), rt.clone());
@@ -149,6 +156,19 @@ impl ProjectIndex {
             }
 
             let has_unmockable = target.detected_side_effects.iter().any(|e| !e.mockable);
+            if target.kind == TargetKind::Method
+                && !has_unmockable
+                && !method_name.starts_with('_')
+                && target.signature.parameters.len() <= 2
+                && !entry.consumer_methods.iter().any(|(m, _)| m == method_name)
+            {
+                entry.consumer_methods.push((method_name.to_string(), target.signature.parameters.clone()));
+                entry.consumer_methods.sort_by_key(|(m, _)| consumer_method_rank(m));
+                if entry.consumer_methods.len() > 4 {
+                    entry.consumer_methods.truncate(4);
+                }
+            }
+
             if target.kind == TargetKind::Method
                 && !has_unmockable
                 && (!target.reads_props.is_empty() || !target.writes_props.is_empty())
@@ -846,6 +866,9 @@ impl ProjectIndex {
     pub fn resolve_implementer(&self, iface_name: &str) -> Option<&ClassIndexEntry> {
         let clean = clean_type_token(iface_name);
         if let Some(impls) = self.interface_impls.get(clean) {
+            if let Some(entry) = impls.iter().filter_map(|c| self.classes.get(c)).find(|e| !e.is_abstract) {
+                return Some(entry);
+            }
             for cls in impls {
                 if let Some(entry) = self.classes.get(cls) {
                     return Some(entry);
@@ -854,6 +877,9 @@ impl ProjectIndex {
         }
         let short = short_name_of(clean);
         if let Some(impls) = self.interface_impls.get(short) {
+            if let Some(entry) = impls.iter().filter_map(|c| self.classes.get(c)).find(|e| !e.is_abstract) {
+                return Some(entry);
+            }
             for cls in impls {
                 if let Some(entry) = self.classes.get(cls) {
                     return Some(entry);
@@ -861,6 +887,54 @@ impl ProjectIndex {
             }
         }
         None
+    }
+
+    /// Resolve a non-abstract concrete subclass of `class_name` (from `interface_impls`,
+    /// `implements`, or `class_extends`). Prefers classes with a public constructor or static factory.
+    pub fn resolve_concrete_subclass(&self, class_name: &str) -> Option<&ClassIndexEntry> {
+        let clean = clean_type_token(class_name);
+        let short = short_name_of(clean);
+        let mut candidates: Vec<&ClassIndexEntry> = Vec::new();
+
+        for key in [clean, short] {
+            if let Some(impls) = self.interface_impls.get(key) {
+                for cls in impls {
+                    if let Some(entry) = self.classes.get(cls) {
+                        if !entry.is_abstract && entry.name != clean && !candidates.iter().any(|c| c.name == entry.name) {
+                            candidates.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+
+        for entry in self.classes.values() {
+            if entry.is_abstract || entry.name == clean {
+                continue;
+            }
+            let matches_implements = entry.implements.iter().any(|imp| {
+                let ic = clean_type_token(imp);
+                ic == clean || short_name_of(ic) == short
+            });
+            let matches_extends = self
+                .class_extends
+                .get(&entry.name)
+                .or_else(|| self.class_extends.get(&entry.short_name))
+                .map(|sup| {
+                    let sc = clean_type_token(sup);
+                    sc == clean || short_name_of(sc) == short
+                })
+                .unwrap_or(false);
+            if (matches_implements || matches_extends) && !candidates.iter().any(|c| c.name == entry.name) {
+                candidates.push(entry);
+            }
+        }
+
+        candidates
+            .iter()
+            .copied()
+            .find(|e| !e.private_constructor || !e.static_factories.is_empty())
+            .or_else(|| candidates.into_iter().next())
     }
 
     pub fn resolve_method_return_type(&self, type_name: &str, method: &str) -> Option<&str> {
@@ -944,6 +1018,16 @@ fn is_mutator_method_name(method: &str) -> bool {
         || m == "routes"
         || m == "withcors"
         || m == "action"
+}
+
+fn consumer_method_rank(method: &str) -> usize {
+    const PRIORITY: &[&str] = &[
+        "safeParse", "parse", "validate", "expand", "match", "compile", "format", "render",
+        "build", "execute", "run", "handle", "resolve", "toString", "toArray", "getValue",
+        "isValid", "check", "verify", "test", "apply", "transform", "encode", "decode",
+        "toISO", "toMillis", "toFormat", "plus", "minus", "equals",
+    ];
+    PRIORITY.iter().position(|p| *p == method).unwrap_or(PRIORITY.len())
 }
 
 fn extract_bracketed_block(source: &str) -> Option<String> {
