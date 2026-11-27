@@ -30,6 +30,8 @@ pub struct LanguageProfile {
     pub emit_dto_source_file: bool,
     pub enum_style: EnumStyle,
     pub default_exception_type: &'static str,
+    pub invalid_arg_exception_type: &'static str,
+    pub range_exception_type: &'static str,
     pub strict_null_types: bool,
     pub has_js_special_numbers: bool,
     pub supports_js_automock_props: bool,
@@ -44,6 +46,8 @@ impl LanguageProfile {
             emit_dto_source_file: false,
             enum_style: EnumStyle::PhpBackedOrUnit,
             default_exception_type: "RuntimeException",
+            invalid_arg_exception_type: "InvalidArgumentException",
+            range_exception_type: "InvalidArgumentException",
             strict_null_types: true,
             has_js_special_numbers: false,
             supports_js_automock_props: false,
@@ -58,6 +62,8 @@ impl LanguageProfile {
             emit_dto_source_file: true,
             enum_style: EnumStyle::JsStringOrNumber,
             default_exception_type: "Error",
+            invalid_arg_exception_type: "Error",
+            range_exception_type: "RangeError",
             strict_null_types: false,
             has_js_special_numbers: true,
             supports_js_automock_props: true,
@@ -79,6 +85,8 @@ impl LanguageProfile {
             emit_dto_source_file: true,
             enum_style: EnumStyle::JsStringOrNumber,
             default_exception_type: "Error",
+            invalid_arg_exception_type: "Error",
+            range_exception_type: "Error",
             strict_null_types: false,
             has_js_special_numbers: false,
             supports_js_automock_props: false,
@@ -114,6 +122,10 @@ impl LanguageProfile {
 
     pub fn is_php(&self) -> bool {
         self.id == LangId::Php
+    }
+
+    pub fn is_js_like(&self) -> bool {
+        matches!(self.id, LangId::TypeScript | LangId::JavaScript)
     }
 }
 

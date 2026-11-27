@@ -355,9 +355,9 @@ describe('Autotest Scenarios', () => {{
     /// Generates PHPUnit bridge importing an offline vendored hydrator autoloader.
     pub fn generate_phpunit_bridge_vendored(scenario_dir: &str, relative_autoload_path: &str) -> String {
         let rel = relative_autoload_path.trim_start_matches('/');
-        let autoload_stmt = format!("declare(strict_types=1);\n\nrequire_once __DIR__ . '/{}';\n", rel);
+        let ns_with_autoload = format!("namespace Tests;\n\nrequire_once __DIR__ . '/{}';\n", rel);
         Self::generate_phpunit_bridge(scenario_dir)
-            .replacen("declare(strict_types=1);\n", &autoload_stmt, 1)
+            .replacen("namespace Tests;\n", &ns_with_autoload, 1)
     }
 
     /// Generates plain-JS Jest bridge importing an offline vendored hydrator.
@@ -407,6 +407,9 @@ mod tests {
         );
         assert!(php.contains("require_once __DIR__ . '/_autotest/php/autoload.php';"));
         assert!(php.contains("#[DataProvider('scenarioProvider')]"));
+        let ns_pos = php.find("namespace Tests;").expect("namespace Tests");
+        let req_pos = php.find("require_once").expect("require_once");
+        assert!(ns_pos < req_pos, "require_once must come after namespace Tests;");
 
         let jest_js = EntrypointScaffolder::generate_jest_js_bridge_vendored(
             "tests/scenarios",

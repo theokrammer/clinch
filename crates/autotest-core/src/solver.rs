@@ -1781,7 +1781,7 @@ impl SymbolicSolver {
             let mut class_meta = Map::new();
             for raw_key in &target.metadata_keys {
                 let resolved_key = index.resolve_constant(raw_key);
-                let val = infer_metadata_value(&resolved_key);
+                let val = infer_metadata_value(&resolved_key, &profile);
                 class_meta.insert(resolved_key.clone(), val.clone());
                 seeds.push(MetadataSeed {
                     key: resolved_key,
@@ -2028,7 +2028,157 @@ impl SymbolicSolver {
             }
         }
 
-        // Propagate resolved concrete class / constructor overrides onto all generated scenarios
+        // Bootstrap env vars & constants seeding + branch-driving seam variants
+        let mut base_env_vars: BTreeMap<String, String> = BTreeMap::new();
+        let mut env_branches: Vec<(String, String)> = Vec::new();
+        for spec in &target.required_env_vars {
+            if let Some((k, v)) = spec.split_once('=') {
+                if !k.is_empty() {
+                    base_env_vars.entry(k.to_string()).or_insert_with(|| {
+                        index
+                            .env_defaults
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| default_env_dummy_for_key(k))
+                    });
+                    env_branches.push((k.to_string(), v.to_string()));
+                }
+            } else if !spec.is_empty() && spec != "NODE_ENV" {
+                base_env_vars.entry(spec.clone()).or_insert_with(|| {
+                    index
+                        .env_defaults
+                        .get(spec)
+                        .cloned()
+                        .unwrap_or_else(|| default_env_dummy_for_key(spec))
+                });
+            }
+        }
+
+        let mut base_constants: BTreeMap<String, Value> = BTreeMap::new();
+        let mut const_branches: Vec<(String, String)> = Vec::new();
+        let mut combined_constants: Vec<String> = target.required_constants.clone();
+        if let Some((cls, _)) = crate::project_index::split_class_method(&target.id) {
+            for ic in index.inherited_constants_for(cls) {
+                if !combined_constants.contains(&ic) {
+                    combined_constants.push(ic);
+                }
+            }
+        }
+        for spec in &combined_constants {
+            if let Some((k, v)) = spec.split_once('=') {
+                if !k.is_empty() {
+                    base_constants.entry(k.to_string()).or_insert_with(|| {
+                        index
+                            .constant_defaults
+                            .get(k)
+                            .cloned()
+                            .unwrap_or_else(|| default_const_dummy_for_name(k))
+                    });
+                    const_branches.push((k.to_string(), v.to_string()));
+                }
+            } else if !spec.is_empty() {
+                base_constants.entry(spec.clone()).or_insert_with(|| {
+                    index
+                        .constant_defaults
+                        .get(spec)
+                        .cloned()
+                        .unwrap_or_else(|| default_const_dummy_for_name(spec))
+                });
+            }
+        }
+        if profile.id == crate::language::LangId::Php && !index.constant_defaults.is_empty() {
+            for (k, v) in index.constant_defaults.iter().take(60) {
+                base_constants.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+
+        for (k, v) in env_branches {
+            if base_env_vars.get(&k).map(|s| s.as_str()) == Some(v.as_str()) {
+                continue;
+            }
+            let mut seams = SeamConfig {
+                env_vars: base_env_vars.clone(),
+                constants: base_constants.clone(),
+                ..Default::default()
+            };
+            seams.env_vars.insert(k.clone(), v.clone());
+            push_unique_scenario(
+                &mut scenarios,
+                &mut seen_fps,
+                ScenarioDefinition {
+                    name: format!("{}_seam_env_{}_{}", target_prefix, sanitize_tag(&k), sanitize_tag(&v)),
+                    mode: ScenarioMode::SymbolicContract,
+                    locked: false,
+                    stale: false,
+                    tags: vec!["env_seam".to_string(), "branch_coverage".to_string()],
+                    mocks: Vec::new(),
+                    setup_calls: Vec::new(),
+                    post_calls: Vec::new(),
+                    invoke_returned_args: None,
+                    factory: default_factory.clone(),
+                    concrete_class: None,
+                    concrete_source_file: None,
+                    constructor_overrides: BTreeMap::new(),
+                    metadata_seeds: Vec::new(),
+                    seams,
+                    inputs: Value::Object(boundary_inputs.clone()),
+                    expected: ExpectedOutcome {
+                        outcome: OutcomeKind::Return,
+                        expected_type: target.signature.return_type.clone(),
+                        value: target.signature.return_type.as_deref().map(default_return_for_type),
+                        exception_type: None,
+                        message_contains: None,
+                        expected_events: Vec::new(),
+                    },
+                },
+                MAX_SCENARIOS_PER_TARGET,
+            );
+        }
+
+        for (k, v) in const_branches {
+            if base_constants.get(&k).and_then(|x| x.as_str()) == Some(v.as_str()) {
+                continue;
+            }
+            let mut seams = SeamConfig {
+                env_vars: base_env_vars.clone(),
+                constants: base_constants.clone(),
+                ..Default::default()
+            };
+            seams.constants.insert(k.clone(), Value::String(v.clone()));
+            push_unique_scenario(
+                &mut scenarios,
+                &mut seen_fps,
+                ScenarioDefinition {
+                    name: format!("{}_seam_const_{}_{}", target_prefix, sanitize_tag(&k), sanitize_tag(&v)),
+                    mode: ScenarioMode::SymbolicContract,
+                    locked: false,
+                    stale: false,
+                    tags: vec!["const_seam".to_string(), "branch_coverage".to_string()],
+                    mocks: Vec::new(),
+                    setup_calls: Vec::new(),
+                    post_calls: Vec::new(),
+                    invoke_returned_args: None,
+                    factory: default_factory.clone(),
+                    concrete_class: None,
+                    concrete_source_file: None,
+                    constructor_overrides: BTreeMap::new(),
+                    metadata_seeds: Vec::new(),
+                    seams,
+                    inputs: Value::Object(boundary_inputs.clone()),
+                    expected: ExpectedOutcome {
+                        outcome: OutcomeKind::Return,
+                        expected_type: target.signature.return_type.clone(),
+                        value: target.signature.return_type.as_deref().map(default_return_for_type),
+                        exception_type: None,
+                        message_contains: None,
+                        expected_events: Vec::new(),
+                    },
+                },
+                MAX_SCENARIOS_PER_TARGET,
+            );
+        }
+
+        // Propagate resolved concrete class / constructor overrides / bootstrap seams onto all generated scenarios
         if concrete_class.is_some() || !default_ctor_overrides.is_empty() {
             for sc in &mut scenarios {
                 if sc.concrete_class.is_none() {
@@ -2051,6 +2201,12 @@ impl SymbolicSolver {
                         sc.seams.clock_iso = Some("2024-01-15T12:00:00.000Z".to_string());
                     }
                 }
+            }
+            for (k, v) in &base_env_vars {
+                sc.seams.env_vars.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            for (k, v) in &base_constants {
+                sc.seams.constants.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
 
@@ -2153,7 +2309,7 @@ impl SymbolicSolver {
 
             // A. Single-class multi-mutator chains for reader/getter methods
             if let Some((cls, method)) = split_class_method(&target.id) {
-                if is_reader_method(method) {
+                if is_reader_method(method, &profile) {
                     if let Some(mutators) = class_mutators.get(cls) {
                         let setup_calls: Vec<SetupCall> = mutators
                             .iter()
@@ -3411,12 +3567,17 @@ fn synthesize_value_for_type(
         || (tl == "any" && (nl == "getrandom" || nl.contains("randombytes") || nl.contains("getbytes") || nl == "callback" || nl == "cb" || nl == "fn" || nl == "handler" || nl == "predicate" || nl == "next"))
     {
         if nl == "getrandom" || ((nl.contains("random") || nl.contains("bytes")) && (nl.contains("get") || nl.contains("byte"))) {
-            return json!({
-                "$type": "Callback",
-                "returns": {
+            let ret_val = if profile.is_js_like() {
+                json!({
                     "$type": "Uint8Array",
                     "data": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
-                }
+                })
+            } else {
+                json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+            };
+            return json!({
+                "$type": "Callback",
+                "returns": ret_val
             });
         } else if let Some(ret_ty) = extract_arrow_return_type(t) {
             let unwrapped = unwrap_promise_type(ret_ty);
@@ -3556,7 +3717,7 @@ fn synthesize_value_for_type(
     json!({})
 }
 
-fn infer_metadata_value(key: &str) -> Value {
+fn infer_metadata_value(key: &str, profile: &LanguageProfile) -> Value {
     let k = key.to_lowercase();
     if k.contains("path") || k.contains("host") || k.contains("prefix") {
         json!("/test")
@@ -3566,16 +3727,18 @@ fn infer_metadata_value(key: &str) -> Value {
         json!("1")
     } else if k.contains("watermark") || k.contains("global") || k.contains("passthrough") || k.contains("sse") {
         json!(true)
-    } else if k.contains("guards")
-        || k.contains("pipes")
-        || k.contains("interceptors")
-        || k.contains("filters")
-        || k.contains("paramtypes")
-        || k.contains("controllers")
-        || k.contains("providers")
-        || k.contains("imports")
-        || k.contains("exports")
-        || k.contains("headers")
+    } else if k.contains("headers") {
+        json!([])
+    } else if profile.is_js_like()
+        && (k.contains("guards")
+            || k.contains("pipes")
+            || k.contains("interceptors")
+            || k.contains("filters")
+            || k.contains("paramtypes")
+            || k.contains("controllers")
+            || k.contains("providers")
+            || k.contains("imports")
+            || k.contains("exports"))
     {
         json!([])
     } else {
@@ -4069,9 +4232,9 @@ fn is_mutator_method(method: &str) -> bool {
         || m == "action"
 }
 
-fn is_reader_method(method: &str) -> bool {
+fn is_reader_method(method: &str, profile: &LanguageProfile) -> bool {
     let m = method.to_lowercase();
-    m.starts_with("get")
+    if m.starts_with("get")
         || m.starts_with("has")
         || m.starts_with("find")
         || m.starts_with("is")
@@ -4080,8 +4243,14 @@ fn is_reader_method(method: &str) -> bool {
         || m == "toarray"
         || m == "tobuffer"
         || m == "tostring"
-        || m == "__tostring"
-        || m == "__debuginfo"
+    {
+        return true;
+    }
+    if profile.is_php() {
+        matches!(m.as_str(), "__tostring" | "__debuginfo")
+    } else {
+        matches!(m.as_str(), "__str__" | "__repr__" | "__len__" | "to_dict" | "to_json")
+    }
 }
 
 fn generate_negative_sample(
@@ -4090,19 +4259,15 @@ fn generate_negative_sample(
     profile: &LanguageProfile,
 ) -> Option<(Value, String)> {
     let t = param_type.to_lowercase();
-    let default_exc = || profile.default_exception_type.to_string();
-    let invalid_arg_exc = if profile.is_php() {
-        "InvalidArgumentException".to_string()
-    } else {
-        default_exc()
-    };
+    let invalid_arg_exc = profile.invalid_arg_exception_type.to_string();
+    let range_exc = profile.range_exception_type.to_string();
     if constraint.contains(">= 0") {
         if t.contains("float") || t.contains("double") {
             return Some((json!(-0.01), invalid_arg_exc));
         } else if t.contains("int") {
             return Some((json!(-1), invalid_arg_exc));
         } else if t.contains("number") {
-            return Some((json!(-1), if profile.is_php() { invalid_arg_exc } else { "RangeError".to_string() }));
+            return Some((json!(-1), range_exc));
         }
     } else if constraint.contains("> 0") {
         if t.contains("float") || t.contains("double") {
@@ -4110,7 +4275,7 @@ fn generate_negative_sample(
         } else if t.contains("int") {
             return Some((json!(0), invalid_arg_exc));
         } else if t.contains("number") {
-            return Some((json!(0), if profile.is_php() { invalid_arg_exc } else { "RangeError".to_string() }));
+            return Some((json!(0), range_exc));
         }
     } else if constraint == "non-empty-string" {
         return Some((json!(""), invalid_arg_exc));
@@ -4337,6 +4502,9 @@ fn solve_relational_cases(rel_expr: &str, params: &[ParameterDefinition]) -> Vec
     };
     let lhs = rel_expr[..idx].trim();
     let rhs = rel_expr[idx + op_len..].trim();
+    if !params.iter().any(|p| p.name == lhs) || !params.iter().any(|p| p.name == rhs) {
+        return Vec::new();
+    }
     let lhs_ty = params.iter().find(|p| p.name == lhs).map(|p| p.param_type.as_str()).unwrap_or("int");
     let tl = lhs_ty.to_lowercase();
 
@@ -4845,10 +5013,25 @@ pub fn solve_condition_for_params(
     params: &[ParameterDefinition],
     want_true: bool,
 ) -> Option<Vec<(String, Value)>> {
-    let normalized = raw_cond
+    let mut normalized = raw_cond
         .replace('$', "")
         .replace("===", "==")
-        .replace("!==", "!=");
+        .replace("!==", "!=")
+        .replace(" is not None", " != null")
+        .replace(" is None", " == null")
+        .replace(" != nil", " != null")
+        .replace(" == nil", " == null");
+    for (pat, rep) in [
+        (r"\band\b", "&&"),
+        (r"\bor\b", "||"),
+        (r"\bTrue\b", "true"),
+        (r"\bFalse\b", "false"),
+        (r"(^|[(\s])not\s+", "${1}!"),
+    ] {
+        if let Ok(re) = Regex::new(pat) {
+            normalized = re.replace_all(&normalized, rep).into_owned();
+        }
+    }
     let cond = normalized.trim();
     if cond.is_empty() {
         return None;
@@ -4935,6 +5118,13 @@ fn solve_atomic_predicate(pred: &str, params: &[ParameterDefinition]) -> Option<
                     Some((pname, json!(b), json!(!b)))
                 };
             }
+            if raw_val == "null" {
+                return if op == "!=" {
+                    Some((pname, json!("test"), Value::Null))
+                } else {
+                    Some((pname, Value::Null, json!("test")))
+                };
+            }
             let lit = raw_val.trim_matches('\'').trim_matches('"');
             return if op == "!=" {
                 Some((pname, json!("__other__"), json!(lit)))
@@ -4981,6 +5171,8 @@ mod tests {
             writes_props: Vec::new(),
             mock_call_hints: Vec::new(),
             line_range: None,
+            required_env_vars: Vec::new(),
+            required_constants: Vec::new(),
             scenarios: Vec::new(),
         }
     }
@@ -5918,5 +6110,104 @@ mod tests {
         let lux_alt = lux_scs.iter().find(|s| s.name.ends_with("_boundary_alt")).unwrap();
         assert_eq!(lux_alt.inputs["milliseconds"], json!(0));
         assert_eq!(lux_alt.inputs["baseUri"], json!("http://localhost:8080/test"));
+
+        // LanguageProfile-gated synthesis for custom non-JS/non-PHP languages (e.g. python)
+        let py_prof = LanguageProfile::from_lang_name("python");
+        let py_bytes = synthesize_value_for_type("any", "getRandom", &ProjectIndex::new(), "src/rng.py", false, &py_prof, 0, 3);
+        assert!(py_bytes["returns"].is_array(), "non-JS getRandom must emit plain array, got: {:?}", py_bytes);
+        assert_eq!(generate_negative_sample("number", ">= 0", &py_prof).unwrap().1, "Error");
+        assert!(is_reader_method("__str__", &py_prof));
+        assert!(!is_reader_method("__tostring", &py_prof));
+        assert_eq!(infer_metadata_value("guards", &py_prof), json!({ "key": "guards" }));
+
+        let py_cond_params = vec![
+            ParameterDefinition { name: "amount".to_string(), param_type: "int".to_string(), constraints: vec![], default_value: None },
+            ParameterDefinition { name: "tag".to_string(), param_type: "string".to_string(), constraints: vec![], default_value: None },
+        ];
+        let py_assigns = solve_condition_for_params("amount > 10 and tag is not None", &py_cond_params, true).unwrap();
+        assert!(py_assigns.iter().any(|(k, v)| k == "amount" && v == &json!(11)));
+        assert!(py_assigns.iter().any(|(k, v)| k == "tag" && v == &json!("test")));
+    }
+
+    #[test]
+    fn test_solver_seeds_bootstrap_env_vars_constants_and_branch_variants() {
+        let solver = SymbolicSolver::new(SolverConfig::default());
+        let mut idx = ProjectIndex::new();
+        idx.env_defaults.insert("FLAG".to_string(), "false".to_string());
+        idx.constant_defaults.insert(
+            "DB_SETTINGS".to_string(),
+            json!({"host": "localhost", "user": "dbuser"}),
+        );
+        let mut target = make_target("App.check", vec![]);
+        target.required_env_vars = vec!["FLAG".to_string(), "FLAG=true".to_string()];
+        target.required_constants = vec!["DB_SETTINGS".to_string(), "PORTAL".to_string(), "PORTAL=FA".to_string()];
+        let scs = solver.solve_target_with_index(&target, "src/app.ts", &idx);
+        let nom = scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(nom.seams.env_vars.get("FLAG").map(|s| s.as_str()), Some("false"));
+        assert_eq!(
+            nom.seams.constants.get("DB_SETTINGS"),
+            Some(&json!({"host": "localhost", "user": "dbuser"}))
+        );
+        let env_var = scs.iter().find(|s| s.name.contains("_seam_env_FLAG_true")).unwrap();
+        assert_eq!(env_var.seams.env_vars.get("FLAG").map(|s| s.as_str()), Some("true"));
+        let const_var = scs.iter().find(|s| s.name.contains("_seam_const_PORTAL_FA")).unwrap();
+        assert_eq!(const_var.seams.constants.get("PORTAL"), Some(&json!("FA")));
+
+        // PHP targets inherit ancestor class_constants + merge project bootstrap constant_defaults
+        idx.class_extends.insert("app\\models\\Child".to_string(), "app\\models\\ParentBase".to_string());
+        idx.class_constants.insert("app\\models\\ParentBase".to_string(), vec!["DWH_PROJECT_ID".to_string()]);
+        idx.constant_defaults.insert("ROOT".to_string(), json!("/tmp/app/"));
+        let php_target = make_target("app\\models\\Child::query", vec![]);
+        let php_scs = solver.solve_target_with_index(&php_target, "app/models/Child.php", &idx);
+        let php_nom = php_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(php_nom.seams.constants.get("ROOT"), Some(&json!("/tmp/app/")));
+        assert!(php_nom.seams.constants.contains_key("DWH_PROJECT_ID"), "{:?}", php_nom.seams.constants);
+    }
+}
+
+fn default_env_dummy_for_key(key: &str) -> String {
+    let up = key.to_ascii_uppercase();
+    if up.contains("URL") || up.contains("HOST") || up.contains("ENDPOINT") {
+        "https://example.com".to_string()
+    } else if up.ends_with("PORT") {
+        "3000".to_string()
+    } else if up.contains("ENABLED") || up.contains("DEBUG") {
+        "false".to_string()
+    } else if up.contains("PATH") || up.contains("DIR") || up.contains("ROOT") {
+        "/tmp".to_string()
+    } else {
+        "autotest".to_string()
+    }
+}
+
+fn default_const_dummy_for_name(name: &str) -> Value {
+    let up = name.to_ascii_uppercase();
+    if up.ends_with("DB_SETTINGS") {
+        serde_json::json!({
+            "host": "localhost",
+            "user": "autotest",
+            "password": "autotest",
+            "dbname": "autotest"
+        })
+    } else if up == "APP_START" {
+        serde_json::json!(1700000000.0)
+    } else if up == "VIEW_NAMESPACE" {
+        serde_json::json!("app\\views\\")
+    } else if up.contains("SETTINGS")
+        || up.contains("MODELS")
+        || up.contains("CONFIG")
+        || up.ends_with("_IPS")
+        || up.contains("CATEGORIES")
+        || up.contains("LIST")
+    {
+        serde_json::json!([])
+    } else if up.contains("URL") || up.contains("HOST") || up.contains("ENDPOINT") {
+        serde_json::json!("https://example.com")
+    } else if up.contains("ROOT") || up.contains("PATH") || up.contains("DIR") || up.contains("FOLDER") {
+        serde_json::json!("/tmp/")
+    } else if up.contains("COLOR") {
+        serde_json::json!("#0065ad")
+    } else {
+        serde_json::json!("autotest")
     }
 }

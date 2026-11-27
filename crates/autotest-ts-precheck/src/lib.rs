@@ -51,6 +51,7 @@ pub struct TsMethodMetadata {
     pub writes_props: Vec<String>,
     pub mock_call_hints: Vec<MockCallHint>,
     pub line_range: Option<[usize; 2]>,
+    pub required_env_vars: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +71,7 @@ pub struct TsFunctionMetadata {
     pub emitted_events: Vec<String>,
     pub mock_call_hints: Vec<MockCallHint>,
     pub line_range: Option<[usize; 2]>,
+    pub required_env_vars: Vec<String>,
 }
 
 pub struct TsPrecheckExtractor;
@@ -148,6 +150,8 @@ impl TsPrecheckExtractor {
                     writes_props: method.writes_props.clone(),
                     mock_call_hints: method.mock_call_hints.clone(),
                     line_range: method.line_range,
+                    required_env_vars: method.required_env_vars.clone(),
+                    required_constants: Vec::new(),
                     scenarios: Vec::new(),
                 });
             }
@@ -182,6 +186,8 @@ impl TsPrecheckExtractor {
                 writes_props: Vec::new(),
                 mock_call_hints: func.mock_call_hints.clone(),
                 line_range: func.line_range,
+                required_env_vars: func.required_env_vars.clone(),
+                required_constants: Vec::new(),
                 scenarios: Vec::new(),
             });
         }
@@ -582,6 +588,7 @@ impl TsPrecheckExtractor {
                 let sequential_mock_targets = Self::detect_sequential_mocks_ts(&method_body, &detected_side_effects);
                 let (reads_props, writes_props) = Self::extract_ts_prop_accesses(&method_body, &constructor_params);
                 let mock_call_hints = Self::extract_ts_mock_call_hints(&method_body, &constructor_params);
+                let required_env_vars = Self::extract_ts_env_vars(&clean_source, &method_body);
 
                 let meta = TsMethodMetadata {
                     name: method_name.clone(),
@@ -609,6 +616,7 @@ impl TsPrecheckExtractor {
                             class_start + body_brace_idx + if method_body.is_empty() { 0 } else { method_body.len() + 1 },
                         ),
                     ]),
+                    required_env_vars,
                 };
                 if let Some(existing) = methods.iter_mut().find(|m| m.name == method_name && m.is_static == is_static) {
                     *existing = meta;
@@ -703,6 +711,7 @@ impl TsPrecheckExtractor {
                     Self::line_at(&clean_source, full_match.start() + (full_match.as_str().len() - full_match.as_str().trim_start().len())),
                     Self::line_at(&clean_source, body_brace_idx + if fn_body.is_empty() { 0 } else { fn_body.len() + 1 }),
                 ]),
+                required_env_vars: Self::extract_ts_env_vars(&clean_source, &fn_body),
             };
             if let Some(existing) = functions.iter_mut().find(|f| f.name == fn_name) {
                 *existing = meta;
@@ -711,9 +720,9 @@ impl TsPrecheckExtractor {
             }
         }
 
-        // 2. arrow / expression assignments: export const/let/var name = (async )?(...) => ...
+        // 2. arrow / expression assignments: export const/let/var name[: Type] = (async )?(...) => ...
         let fn_expr_re = Regex::new(
-            r"(?m)^\s*(export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*(?::\s*([^=>\{\n]+))?\s*=>\s*(\{)?"
+            r"(?m)^\s*(export\s+)?(?:const|let|var)\s+(\w+)(?:\s*:\s*[^=;\n]+(?:=>[^=;\n]+)*)?\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*(?::\s*([^=>\{\n]+))?\s*=>\s*(\{)?"
         ).unwrap();
 
         // (start, name_offset, is_exported, name, raw_params, ret_type, fn_start, has_brace, is_async)
@@ -733,9 +742,9 @@ impl TsPrecheckExtractor {
                 whole.as_str().contains("async"),
             ));
         }
-        // Generic / multi-line / nested-paren arrows: `export const f = <T extends X = X>(...): (...) => R => { ... }`
+        // Generic / multi-line / typed / nested-paren arrows: `export const f[: Type] = <T>(...): R => { ... }`
         let fn_generic_re = Regex::new(
-            r"(?m)^\s*(export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(async\s+)?(?:<[^()]*?>\s*)?\("
+            r"(?m)^\s*(export\s+)?(?:const|let|var)\s+(\w+)(?:\s*:\s*[^=;\n]+(?:=>[^=;\n]+)*)?\s*=\s*(async\s+)?(?:<[^()]*?>\s*)?\("
         ).unwrap();
         for f_cap in fn_generic_re.captures_iter(&clean_source) {
             let whole = f_cap.get(0).unwrap();
@@ -844,6 +853,7 @@ impl TsPrecheckExtractor {
                         fn_start + fn_body.len(),
                     ),
                 ]),
+                required_env_vars: Self::extract_ts_env_vars(&clean_source, &fn_body),
             });
         }
 
@@ -1669,6 +1679,70 @@ impl TsPrecheckExtractor {
     fn line_at(source: &str, off: usize) -> usize {
         let off = off.min(source.len());
         source.as_bytes()[..off].iter().filter(|&&b| b == b'\n').count() + 1
+    }
+
+    /// Detects `process.env.X`, `process.env['X']`, and `env('X')` at module top-level (depth 0)
+    /// and inside `fn_body`, along with literal equality branches (e.g. `=== "true"`).
+    fn extract_ts_env_vars(module_clean: &str, fn_body: &str) -> Vec<String> {
+        let mut envs = Vec::new();
+        let push_u = |v: &mut Vec<String>, s: String| {
+            if !s.is_empty() && !v.contains(&s) {
+                v.push(s);
+            }
+        };
+        let env_re = Regex::new(
+            r#"(?:\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)\b|\bprocess\.env\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]|(?:^|[^.\w])env\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\))"#
+        ).unwrap();
+        let cmp_re = Regex::new(
+            r#"(?:\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)\b|\bprocess\.env\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]|(?:^|[^.\w])env\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\))(?:\s*\?\.(?:toLowerCase|toUpperCase|trim)\(\))?\s*(?:===?|!==?)\s*['"]([^'"\n]{1,64})['"]"#
+        ).unwrap();
+        let local_bind_re = Regex::new(
+            r#"\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[^\n;]*(?:\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)|\bprocess\.env\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]|(?:^|[^.\w])env\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\))([^\n;]*)"#
+        ).unwrap();
+
+        let mut scan = |src: &str, top_level_only: bool| {
+            for cap in env_re.captures_iter(src) {
+                let m = cap.get(0).unwrap();
+                if top_level_only && Self::brace_depth_at(src, m.start()) != 0 {
+                    continue;
+                }
+                let k = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)).map(|x| x.as_str()).unwrap_or("");
+                push_u(&mut envs, k.to_string());
+            }
+            for cap in cmp_re.captures_iter(src) {
+                let m = cap.get(0).unwrap();
+                if top_level_only && Self::brace_depth_at(src, m.start()) != 0 {
+                    continue;
+                }
+                let k = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)).map(|x| x.as_str()).unwrap_or("");
+                push_u(&mut envs, format!("{}={}", k, &cap[4]));
+            }
+            for cap in local_bind_re.captures_iter(src) {
+                let m = cap.get(0).unwrap();
+                if top_level_only && Self::brace_depth_at(src, m.start()) != 0 {
+                    continue;
+                }
+                let k = cap.get(2).or_else(|| cap.get(3)).or_else(|| cap.get(4)).map(|x| x.as_str()).unwrap_or("");
+                let tail = &cap[5];
+                if let Ok(t_cmp) = Regex::new(r#"===?\s*['"]([^'"\n]{1,64})['"]"#) {
+                    if let Some(tc) = t_cmp.captures(tail) {
+                        push_u(&mut envs, format!("{}={}", k, &tc[1]));
+                    }
+                }
+                let local = &cap[1];
+                if let Ok(local_cmp) = Regex::new(&format!(r#"\b{}\s*(?:===?|!==?)\s*['"]([^'"\n]{{1,64}})['"]"#, regex::escape(local))) {
+                    for lc in local_cmp.captures_iter(fn_body) {
+                        push_u(&mut envs, format!("{}={}", k, &lc[1]));
+                    }
+                }
+            }
+        };
+
+        scan(module_clean, true);
+        if !fn_body.is_empty() {
+            scan(fn_body, false);
+        }
+        envs
     }
 
     /// Returns true if top-level statements reference foreign-runtime globals (`Deno` or `Bun`)
@@ -2888,6 +2962,51 @@ mod tests {
     }
 
     #[test]
+    fn test_ts_typed_exported_arrow_functions() {
+        let src = r#"
+export const rssRequestHandler: any = async (request: IRequest, moduleOpts: RssFeedModuleOptions) => {
+  return request.url;
+};
+export const rssFeedPluginBnn: FastifyPluginCallback<RssFeedModuleOptions> = async (
+  fastify,
+  _opts,
+  done,
+) => {
+  done();
+};
+export const typedFn: (a: string) => number = (x) => {
+  return x.length;
+};
+"#;
+        let (_c, _i, functions) = TsPrecheckExtractor::parse_typescript(src).unwrap();
+        for expected in ["rssRequestHandler", "rssFeedPluginBnn", "typedFn"] {
+            let f = functions.iter().find(|f| f.name == expected).expect(expected);
+            assert!(f.is_exported, "{}", expected);
+        }
+        assert_eq!(
+            functions.iter().find(|f| f.name == "rssRequestHandler").unwrap().parameters.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_ts_extracts_required_env_vars_top_level_and_branches() {
+        let src = r#"
+import { env } from "inaf:env";
+const APP_REVIEW_ENABLED = env("INAF_PAYWALL_APP_REVIEW_ENABLED")?.toLowerCase() === "true";
+export function check(x: string): boolean {
+  if (!APP_REVIEW_ENABLED) return false;
+  return process.env.NODE_ENV === "production" || process.env["MODE"] === "strict";
+}
+"#;
+        let doc = TsPrecheckExtractor::extract_source("lambdas/check.ts", src).unwrap();
+        let t = &doc.targets[0];
+        assert!(t.required_env_vars.contains(&"INAF_PAYWALL_APP_REVIEW_ENABLED".to_string()), "{:?}", t.required_env_vars);
+        assert!(t.required_env_vars.contains(&"INAF_PAYWALL_APP_REVIEW_ENABLED=true".to_string()), "{:?}", t.required_env_vars);
+        assert!(t.required_env_vars.contains(&"MODE=strict".to_string()), "{:?}", t.required_env_vars);
+    }
+
+    #[test]
     fn test_ts_top_level_non_node_global_side_effect() {
         let deno_top = "const { open } = Deno;\nexport const serveStatic = <E extends Env = Env>(o: E) => { return o; };\n";
         let doc_top = TsPrecheckExtractor::extract_source("src/adapter/deno/serve-static.ts", deno_top).unwrap();
@@ -3009,6 +3128,7 @@ mod tests {
                     writes_props: vec![],
                     mock_call_hints: vec![],
                     line_range: None,
+                    required_env_vars: vec![],
                 }],
                 requires_fallback: false,
             }],
@@ -3048,6 +3168,7 @@ mod tests {
                     writes_props: vec![],
                     mock_call_hints: vec![],
                     line_range: None,
+                    required_env_vars: vec![],
                 }],
                 requires_fallback: false,
             }],

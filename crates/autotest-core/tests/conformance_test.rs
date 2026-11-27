@@ -48,6 +48,8 @@ fn create_base_doc(id: &str, file: &str) -> ScenarioDocument {
             writes_props: Vec::new(),
             mock_call_hints: Vec::new(),
             line_range: None,
+            required_env_vars: Vec::new(),
+            required_constants: Vec::new(),
             scenarios: Vec::new(),
         }],
     }

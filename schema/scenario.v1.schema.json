@@ -192,6 +192,14 @@
             "minItems": 2,
             "maxItems": 2
           },
+          "required_env_vars": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "required_constants": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
           "scenarios": {
             "type": "array",
             "items": {
@@ -237,7 +245,9 @@
                     "clock_iso": { "type": "string" },
                     "rng_seed": { "type": "integer" },
                     "http_responses": { "type": "object" },
-                    "fs_files": { "type": "object", "additionalProperties": { "type": "string" } }
+                    "fs_files": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "env_vars": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "constants": { "type": "object" }
                   },
                   "additionalProperties": false
                 },

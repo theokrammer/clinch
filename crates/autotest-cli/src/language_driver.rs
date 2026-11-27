@@ -16,6 +16,10 @@ pub trait LanguageDriver: Sync {
     fn configure_init(&self, dir: &Path, cfg: &mut LanguageConfig);
     /// Test-runner bridge source for this language.
     fn bridge_code(&self, dir: &Path, lang_cfg: &LanguageConfig, scenario_dir: &str, hydrator_install: &str) -> String;
+    /// Writes offline vendored hydrator runtime files into `tests/_autotest/` when supported.
+    fn scaffold_vendored_hydrator(&self, _dir: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Human-readable reason why a source file yielded no targets.
     fn classify_empty_source(&self, content: &str) -> &'static str;
 }
@@ -30,26 +34,62 @@ pub fn source_file_matches_extensions(rel_path: &str, extensions: &[String]) -> 
 }
 
 fn detect_ts_bridge_file(dir: &Path) -> String {
-    let config_candidates = [
+    let jest_candidates = ["jest.config.ts", "jest.config.js", "jest.config.mjs"];
+    let vitest_candidates = [
         "vitest.config.ts",
         "vitest.config.mts",
         "vitest.config.js",
         "vitest.config.mjs",
         "vite.config.ts",
-        "jest.config.ts",
-        "jest.config.js",
-        "jest.config.mjs",
-        "package.json",
     ];
-    for candidate in &config_candidates {
-        let path = dir.join(candidate);
-        if let Ok(content) = fs::read_to_string(&path) {
+    let has_storybook_vitest = vitest_candidates.iter().any(|c| {
+        fs::read_to_string(dir.join(c))
+            .map(|s| s.contains("storybookTest") || s.contains("@storybook/addon-vitest"))
+            .unwrap_or(false)
+    });
+    let mut cfg_order: Vec<&str> = Vec::new();
+    if has_storybook_vitest {
+        cfg_order.extend_from_slice(&jest_candidates);
+        cfg_order.extend_from_slice(&vitest_candidates);
+    } else {
+        cfg_order.extend_from_slice(&vitest_candidates);
+        cfg_order.extend_from_slice(&jest_candidates);
+    }
+    cfg_order.push("package.json");
+
+    let mut ext_prefix = "tests/autotest.bridge.test.ts".to_string();
+    for candidate in &cfg_order {
+        if let Ok(content) = fs::read_to_string(dir.join(candidate)) {
             if content.contains(".spec.") && !content.contains(".test.") {
-                return "tests/autotest.bridge.spec.ts".to_string();
+                ext_prefix = "tests/autotest.bridge.spec.ts".to_string();
+                break;
+            }
+            if content.contains(".test.") {
+                break;
             }
         }
     }
-    "tests/autotest.bridge.test.ts".to_string()
+
+    // If jest.config.* scopes `roots` to a single `<rootDir>/<subdir>` (e.g. `roots: ["<rootDir>/lambdas"]`),
+    // place the generated bridge inside that directory so Jest discovers it by default.
+    for jc in &jest_candidates {
+        if let Ok(content) = fs::read_to_string(dir.join(jc)) {
+            if let Ok(roots_re) = regex::Regex::new(r#"(?s)roots\s*:\s*\[\s*['"]<rootDir>/([A-Za-z0-9_.-]+)['"]\s*,?\s*\]"#) {
+                if let Some(cap) = roots_re.captures(&content) {
+                    let sub = &cap[1];
+                    if dir.join(sub).is_dir() {
+                        let fname = Path::new(&ext_prefix)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("autotest.bridge.test.ts");
+                        return format!("{}/{}", sub, fname);
+                    }
+                }
+            }
+        }
+    }
+
+    ext_prefix
 }
 
 pub struct PhpDriver;
@@ -114,6 +154,24 @@ impl LanguageDriver for PhpDriver {
             EntrypointScaffolder::generate_phpunit_bridge(scenario_dir)
         }
     }
+    fn scaffold_vendored_hydrator(&self, dir: &Path) -> anyhow::Result<()> {
+        let php_dir = dir.join("tests/_autotest/php");
+        fs::create_dir_all(&php_dir)?;
+        for (name, content) in crate::EMBEDDED_PHP_HYDRATOR_FILES {
+            fs::write(php_dir.join(name), content)?;
+        }
+        let autoload = "<?php\ndeclare(strict_types=1);\n\n\
+require_once __DIR__ . '/Loader.php';\n\
+require_once __DIR__ . '/DtoHydrator.php';\n\
+require_once __DIR__ . '/MockBinder.php';\n\
+require_once __DIR__ . '/TargetInvoker.php';\n\
+require_once __DIR__ . '/OutcomeAsserter.php';\n\
+require_once __DIR__ . '/RecorderHook.php';\n\
+require_once __DIR__ . '/SeamController.php';\n\
+require_once __DIR__ . '/AutotestHydrator.php';\n";
+        fs::write(php_dir.join("autoload.php"), autoload)?;
+        Ok(())
+    }
     fn classify_empty_source(&self, content: &str) -> &'static str {
         let has_class = content.contains("class ");
         if !has_class && content.contains("interface ") {
@@ -160,10 +218,21 @@ impl LanguageDriver for TypeScriptDriver {
             cfg.source_roots = detected_roots;
         }
         if let Ok(pkg_str) = fs::read_to_string(dir.join("package.json")) {
-            if pkg_str.contains("\"vitest\"") {
+            let has_jest_cfg = ["jest.config.ts", "jest.config.js", "jest.config.mjs"]
+                .iter()
+                .any(|c| dir.join(c).is_file());
+            let storybook_only_vitest = has_jest_cfg
+                && ["vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"]
+                    .iter()
+                    .any(|c| {
+                        fs::read_to_string(dir.join(c))
+                            .map(|s| s.contains("storybookTest") || s.contains("@storybook/addon-vitest"))
+                            .unwrap_or(false)
+                    });
+            if pkg_str.contains("\"vitest\"") && !storybook_only_vitest {
                 cfg.test_framework = "vitest".to_string();
                 cfg.bridge_file = detect_ts_bridge_file(dir);
-            } else if pkg_str.contains("\"jest\"") {
+            } else if pkg_str.contains("\"jest\"") || has_jest_cfg {
                 cfg.test_framework = "jest".to_string();
                 let uses_ts = pkg_str.contains("\"typescript\"") || pkg_str.contains("ts-jest");
                 cfg.bridge_file = if uses_ts {
@@ -205,6 +274,23 @@ impl LanguageDriver for TypeScriptDriver {
         } else {
             EntrypointScaffolder::generate_ts_bridge(scenario_dir, fw == "vitest")
         }
+    }
+    fn scaffold_vendored_hydrator(&self, dir: &Path) -> anyhow::Result<()> {
+        let js_dir = dir.join("tests/_autotest/js");
+        fs::create_dir_all(&js_dir)?;
+        for (name, content) in crate::EMBEDDED_JS_HYDRATOR_FILES {
+            fs::write(js_dir.join(name), content)?;
+        }
+        // Explicitly mark vendored JS hydrator directory as CommonJS so root `"type": "module"` projects can `require()` it.
+        let pkg_json = r#"{
+  "name": "@autotest/jest-vendored",
+  "private": true,
+  "type": "commonjs",
+  "main": "index.js"
+}
+"#;
+        fs::write(js_dir.join("package.json"), pkg_json)?;
+        Ok(())
     }
     fn classify_empty_source(&self, content: &str) -> &'static str {
         if !content.contains("class ") && !content.contains("function ") && !content.contains("=>") {
@@ -270,5 +356,33 @@ mod tests {
             "interface only (not directly executable)"
         );
         assert_eq!(TypeScriptDriver.classify_empty_source("export * from './a'"), "re-export / barrel file");
+    }
+
+    #[test]
+    fn ts_configure_init_prefers_jest_over_storybook_vitest_and_respects_roots() {
+        let tmp = std::env::temp_dir().join(format!("autotest-ld-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("lambdas")).unwrap();
+        fs::write(
+            tmp.join("package.json"),
+            r#"{"devDependencies":{"jest":"30.0.0","vitest":"4.0.0","typescript":"5.9.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("vitest.config.ts"),
+            "import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("jest.config.js"),
+            r#"module.exports = { roots: ["<rootDir>/lambdas"], testMatch: ["**/*.spec.ts"] };"#,
+        )
+        .unwrap();
+        let mut cfg = LanguageConfig::default();
+        TypeScriptDriver.configure_init(&tmp, &mut cfg);
+        assert_eq!(cfg.source_roots, vec!["lambdas".to_string()]);
+        assert_eq!(cfg.test_framework, "jest");
+        assert_eq!(cfg.bridge_file, "lambdas/autotest.bridge.spec.ts");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

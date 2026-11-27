@@ -175,14 +175,41 @@ pub fn detect_source_roots(dir: &Path) -> Vec<String> {
         roots.push("lib".to_string());
     }
 
+    // 3b. Common framework source roots (lambdas, renderer, app)
+    if roots.is_empty() {
+        for candidate in ["lambdas", "renderer", "app"] {
+            if dir.join(candidate).is_dir() {
+                roots.push(candidate.to_string());
+            }
+        }
+    }
+
     // 4. Fallback to root "." if source files exist at root
     if roots.is_empty() {
+        let mut known_exts: HashSet<String> = ["py", "go", "rs", "rb", "java", "kt", "cs"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for driver in language_driver::LanguageRegistry::all() {
+            for ext in driver.extensions() {
+                known_exts.insert(ext.to_ascii_lowercase());
+            }
+        }
+        if dir.join("autotest.toml").is_file() {
+            if let Ok(cfg) = AutotestConfig::load_from_dir(dir) {
+                for lang_cfg in cfg.languages.values() {
+                    for ext in &lang_cfg.extensions {
+                        known_exts.insert(ext.trim_start_matches('.').to_ascii_lowercase());
+                    }
+                }
+            }
+        }
         if let Ok(entries) = fs::read_dir(dir) {
             let has_root_sources = entries.filter_map(|e| e.ok()).any(|e| {
                 let p = e.path();
                 if p.is_file() {
-                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-                    ["ts", "tsx", "js", "mjs", "php"].contains(&ext)
+                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    known_exts.contains(&ext)
                 } else {
                     false
                 }
@@ -326,41 +353,16 @@ pub(crate) fn compute_relative_posix_path(from_dir: &Path, to_file: &Path) -> St
 
 /// Writes offline self-contained hydrator runtime files into `tests/_autotest/`.
 pub fn scaffold_vendored_hydrators(dir: &Path, config: &AutotestConfig) -> anyhow::Result<()> {
-    if should_run_language(dir, "php") && config.languages.contains_key("php") {
-        let php_dir = dir.join("tests/_autotest/php");
-        fs::create_dir_all(&php_dir)?;
-        for (name, content) in EMBEDDED_PHP_HYDRATOR_FILES {
-            fs::write(php_dir.join(name), content)?;
+    let mut scaffolded: HashSet<&'static str> = HashSet::new();
+    for (lang_name, lang_cfg) in &config.languages {
+        if !should_run_language_cfg(dir, lang_name, lang_cfg) {
+            continue;
         }
-        let autoload = "<?php\ndeclare(strict_types=1);\n\n\
-require_once __DIR__ . '/Loader.php';\n\
-require_once __DIR__ . '/DtoHydrator.php';\n\
-require_once __DIR__ . '/MockBinder.php';\n\
-require_once __DIR__ . '/TargetInvoker.php';\n\
-require_once __DIR__ . '/OutcomeAsserter.php';\n\
-require_once __DIR__ . '/RecorderHook.php';\n\
-require_once __DIR__ . '/SeamController.php';\n\
-require_once __DIR__ . '/AutotestHydrator.php';\n";
-        fs::write(php_dir.join("autoload.php"), autoload)?;
-    }
-
-    if (should_run_language(dir, "typescript") || should_run_language(dir, "javascript"))
-        && config.languages.contains_key("typescript")
-    {
-        let js_dir = dir.join("tests/_autotest/js");
-        fs::create_dir_all(&js_dir)?;
-        for (name, content) in EMBEDDED_JS_HYDRATOR_FILES {
-            fs::write(js_dir.join(name), content)?;
+        if let Some(driver) = language_driver::LanguageRegistry::driver_for(lang_name) {
+            if scaffolded.insert(driver.name()) {
+                driver.scaffold_vendored_hydrator(dir)?;
+            }
         }
-        // Explicitly mark vendored JS hydrator directory as CommonJS so root `"type": "module"` projects can `require()` it.
-        let pkg_json = r#"{
-  "name": "@autotest/jest-vendored",
-  "private": true,
-  "type": "commonjs",
-  "main": "index.js"
-}
-"#;
-        fs::write(js_dir.join("package.json"), pkg_json)?;
     }
 
     Ok(())
@@ -489,6 +491,7 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
     });
 
     let mut project_index = ProjectIndex::new();
+    project_index.index_bootstrap_files(dir);
     let mut pending_docs: Vec<(PathBuf, ScenarioDocument)> = Vec::new();
 
     // Pass 1: Scan configured source roots, index metadata/interfaces/classes, and extract targets
@@ -532,6 +535,14 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
             match external_extractor::ExternalExtractorClient::spawn(&lang_cfg.extractor, dir) {
                 Ok(client) => Some(client),
                 Err(e) => {
+                    if driver_opt.is_none() {
+                        anyhow::bail!(
+                            "External extractor '{}' for language '{}' failed to start: {}",
+                            lang_cfg.extractor,
+                            lang_name,
+                            e
+                        );
+                    }
                     tracing::warn!("External primary extractor '{}' unavailable ({}); falling back to built-in.", lang_cfg.extractor, e);
                     None
                 }
@@ -620,16 +631,21 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                 project_index.index_source_metadata_for_profile(Some(dir), &rel_path_str, &content, &profile);
 
                 // Scope filtering
-                if !effective_includes.is_empty()
-                    && !effective_includes.iter().any(|pat| matches_scope_pattern(&rel_path_str, pat))
-                {
-                    skipped_by_reason
-                        .entry("excluded by scope filter")
-                        .or_default()
-                        .push(rel_path_str.to_string());
-                    continue;
-                }
-                if effective_excludes.iter().any(|pat| matches_scope_pattern(&rel_path_str, pat)) {
+                let out_of_scope = (!effective_includes.is_empty()
+                    && !effective_includes.iter().any(|pat| matches_scope_pattern(&rel_path_str, pat)))
+                    || effective_excludes.iter().any(|pat| matches_scope_pattern(&rel_path_str, pat));
+                if out_of_scope {
+                    // For external extractors (custom languages), still harvest indexed_metadata & contracts before skipping
+                    if !content.starts_with("#!") {
+                        if let Some(ref mut client) = primary_rpc_client {
+                            if let Ok((ext_doc, maybe_meta)) = client.extract_file_with_metadata(&rel_path_str, &content) {
+                                if let Some(ref ext_meta) = maybe_meta {
+                                    project_index.ingest_external_metadata(&rel_path_str, &profile, ext_meta);
+                                }
+                                project_index.index_document(&ext_doc);
+                            }
+                        }
+                    }
                     skipped_by_reason
                         .entry("excluded by scope filter")
                         .or_default()
@@ -882,7 +898,7 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
     Ok(())
 }
 
-const EMBEDDED_PHP_HYDRATOR_FILES: &[(&str, &str)] = &[
+pub(crate) const EMBEDDED_PHP_HYDRATOR_FILES: &[(&str, &str)] = &[
     ("Loader.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/Loader.php")),
     ("DtoHydrator.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/DtoHydrator.php")),
     ("MockBinder.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/MockBinder.php")),
@@ -893,7 +909,7 @@ const EMBEDDED_PHP_HYDRATOR_FILES: &[(&str, &str)] = &[
     ("AutotestHydrator.php", include_str!("../../../adapters/hydrators/phpunit-autotest/src/AutotestHydrator.php")),
 ];
 
-const EMBEDDED_JS_HYDRATOR_FILES: &[(&str, &str)] = &[
+pub(crate) const EMBEDDED_JS_HYDRATOR_FILES: &[(&str, &str)] = &[
     ("Loader.js", include_str!("../../../adapters/hydrators/jest-autotest/src/Loader.js")),
     ("DtoHydrator.js", include_str!("../../../adapters/hydrators/jest-autotest/src/DtoHydrator.js")),
     ("MockBinder.js", include_str!("../../../adapters/hydrators/jest-autotest/src/MockBinder.js")),
@@ -901,6 +917,7 @@ const EMBEDDED_JS_HYDRATOR_FILES: &[(&str, &str)] = &[
     ("OutcomeAsserter.js", include_str!("../../../adapters/hydrators/jest-autotest/src/OutcomeAsserter.js")),
     ("RecorderHook.js", include_str!("../../../adapters/hydrators/jest-autotest/src/RecorderHook.js")),
     ("SeamController.js", include_str!("../../../adapters/hydrators/jest-autotest/src/SeamController.js")),
+    ("ModuleStubber.js", include_str!("../../../adapters/hydrators/jest-autotest/src/ModuleStubber.js")),
     ("index.js", include_str!("../../../adapters/hydrators/jest-autotest/src/index.js")),
 ];
 
@@ -916,7 +933,6 @@ fn prepare_standalone_php_runner() -> anyhow::Result<PathBuf> {
 declare(strict_types=1);
 
 $projectDir = getcwd();
-$scenarioDir = $argv[1] ?? ($projectDir . '/tests/scenarios');
 
 if (file_exists($projectDir . '/vendor/autoload.php')) {
     require_once $projectDir . '/vendor/autoload.php';
@@ -950,24 +966,9 @@ $dummyTestCase = new class {
     public function assertEquals($expected, $actual): void {}
 };
 
-if (!is_dir($scenarioDir)) {
-    fwrite(STDERR, "Scenario directory not found: {$scenarioDir}\n");
-    exit(1);
-}
-
-$iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($scenarioDir));
-$recordedCount = 0;
-$errorCount = 0;
-
-foreach ($iterator as $file) {
-    if (!$file->isFile()) continue;
-    $path = $file->getPathname();
-    if (!str_ends_with($path, '.autotest.json') || str_ends_with($path, '.staging.json')) {
-        continue;
-    }
-
+$recordFile = static function (string $path, \Autotest\Hydrator\AutotestHydrator $hydrator, object $dummyTestCase, string $projectDir, int &$recordedCount, int &$errorCount): void {
     $data = json_decode((string)file_get_contents($path), true);
-    if (!is_array($data)) continue;
+    if (!is_array($data)) return;
 
     $sourceFile = $data['source']['file'] ?? null;
     if ($sourceFile) {
@@ -991,6 +992,73 @@ foreach ($iterator as $file) {
             }
         }
     }
+};
+
+$recordedCount = 0;
+$errorCount = 0;
+
+if (($argv[1] ?? '') === '--single' && isset($argv[2])) {
+    $singlePath = $argv[2];
+    if (is_file($singlePath)) {
+        $recordFile($singlePath, $hydrator, $dummyTestCase, $projectDir, $recordedCount, $errorCount);
+    }
+    echo "Recorded {$recordedCount} scenarios ({$errorCount} errors)\n";
+    exit(0);
+}
+
+$scenarioDir = $argv[1] ?? ($projectDir . '/tests/scenarios');
+if (!is_dir($scenarioDir)) {
+    fwrite(STDERR, "Scenario directory not found: {$scenarioDir}\n");
+    exit(1);
+}
+
+$iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($scenarioDir));
+$scenarioFiles = [];
+foreach ($iterator as $file) {
+    if (!$file->isFile()) continue;
+    $path = $file->getPathname();
+    if (!str_ends_with($path, '.autotest.json') || str_ends_with($path, '.staging.json')) {
+        continue;
+    }
+    $scenarioFiles[] = $path;
+}
+sort($scenarioFiles);
+
+$canProcOpen = function_exists('proc_open');
+foreach ($scenarioFiles as $path) {
+    if ($canProcOpen) {
+        $desc = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $proc = @proc_open([PHP_BINARY, __FILE__, '--single', $path], $desc, $pipes, $projectDir);
+        if (is_resource($proc)) {
+            fclose($pipes[0]);
+            stream_set_blocking($pipes[1], false);
+            stream_set_blocking($pipes[2], false);
+            $deadline = microtime(true) + 15.0;
+            $childOut = '';
+            while (microtime(true) < $deadline) {
+                $st = proc_get_status($proc);
+                $childOut .= (string)stream_get_contents($pipes[1]);
+                if (!$st['running']) {
+                    break;
+                }
+                usleep(10000);
+            }
+            $st = proc_get_status($proc);
+            if ($st['running']) {
+                proc_terminate($proc, 9);
+            }
+            $childOut .= (string)stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            proc_close($proc);
+            if (preg_match('/Recorded (\d+) scenarios \((\d+) errors\)/', $childOut, $m)) {
+                $recordedCount += (int)$m[1];
+                $errorCount += (int)$m[2];
+            }
+            continue;
+        }
+    }
+    $recordFile($path, $hydrator, $dummyTestCase, $projectDir, $recordedCount, $errorCount);
 }
 
 echo "Recorded {$recordedCount} scenarios ({$errorCount} errors)\n";
@@ -1044,6 +1112,83 @@ pub(crate) fn prepare_embedded_js_hydrator() -> anyhow::Result<PathBuf> {
     }
 
     Ok(hydrator_dir.join("index.js"))
+}
+
+fn prepare_standalone_ts_runner(dir: &Path) -> anyhow::Result<PathBuf> {
+    let vendored_js = dir.join("tests/_autotest/js/index.js");
+    let js_hydrator = if vendored_js.is_file() {
+        vendored_js
+    } else {
+        prepare_embedded_js_hydrator()?
+    };
+    let runner_dir = std::env::temp_dir().join(format!("autotest-ts-runner-{}", std::process::id()));
+    fs::create_dir_all(&runner_dir)?;
+    fs::write(
+        runner_dir.join("package.json"),
+        "{\"name\":\"autotest-ts-runner\",\"private\":true,\"type\":\"commonjs\"}\n",
+    )?;
+    let hydrator_str = serde_json::to_string(&js_hydrator.to_string_lossy().to_string())?;
+    let runner_script = format!(
+        r#"const fs = require('node:fs');
+const path = require('node:path');
+const {{ executeAutotestScenario, ModuleStubber }} = require({hydrator_str});
+
+const projectDir = process.cwd();
+ModuleStubber.install({{ projectRoot: projectDir, registerTs: true }});
+
+function collectFiles(dir) {{
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  const walk = (d) => {{
+    for (const ent of fs.readdirSync(d, {{ withFileTypes: true }})) {{
+      const p = path.join(d, ent.name);
+      if (ent.isDirectory()) walk(p);
+      else if (ent.isFile() && ent.name.endsWith('.autotest.json') && !ent.name.endsWith('.staging.json')) out.push(p);
+    }}
+  }};
+  walk(dir);
+  out.sort();
+  return out;
+}}
+
+(async () => {{
+  const scenarioDir = process.argv[2] || path.join(projectDir, 'tests/scenarios');
+  const verifyMode = process.argv.includes('--verify');
+  const record = !verifyMode && Boolean(process.env.AUTOTEST_RECORD || true);
+  let passed = 0, failed = 0, total = 0;
+  for (const file of collectFiles(scenarioDir)) {{
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const srcFile = ((doc.source && doc.source.file) || '').toLowerCase();
+    if (srcFile && !/\.(?:[mc]?[jt]sx?)$/.test(srcFile)) continue;
+    for (const target of doc.targets || []) {{
+      for (const sc of target.scenarios || []) {{
+        total++;
+        try {{
+          await executeAutotestScenario(file, {{ ...sc, $target_id: target.id }}, {{ record }});
+          passed++;
+        }} catch (err) {{
+          failed++;
+          console.error(`FAIL [${{target.id}} :: ${{sc.name}}]: ${{err && err.message ? err.message : err}}`);
+        }}
+      }}
+    }}
+  }}
+  const stubbed = ModuleStubber.getStubbedModules();
+  console.log(`Autotest TS runner: ${{passed}}/${{total}} passed, ${{failed}} failed (stubbed modules: ${{stubbed.length}})`);
+  if (stubbed.length > 0) {{
+    console.log(`Stubbed modules: ${{stubbed.join(', ')}}`);
+  }}
+  if (verifyMode && failed > 0) process.exitCode = 1;
+}})().catch((e) => {{
+  console.error(e);
+  process.exit(1);
+}});
+"#,
+        hydrator_str = hydrator_str
+    );
+    let run_path = runner_dir.join("run.js");
+    fs::write(&run_path, runner_script)?;
+    Ok(run_path)
 }
 
 pub(crate) fn resolve_js_hydrator_alias_path(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
@@ -1168,7 +1313,7 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
         let bridge_path = dir.join(&lang_cfg.bridge_file);
 
         // Ensure bridge file exists when a registered language driver provides one
-        if !bridge_path.exists() {
+        if !lang_cfg.bridge_file.is_empty() && !bridge_path.exists() {
             if let Some(bridge_code) = bridge_code_for(
                 dir,
                 lang_name,
@@ -1236,15 +1381,12 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
                             ],
                         )
                     } else {
+                        let runner_path = prepare_standalone_ts_runner(dir)?;
                         (
-                            "npx".to_string(),
+                            "node".to_string(),
                             vec![
-                                "--no-install".to_string(),
-                                "vitest".to_string(),
-                                "run".to_string(),
-                                "--config".to_string(),
-                                vitest_cfg_str,
-                                lang_cfg.bridge_file.clone(),
+                                runner_path.to_string_lossy().to_string(),
+                                scenario_dir.to_string_lossy().to_string(),
                             ],
                         )
                     }
@@ -1260,14 +1402,12 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
                             ],
                         )
                     } else {
+                        let runner_path = prepare_standalone_ts_runner(dir)?;
                         (
-                            "npx".to_string(),
+                            "node".to_string(),
                             vec![
-                                "--no-install".to_string(),
-                                "jest".to_string(),
-                                "--testMatch".to_string(),
-                                jest_match,
-                                lang_cfg.bridge_file.clone(),
+                                runner_path.to_string_lossy().to_string(),
+                                scenario_dir.to_string_lossy().to_string(),
                             ],
                         )
                     }

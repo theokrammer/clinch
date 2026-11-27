@@ -77,12 +77,17 @@ impl ExternalExtractorClient {
         let (prog, args) = Self::resolve_worker_command(spec, project_dir)
             .ok_or_else(|| anyhow::anyhow!("Unrecognized external extractor spec: {}", spec))?;
 
-        if !args.is_empty() && !Path::new(&args[0]).exists() {
+        if !args.is_empty()
+            && !args[0].starts_with('-')
+            && !Path::new(&args[0]).exists()
+            && !project_dir.join(&args[0]).exists()
+        {
             anyhow::bail!("External extractor script not found: {}", args[0]);
         }
 
         let mut child = Command::new(&prog)
             .args(&args)
+            .current_dir(project_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

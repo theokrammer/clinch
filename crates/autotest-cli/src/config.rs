@@ -3,15 +3,16 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AutotestConfig {
     pub project: ProjectConfig,
     pub solver: SolverSection,
-    #[serde(default)]
     pub languages: BTreeMap<String, LanguageConfig>,
     pub sandbox: SandboxSection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectConfig {
     pub scenario_dir: String,
     pub hydrator_install: String,
@@ -19,13 +20,35 @@ pub struct ProjectConfig {
     pub canonical_sort: bool,
 }
 
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        Self {
+            scenario_dir: "tests/scenarios".to_string(),
+            hydrator_install: "package_manager".to_string(),
+            deduplicate_fixtures: true,
+            canonical_sort: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SolverSection {
     pub max_depth: usize,
     pub max_loop_unroll: usize,
 }
 
+impl Default for SolverSection {
+    fn default() -> Self {
+        Self {
+            max_depth: 8,
+            max_loop_unroll: 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LanguageConfig {
     pub source_roots: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,26 +58,57 @@ pub struct LanguageConfig {
     pub fallback_extractor: Option<String>,
     pub test_framework: String,
     pub bridge_file: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub include_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub record_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_command: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_format: Option<String>,
 }
 
+impl Default for LanguageConfig {
+    fn default() -> Self {
+        Self {
+            source_roots: vec!["src".to_string()],
+            tsconfig: None,
+            extractor: String::new(),
+            fallback_extractor: None,
+            test_framework: String::new(),
+            bridge_file: String::new(),
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
+            extensions: Vec::new(),
+            record_command: None,
+            coverage_command: None,
+            coverage_format: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SandboxSection {
     pub mode: String,
     pub timeout_ms: u64,
     pub block_network: bool,
     pub allow_temp_fs_only: bool,
+}
+
+impl Default for SandboxSection {
+    fn default() -> Self {
+        Self {
+            mode: "os_native".to_string(),
+            timeout_ms: 10_000,
+            block_network: true,
+            allow_temp_fs_only: true,
+        }
+    }
 }
 
 impl Default for AutotestConfig {

@@ -49,7 +49,10 @@ pub struct ProjectIndex {
     pub const_union_refs: BTreeMap<String, (String, bool)>,
     pub discriminated_unions: BTreeMap<String, Vec<serde_json::Map<String, serde_json::Value>>>,
     pub class_extends: BTreeMap<String, String>,
+    pub class_constants: BTreeMap<String, Vec<String>>,
     pub method_param_constraints: BTreeMap<String, Vec<Vec<String>>>,
+    pub env_defaults: BTreeMap<String, String>,
+    pub constant_defaults: BTreeMap<String, serde_json::Value>,
 }
 
 impl ProjectIndex {
@@ -111,6 +114,16 @@ impl ProjectIndex {
                 continue;
             };
             let short = short_name_of(class_name).to_string();
+            if !target.required_constants.is_empty() {
+                for key in [class_name.to_string(), short.clone()] {
+                    let list = self.class_constants.entry(key).or_default();
+                    for c in &target.required_constants {
+                        if !list.contains(c) {
+                            list.push(c.clone());
+                        }
+                    }
+                }
+            }
             let entry = self.classes.entry(class_name.to_string()).or_insert_with(|| ClassIndexEntry {
                 name: class_name.to_string(),
                 short_name: short.clone(),
@@ -217,6 +230,127 @@ impl ProjectIndex {
         self.index_source_metadata_for_profile(project_dir, source_file, content, &profile);
     }
 
+    /// Harvest non-secret defaults from `example.env`/`.env.example` templates and `config/*.php`
+    /// (`define('NAME', ...)`), never reading live `.env` secrets.
+    pub fn index_bootstrap_files(&mut self, project_dir: &std::path::Path) {
+        let env_templates = [
+            "example.env",
+            ".env.example",
+            ".env.sample",
+            ".env.dist",
+            ".env.test",
+        ];
+        for rel in &env_templates {
+            let p = project_dir.join(rel);
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                if content.trim_start().starts_with("<?php") {
+                    self.harvest_php_defines(&content, Some(project_dir));
+                } else {
+                    self.harvest_dotenv_template(&content);
+                }
+            }
+        }
+
+        let mut php_cfg_files: Vec<std::path::PathBuf> = Vec::new();
+        for dir_rel in ["app/bootstrap", "bootstrap", "app/config", "config"] {
+            let cfg_dir = project_dir.join(dir_rel);
+            if let Ok(entries) = std::fs::read_dir(&cfg_dir) {
+                let mut paths: Vec<std::path::PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|x| x.path()))
+                    .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("php"))
+                    .collect();
+                paths.sort();
+                php_cfg_files.extend(paths);
+            }
+        }
+        for p in php_cfg_files.into_iter().take(20) {
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                self.harvest_php_defines(&content, Some(project_dir));
+            }
+        }
+    }
+
+    pub fn inherited_constants_for(&self, class_name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut visited = std::collections::BTreeSet::new();
+        let mut cur = Some(class_name.to_string());
+        for _ in 0..6 {
+            let Some(cls) = cur else {
+                break;
+            };
+            if cls.is_empty() || !visited.insert(cls.clone()) {
+                break;
+            }
+            let short = short_name_of(&cls).to_string();
+            for key in [&cls, &short] {
+                if let Some(list) = self.class_constants.get(key.as_str()) {
+                    for c in list {
+                        if !out.contains(c) {
+                            out.push(c.clone());
+                        }
+                    }
+                }
+            }
+            cur = self
+                .class_extends
+                .get(&cls)
+                .or_else(|| self.class_extends.get(&short))
+                .cloned();
+        }
+        out
+    }
+
+    fn harvest_dotenv_template(&mut self, content: &str) {
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line).trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+            let val = v.trim();
+            let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                &val[1..val.len() - 1]
+            } else {
+                val.split('#').next().unwrap_or(val).trim()
+            };
+            self.env_defaults
+                .entry(key.to_string())
+                .or_insert_with(|| unquoted.to_string());
+        }
+    }
+
+    fn harvest_php_defines(&mut self, content: &str, project_dir: Option<&std::path::Path>) {
+        let def_re = Regex::new(r#"(?i)\bdefine\s*\(\s*['"]([A-Z][A-Z0-9_]{1,64})['"]\s*,"#).unwrap();
+        for cap in def_re.captures_iter(content) {
+            let name = cap[1].to_string();
+            let expr_start = cap.get(0).unwrap().end();
+            if let Some(expr) = extract_until_closing_paren(&content[expr_start..]) {
+                if let Some(val) = parse_php_define_expr(
+                    expr.trim(),
+                    &self.constant_defaults,
+                    project_dir,
+                    &name,
+                    content,
+                ) {
+                    self.constant_defaults.entry(name).or_insert(val);
+                }
+            }
+        }
+    }
+
     pub fn index_source_metadata_for_profile(
         &mut self,
         project_dir: Option<&std::path::Path>,
@@ -283,7 +417,36 @@ impl ProjectIndex {
         for (k, v) in &meta.string_constants {
             self.string_constants.insert(k.clone(), v.clone());
         }
-        let _ = source_file;
+        for (child, parent) in &meta.class_extends {
+            self.class_extends.insert(child.clone(), parent.clone());
+        }
+        for (alias, vals) in &meta.literal_type_aliases {
+            if !vals.is_empty() {
+                self.literal_type_aliases.insert(alias.clone(), vals.clone());
+            }
+        }
+        for (tbl, keys) in &meta.lookup_table_keys {
+            if keys.is_empty() {
+                continue;
+            }
+            let global_entry = self.lookup_table_keys.entry(tbl.clone()).or_default();
+            for k in keys {
+                if !global_entry.contains(k) {
+                    global_entry.push(k.clone());
+                }
+            }
+            if !source_file.is_empty() {
+                let scoped_entry = self
+                    .scoped_lookup_table_keys
+                    .entry((source_file.to_string(), tbl.clone()))
+                    .or_default();
+                for k in keys {
+                    if !scoped_entry.contains(k) {
+                        scoped_entry.push(k.clone());
+                    }
+                }
+            }
+        }
     }
 
     fn record_method_constraints(&mut self, key: &str, params: &[Vec<String>]) {
@@ -1038,7 +1201,7 @@ impl ProjectIndex {
     }
 }
 
-fn split_class_method(target_id: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_class_method(target_id: &str) -> Option<(&str, &str)> {
     if let Some(idx) = target_id.rfind("::") {
         Some((&target_id[..idx], &target_id[idx + 2..]))
     } else if let Some(idx) = target_id.rfind('.') {
@@ -1955,6 +2118,8 @@ mod tests {
             writes_props: vec!["connected".to_string()],
             mock_call_hints: vec![],
             line_range: None,
+            required_env_vars: vec![],
+            required_constants: vec![],
             scenarios: vec![],
         });
         idx.index_document(&base_doc);
@@ -1974,6 +2139,15 @@ mod tests {
                 BTreeMap::from([("charge".to_string(), "Receipt".to_string())]),
             )]),
             string_constants: BTreeMap::from([("ROLE_KEY".to_string(), "roles".to_string())]),
+            class_extends: BTreeMap::from([("VipOrder".to_string(), "BaseOrder".to_string())]),
+            literal_type_aliases: BTreeMap::from([(
+                "Region".to_string(),
+                vec![serde_json::json!("eu"), serde_json::json!("us")],
+            )]),
+            lookup_table_keys: BTreeMap::from([(
+                "HANDLERS".to_string(),
+                vec!["json".to_string(), "xml".to_string()],
+            )]),
         };
         idx.ingest_external_metadata("app/service.py", &py_profile, &ext_meta);
         assert_eq!(idx.enum_cases.get("Status").map(|c| c.len()), Some(2));
@@ -1983,5 +2157,371 @@ mod tests {
             Some("Receipt")
         );
         assert_eq!(idx.string_constants.get("ROLE_KEY").map(|s| s.as_str()), Some("roles"));
+        assert_eq!(idx.class_extends.get("VipOrder").map(|s| s.as_str()), Some("BaseOrder"));
+        assert_eq!(
+            idx.resolve_literal_alias("Region"),
+            Some(&[serde_json::json!("eu"), serde_json::json!("us")][..])
+        );
+        assert_eq!(
+            idx.lookup_keys_for_file("app/service.py", "HANDLERS"),
+            Some(&["json".to_string(), "xml".to_string()][..])
+        );
     }
+
+    #[test]
+    fn test_index_bootstrap_files_harvests_dotenv_and_php_defines() {
+        let tmp = std::env::temp_dir().join(format!("autotest-boot-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("app/bootstrap")).unwrap();
+        std::fs::create_dir_all(tmp.join("app/config")).unwrap();
+        std::fs::write(
+            tmp.join(".env.example"),
+            "# comment\nINAF_ENV=local\nCOOK_HOST=\"https://api.example.com\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("example.env"),
+            "<?php\ndefine('CHATGPTKEY', 'xxx');\ndefine('ALLOWED_IPS', []);\ndefine('DB_SETTINGS', [\n  'host' => 'localhost',\n  'user' => 'dbuser',\n]);\ndefine('USER_DB_SETTINGS', DB_SETTINGS);\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("app/bootstrap/loader.php"),
+            "<?php\ndefine('APP_START', microtime(true));\ndefine('ROOT', dirname(__DIR__, 2) . DIRECTORY_SEPARATOR);\ndefine('APP', ROOT . 'app' . DIRECTORY_SEPARATOR);\ndefine('CONFIGPATH', APP . 'config' . DIRECTORY_SEPARATOR);\ndefine('VIEW_NAMESPACE', '\\app\\views\\\\');\ndefine('PAGEURL', (isset($_SERVER['HTTPS']) ? \"https\" : \"http\") . \"://$_SERVER[HTTP_HOST]\");\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("app/config/config.php"),
+            "<?php\n$aiModels = ['gpt4' => ['name' => 'GPT-4']];\ndefine('APP_NAME', 'Ai-Buddy');\ndefine('AIMODELS', $aiModels);\ndefine('DEFAULT_CHART_COLOR', '#0065ad');\ndefine('AUDIO_CONVERSION_FOLDER', CONFIGPATH . 'audio/');\n",
+        )
+        .unwrap();
+        // Live .env must never be read
+        std::fs::write(tmp.join(".env"), "LIVE_SECRET=should_not_appear\n").unwrap();
+
+        let mut idx = ProjectIndex::new();
+        idx.index_bootstrap_files(&tmp);
+        assert_eq!(idx.env_defaults.get("INAF_ENV").map(|s| s.as_str()), Some("local"));
+        assert_eq!(idx.env_defaults.get("COOK_HOST").map(|s| s.as_str()), Some("https://api.example.com"));
+        assert!(!idx.env_defaults.contains_key("LIVE_SECRET"));
+        assert_eq!(idx.constant_defaults.get("CHATGPTKEY"), Some(&serde_json::json!("xxx")));
+        assert_eq!(idx.constant_defaults.get("ALLOWED_IPS"), Some(&serde_json::json!([])));
+        assert_eq!(
+            idx.constant_defaults.get("DB_SETTINGS"),
+            Some(&serde_json::json!({"host": "localhost", "user": "dbuser"}))
+        );
+        assert_eq!(
+            idx.constant_defaults.get("USER_DB_SETTINGS"),
+            Some(&serde_json::json!({"host": "localhost", "user": "dbuser"}))
+        );
+        assert_eq!(idx.constant_defaults.get("APP_NAME"), Some(&serde_json::json!("Ai-Buddy")));
+        assert_eq!(idx.constant_defaults.get("APP_START"), Some(&serde_json::json!(1700000000.0)));
+        assert_eq!(idx.constant_defaults.get("PAGEURL"), Some(&serde_json::json!("http://localhost")));
+        let root_str = idx.constant_defaults.get("ROOT").and_then(|v| v.as_str()).unwrap();
+        assert!(root_str.ends_with('/'), "ROOT={}", root_str);
+        assert_eq!(
+            idx.constant_defaults.get("CONFIGPATH").and_then(|v| v.as_str()),
+            Some(format!("{}app/config/", root_str).as_str())
+        );
+        assert_eq!(
+            idx.constant_defaults.get("AUDIO_CONVERSION_FOLDER").and_then(|v| v.as_str()),
+            Some(format!("{}app/config/audio/", root_str).as_str())
+        );
+        assert_eq!(
+            idx.constant_defaults.get("AIMODELS"),
+            Some(&serde_json::json!({"gpt4": {"name": "GPT-4"}}))
+        );
+
+        idx.class_extends.insert("app\\models\\dwh\\Articles".to_string(), "app\\models\\dwh\\helpers\\BasicTable".to_string());
+        idx.class_constants.insert("app\\models\\dwh\\helpers\\BasicTable".to_string(), vec!["DWH_PROJECT_ID".to_string()]);
+        let inherited = idx.inherited_constants_for("app\\models\\dwh\\Articles");
+        assert!(inherited.contains(&"DWH_PROJECT_ID".to_string()), "{:?}", inherited);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+fn extract_until_closing_paren(s: &str) -> Option<&str> {
+    let mut depth_p = 1usize;
+    let mut depth_b = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    for (i, b) in s.bytes().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_sq || in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if in_sq && b == b'\'' {
+                in_sq = false;
+            } else if in_dq && b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'(' => depth_p += 1,
+            b')' => {
+                depth_p -= 1;
+                if depth_p == 0 && depth_b == 0 {
+                    return Some(&s[..i]);
+                }
+            }
+            b'[' => depth_b += 1,
+            b']' => depth_b = depth_b.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_delim(s: &str, delim: u8) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut dp = 0usize;
+    let mut db = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_sq || in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if in_sq && b == b'\'' {
+                in_sq = false;
+            } else if in_dq && b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'(' => dp += 1,
+            b')' => dp = dp.saturating_sub(1),
+            b'[' => db += 1,
+            b']' => db = db.saturating_sub(1),
+            _ if b == delim && dp == 0 && db == 0 => {
+                if delim == b'.'
+                    && i > 0
+                    && i + 1 < bytes.len()
+                    && bytes[i - 1].is_ascii_digit()
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    continue;
+                }
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn extract_bracketed_slice(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let open = *bytes.first()?;
+    let close = match open {
+        b'[' => b']',
+        b'(' => b')',
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_sq || in_dq {
+            if b == b'\\' {
+                esc = true;
+            } else if in_sq && b == b'\'' {
+                in_sq = false;
+            } else if in_dq && b == b'"' {
+                in_dq = false;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            in_sq = true;
+        } else if b == b'"' {
+            in_dq = true;
+        } else if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(&s[..=i]);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_php_var_define_value(
+    var_name: &str,
+    const_name: &str,
+    known: &BTreeMap<String, serde_json::Value>,
+    project_dir: Option<&std::path::Path>,
+    file_content: &str,
+) -> serde_json::Value {
+    if let Ok(re) = Regex::new(&format!(r"\${}\s*=\s*", regex::escape(var_name))) {
+        if let Some(m) = re.find(file_content) {
+            let rhs = file_content[m.end()..].trim_start();
+            if rhs.starts_with('[') || rhs.to_ascii_lowercase().starts_with("array(") {
+                let start = if rhs.starts_with('[') { 0 } else { rhs.find('(').unwrap_or(0) };
+                if let Some(slice) = extract_bracketed_slice(&rhs[start..]) {
+                    if let Some(v) = parse_php_define_expr(slice, known, project_dir, const_name, file_content) {
+                        return v;
+                    }
+                }
+            }
+        }
+    }
+    let up = const_name.to_ascii_uppercase();
+    if up.contains("MODELS")
+        || up.contains("SETTINGS")
+        || up.contains("CONFIG")
+        || up.contains("COLORS")
+        || up.contains("CATEGORIES")
+        || up.contains("RESSORTS")
+        || up.contains("LIST")
+        || up.ends_with("_IPS")
+        || up.contains("MAP")
+    {
+        serde_json::json!([])
+    } else {
+        serde_json::json!("autotest")
+    }
+}
+
+fn parse_php_define_expr(
+    raw: &str,
+    known: &BTreeMap<String, serde_json::Value>,
+    project_dir: Option<&std::path::Path>,
+    const_name: &str,
+    file_content: &str,
+) -> Option<serde_json::Value> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+        || (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+    {
+        let unesc = t[1..t.len() - 1].replace("\\\\", "\\");
+        return Some(serde_json::Value::String(unesc));
+    }
+    if t.eq_ignore_ascii_case("true") {
+        return Some(serde_json::Value::Bool(true));
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return Some(serde_json::Value::Bool(false));
+    }
+    if t.eq_ignore_ascii_case("null") {
+        return Some(serde_json::Value::Null);
+    }
+    if t == "DIRECTORY_SEPARATOR" {
+        return Some(serde_json::Value::String("/".to_string()));
+    }
+    if t.starts_with("microtime") {
+        return Some(serde_json::json!(1700000000.0));
+    }
+    if t == "__DIR__"
+        || (t.starts_with("dirname(__DIR__")
+            && t.ends_with(')')
+            && split_top_level_delim(t, b'.').len() == 1)
+    {
+        let base = project_dir
+            .map(|p| p.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_string())
+            .unwrap_or_else(|| "/tmp/autotest".to_string());
+        return Some(serde_json::Value::String(base));
+    }
+    if t.contains("$_SERVER") && t.contains("http") {
+        return Some(serde_json::Value::String("http://localhost".to_string()));
+    }
+    if let Ok(i) = t.parse::<i64>() {
+        return Some(serde_json::json!(i));
+    }
+    if let Ok(f) = t.parse::<f64>() {
+        if f.is_finite() {
+            return Some(serde_json::json!(f));
+        }
+    }
+    if let Some(v) = known.get(t) {
+        return Some(v.clone());
+    }
+    let concat_parts = split_top_level_delim(t, b'.');
+    if concat_parts.len() > 1 {
+        let mut buf = String::new();
+        for part in concat_parts {
+            match parse_php_define_expr(part, known, project_dir, const_name, file_content) {
+                Some(serde_json::Value::String(s)) => buf.push_str(&s),
+                Some(serde_json::Value::Number(n)) => buf.push_str(&n.to_string()),
+                _ if part.contains("$_SERVER") => buf.push_str("localhost"),
+                _ => return None,
+            }
+        }
+        return Some(serde_json::Value::String(buf));
+    }
+    if t.starts_with('$') && t[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Some(resolve_php_var_define_value(
+            &t[1..],
+            const_name,
+            known,
+            project_dir,
+            file_content,
+        ));
+    }
+    let inner = if t.starts_with('[') && t.ends_with(']') {
+        Some(&t[1..t.len() - 1])
+    } else if t.len() >= 7 && t[..5].eq_ignore_ascii_case("array") && t.ends_with(')') {
+        t.find('(').map(|p| &t[p + 1..t.len() - 1])
+    } else {
+        None
+    };
+    if let Some(arr_body) = inner {
+        let trimmed = arr_body.trim();
+        if trimmed.is_empty() {
+            return Some(serde_json::json!([]));
+        }
+        let items = split_top_level_delim(trimmed, b',');
+        if items.iter().any(|it| it.contains("=>")) {
+            let mut map = serde_json::Map::new();
+            for it in items {
+                if let Some((k_raw, v_raw)) = it.split_once("=>") {
+                    let k = k_raw.trim().trim_matches(|c| c == '\'' || c == '"');
+                    if !k.is_empty() {
+                        let v = parse_php_define_expr(v_raw, known, project_dir, const_name, file_content)
+                            .unwrap_or_else(|| serde_json::json!("autotest"));
+                        map.insert(k.to_string(), v);
+                    }
+                }
+            }
+            return Some(serde_json::Value::Object(map));
+        } else {
+            let vec: Vec<serde_json::Value> = items
+                .into_iter()
+                .filter_map(|it| parse_php_define_expr(it, known, project_dir, const_name, file_content))
+                .collect();
+            return Some(serde_json::Value::Array(vec));
+        }
+    }
+    None
 }

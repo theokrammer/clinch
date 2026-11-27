@@ -1,7 +1,7 @@
 use std::fs;
 use autotest_cli::{
-    handle_approve, handle_generate, handle_init, handle_sync_tests, handle_verify,
-    AutotestConfig,
+    handle_approve, handle_generate, handle_generate_with_options, handle_init, handle_sync_tests,
+    handle_verify, AutotestConfig, GenerateOptions,
 };
 use autotest_core::ScenarioDocument;
 use autotest_sandbox::{StagingEntry, StagingManager};
@@ -672,5 +672,243 @@ echo "OK:{$tc->assertions}\n";
         "php vendored check failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&php_out.stdout),
         String::from_utf8_lossy(&php_out.stderr)
+    );
+}
+
+#[test]
+fn test_custom_language_external_rpc_record_and_coverage_guided_e2e() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("tests/scenarios")).unwrap();
+
+    fs::write(
+        dir.join("src/types.py"),
+        "class Tier:\n    GOLD = 'gold'\n    SILVER = 'silver'\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/service.py"),
+        "\
+def evaluate_order(tier: Tier, amount: int, region: str, tag: str | None) -> str:
+    if amount > 100 and region == 'eu':
+        return 'vip_eu'
+    elif tag is None:
+        return 'no_tag'
+    return tier
+",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("mock_extractor.js"),
+        r#"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'ping') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { status: 'pong' } }) + '\n');
+    return;
+  }
+  if (req.method === 'extract_file') {
+    const filePath = (req.params && req.params.file_path) || '';
+    if (filePath.endsWith('types.py')) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: req.id,
+        result: {
+          file: filePath,
+          impl_hash: 'sha256:types',
+          public_contract_hash: 'contract_sha256:types',
+          dependencies: {},
+          targets: [],
+          diagnostics: [],
+          indexed_metadata: {
+            enums: { Tier: ['gold', 'silver'] },
+            interface_methods: { PaymentPort: { charge: 'Receipt' } },
+            string_constants: { REGION_EU: 'eu' },
+            class_extends: { VipOrder: 'BaseOrder' },
+            literal_type_aliases: { Mode: ['fast', 'safe'] },
+            lookup_table_keys: { ROUTES: ['v1', 'v2'] }
+          }
+        }
+      }) + '\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: req.id,
+      result: {
+        file: filePath,
+        impl_hash: 'sha256:service',
+        public_contract_hash: 'contract_sha256:service',
+        dependencies: {},
+        targets: [{
+          id: 'evaluate_order',
+          kind: 'function',
+          line_range: [1, 6],
+          signature: {
+            constructor_args: [],
+            parameters: [
+              { name: 'tier', type: 'Tier', constraints: [] },
+              { name: 'amount', type: 'int', constraints: [] },
+              { name: 'region', type: 'str', constraints: [] },
+              { name: 'tag', type: 'str | None', constraints: [] }
+            ],
+            return_type: 'str'
+          },
+          detected_side_effects: [],
+          scenarios: []
+        }],
+        diagnostics: []
+      }
+    }) + '\n');
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("mock_recorder.js"),
+        r#"
+const fs = require('fs');
+const path = require('path');
+const scenarioDir = process.argv[2];
+for (const name of fs.readdirSync(scenarioDir)) {
+  if (!name.endsWith('.autotest.json') || name.includes('.staging.')) continue;
+  const p = path.join(scenarioDir, name);
+  const doc = JSON.parse(fs.readFileSync(p, 'utf8'));
+  const staging = [];
+  for (const t of doc.targets || []) {
+    for (const s of t.scenarios || []) {
+      staging.push({
+        target: t.id,
+        scenario: s.name,
+        recorded_at: '2026-11-25T00:00:00Z',
+        mode: 'recorded',
+        expected: { outcome: 'return', value: s.inputs && s.inputs.amount > 100 ? 'vip_eu' : 'recorded_ok' }
+      });
+    }
+  }
+  const stPath = p.replace('.autotest.json', '.autotest.staging.json');
+  fs.writeFileSync(stPath, JSON.stringify(staging, null, 2));
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("mock_coverage.js"),
+        r#"
+const fs = require('fs');
+const path = require('path');
+const outPath = process.argv[2];
+const scenarioDir = process.argv[3];
+const servicePath = path.join(scenarioDir, 'service.autotest.json');
+const doc = JSON.parse(fs.readFileSync(servicePath, 'utf8'));
+const hasCov = (doc.targets || []).some(t => (t.scenarios || []).some(s => (s.tags || []).includes('coverage_guided')));
+const lcov = hasCov
+  ? ['SF:src/service.py', 'DA:2,1', 'DA:3,1', 'end_of_record'].join('\n')
+  : ['SF:src/service.py', 'BRDA:2,0,0,0', 'BRDA:2,0,1,1', 'DA:3,0', 'end_of_record'].join('\n');
+fs.writeFileSync(outPath, lcov);
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("autotest.toml"),
+        r#"
+[project]
+scenario_dir = "tests/scenarios"
+
+[languages.python]
+source_roots = ["src"]
+extensions = ["py"]
+extractor = "external:node mock_extractor.js"
+record_command = "node mock_recorder.js {scenarios}"
+coverage_command = "node mock_coverage.js {out} {scenarios}"
+coverage_format = "lcov"
+"#,
+    )
+    .unwrap();
+
+    handle_generate_with_options(
+        dir,
+        GenerateOptions {
+            force_all: true,
+            record: true,
+            non_interactive: true,
+            include: vec!["src/service.py".to_string()],
+            coverage_guided: true,
+            max_iterations: 2,
+            ..Default::default()
+        },
+    )
+    .expect("custom language generate + record + coverage_guided should succeed");
+
+    assert!(
+        !dir.join("tests/scenarios/types.autotest.json").exists(),
+        "out-of-scope types.py must not emit its own scenario file"
+    );
+    let service_scenario = dir.join("tests/scenarios/service.autotest.json");
+    assert!(service_scenario.is_file(), "service.autotest.json should be generated");
+
+    let doc: ScenarioDocument = serde_json::from_str(&fs::read_to_string(&service_scenario).unwrap()).unwrap();
+    let scs = &doc.targets[0].scenarios;
+    assert!(
+        scs.iter().any(|s| s.inputs.get("tier") == Some(&serde_json::json!("gold"))
+            || s.inputs.get("tier") == Some(&serde_json::json!("silver"))),
+        "enum scenarios from out-of-scope types.py indexed_metadata must be synthesized: {:?}",
+        scs
+    );
+    assert!(
+        scs.iter().any(|s| s.tags.contains(&"coverage_guided".to_string())
+            && s.inputs.get("amount") == Some(&serde_json::json!(101))
+            && s.inputs.get("region") == Some(&serde_json::json!("eu"))),
+        "coverage-guided synthesis should solve Python `and` condition from LCOV: {:?}",
+        scs
+    );
+    assert!(
+        scs.iter().all(|s| s.mode == autotest_core::ScenarioMode::Recorded),
+        "all scenarios should be recorded & approved"
+    );
+
+    handle_verify(dir).expect("verify should succeed cleanly");
+}
+
+#[test]
+fn test_custom_language_rpc_spawn_failure_fails_fast() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/app.py"), "def hi():\n    return 1\n").unwrap();
+    fs::write(
+        dir.join("autotest.toml"),
+        r#"
+[languages.python]
+source_roots = ["src"]
+extensions = ["py"]
+extractor = "rpc:nonexistent-autotest-worker-bin"
+"#,
+    )
+    .unwrap();
+
+    let err = handle_generate_with_options(
+        dir,
+        GenerateOptions {
+            force_all: true,
+            non_interactive: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("failed to start"),
+        "expected fail-fast error message on unreachable external extractor, got: {msg}"
     );
 }

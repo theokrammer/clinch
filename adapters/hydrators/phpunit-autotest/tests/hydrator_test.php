@@ -361,16 +361,23 @@ namespace Tests\Autotest {
             'clock_iso' => '2024-01-15T12:00:00+00:00',
             'rng_seed' => 42,
             'fs_files' => ['/etc/app.conf' => 'ok'],
+            'env_vars' => ['AUTOTEST_TEST_VAR' => 'seeded'],
+            'constants' => ['AUTOTEST_TEST_CONST' => ['host' => 'db']],
         ]);
         try {
             $frozenDt = $mockBinder->createMockForService(\DateTimeInterface::class, [], $dummyTestCase);
             assert($frozenDt->format('Y-m-d') === '2024-01-15');
             assert($_ENV['AUTOTEST_CLOCK_ISO'] === '2024-01-15T12:00:00+00:00');
+            assert($_ENV['AUTOTEST_TEST_VAR'] === 'seeded');
+            assert(getenv('AUTOTEST_TEST_VAR') === 'seeded');
+            assert(defined('AUTOTEST_TEST_CONST') && constant('AUTOTEST_TEST_CONST')['host'] === 'db');
             assert(SeamController::$fsFiles['/etc/app.conf'] === 'ok');
         } finally {
             SeamController::restore();
         }
         assert(!isset($_ENV['AUTOTEST_CLOCK_ISO']));
+        assert(!isset($_ENV['AUTOTEST_TEST_VAR']));
+        assert(getenv('AUTOTEST_TEST_VAR') === false);
 
         $evRec = $recorder->recordOutcome('ok', null, false, [['name' => 'OrderPlaced']]);
         assert($evRec['expected_events'] === [['name' => 'OrderPlaced']]);
@@ -752,6 +759,46 @@ namespace Tests\Autotest {
             @unlink($tempPhpdocFile);
         }
         echo "  PHPDoc array ctor fallback & internal-final guard tests passed\n";
+
+        $tempStubFile = sys_get_temp_dir() . '/autotest_missing_dep_' . uniqid() . '.php';
+        $tempStubJson = sys_get_temp_dir() . '/autotest_missing_dep_' . uniqid() . '.json';
+        try {
+            file_put_contents($tempStubFile, "<?php\nnamespace AutotestMissingDepDemo;\nclass Consumer {\n    public function run(string \$x): string {\n        \$helper = new \\Missing\\Vendor\\MissingHelper(\$x);\n        \$helper->ping();\n        return 'ok:' . \$x;\n    }\n}\n");
+            require_once $tempStubFile;
+            file_put_contents($tempStubJson, json_encode([
+                'version' => '1.0',
+                'language' => 'php',
+                'source' => ['file' => $tempStubFile, 'language' => 'php'],
+                'targets' => [[
+                    'id' => 'AutotestMissingDepDemo\\Consumer::run',
+                    'type' => 'method',
+                    'signature' => [
+                        'constructor_args' => [],
+                        'params' => [['name' => 'x', 'type' => 'string']],
+                        'return_type' => 'string',
+                    ],
+                    'scenarios' => [[
+                        'name' => 'missing_dep_default',
+                        'inputs' => ['hello'],
+                        'mocks' => [],
+                        'expected' => ['outcome' => 'return', 'value' => 'ok:hello'],
+                    ]],
+                ]],
+            ]));
+            $beforeLoaders = count(spl_autoload_functions() ?: []);
+            $hydrator->executeScenario($tempStubJson, ['name' => 'missing_dep_default'], $testCase);
+            $afterLoaders = count(spl_autoload_functions() ?: []);
+            if ($afterLoaders !== $beforeLoaders) {
+                throw new \RuntimeException("Fallback autoloader leaked: before={$beforeLoaders}, after={$afterLoaders}");
+            }
+            if (class_exists('\\Missing\\Vendor\\NotLoadedAfter')) {
+                throw new \RuntimeException('Fallback autoloader still active after executeScenario');
+            }
+        } finally {
+            @unlink($tempStubFile);
+            @unlink($tempStubJson);
+        }
+        echo "  PHP missing-class fallback autoloader test passed\n";
     } catch (\Throwable $e) {
         $errors[] = "AutotestHydrator end-to-end failed: " . $e->getMessage();
         echo "  AutotestHydrator end-to-end FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";

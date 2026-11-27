@@ -132,7 +132,7 @@ class Worker {
         }
       }
       const arrowMatch = !currentClass && !fnHeadMatch && line.match(
-        /^(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*(?::\s*([^=>\{]+))?\s*=>(\s*\{)?/
+        /^(?:export\s+)?(?:const|let|var)\s+(\w+)(?:\s*:\s*[^=;\n]+(?:=>[^=;\n]+)*)?\s*=\s*(?:async\s+)?(?:\(([^)]*)\)|(\w+))\s*(?::\s*([^=>\{]+))?\s*=>(\s*\{)?/
       );
 
       if (fnDeclData || arrowMatch) {

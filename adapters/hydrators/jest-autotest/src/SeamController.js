@@ -38,6 +38,15 @@ class SeamController {
     let fetchPatched = false;
     let fsPatched = false;
     let nodeFsPatched = false;
+    const savedEnv = [];
+
+    if (seams.env_vars && typeof seams.env_vars === 'object') {
+      for (const [k, v] of Object.entries(seams.env_vars)) {
+        if (!k) continue;
+        savedEnv.push([k, Object.prototype.hasOwnProperty.call(process.env, k), process.env[k]]);
+        process.env[k] = v === undefined || v === null ? '' : String(v);
+      }
+    }
 
     if (typeof seams.clock_iso === 'string' && seams.clock_iso.length > 0) {
       const fixedMs = OriginalDate.parse(seams.clock_iso);
@@ -242,6 +251,14 @@ class SeamController {
           globalThis.__AUTOTEST_FS__ = origAutotestFs;
         } else {
           delete globalThis.__AUTOTEST_FS__;
+        }
+      }
+      for (let i = savedEnv.length - 1; i >= 0; i--) {
+        const [k, had, val] = savedEnv[i];
+        if (had) {
+          process.env[k] = val;
+        } else {
+          delete process.env[k];
         }
       }
     };

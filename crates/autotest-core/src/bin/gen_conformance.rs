@@ -68,6 +68,8 @@ fn create_doc(
             writes_props: vec![],
             mock_call_hints: vec![],
             line_range: None,
+            required_env_vars: vec![],
+            required_constants: vec![],
             scenarios,
         }],
     }
@@ -1552,6 +1554,8 @@ pub fn build_all_32_conformance_docs() -> Vec<(&'static str, ScenarioDocument)> 
                             rng_seed: Some(42),
                             http_responses,
                             fs_files,
+                            env_vars: BTreeMap::new(),
+                            constants: BTreeMap::new(),
                         },
                         inputs: json!({ "prefix": "snap" }),
                         expected: ExpectedOutcome {

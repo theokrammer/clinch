@@ -48,6 +48,8 @@ pub struct PhpMethodMetadata {
     pub writes_props: Vec<String>,
     pub mock_call_hints: Vec<MockCallHint>,
     pub line_range: Option<[usize; 2]>,
+    pub required_env_vars: Vec<String>,
+    pub required_constants: Vec<String>,
 }
 
 pub struct PhpExtractor;
@@ -113,6 +115,8 @@ impl PhpExtractor {
                     writes_props: method.writes_props.clone(),
                     mock_call_hints: method.mock_call_hints.clone(),
                     line_range: method.line_range,
+                    required_env_vars: method.required_env_vars.clone(),
+                    required_constants: method.required_constants.clone(),
                     scenarios: Vec::new(),
                 };
 
@@ -161,6 +165,8 @@ impl PhpExtractor {
                 writes_props: Vec::new(),
                 mock_call_hints: method.mock_call_hints.clone(),
                 line_range: method.line_range,
+                required_env_vars: method.required_env_vars.clone(),
+                required_constants: method.required_constants.clone(),
                 scenarios: Vec::new(),
             });
         }
@@ -905,6 +911,238 @@ impl PhpExtractor {
         (start + body.len() + 1).min(content.len())
     }
 
+    /// True when `body` calls standalone `func_name(...)` (not `curl_exec(` or `$pdo->exec(`).
+    fn has_standalone_php_call(body: &str, func_name: &str) -> bool {
+        let pat = format!("{}(", func_name);
+        let bytes = body.as_bytes();
+        let mut off = 0usize;
+        while let Some(rel) = body[off..].find(&pat) {
+            let pos = off + rel;
+            let ok = if pos == 0 {
+                true
+            } else {
+                let prev = bytes[pos - 1];
+                !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'>'
+            };
+            if ok {
+                return true;
+            }
+            off = pos + pat.len();
+        }
+        false
+    }
+
+    fn body_has_clock_read(body: &str) -> bool {
+        if body.contains("new \\DateTimeImmutable()")
+            || body.contains("new DateTimeImmutable()")
+            || body.contains("new \\DateTime()")
+            || body.contains("new DateTime()")
+            || body.contains("time()")
+            || body.contains("microtime(")
+            || body.contains("gettimeofday(")
+        {
+            return true;
+        }
+        let one_arg_date = Regex::new(
+            r#"(?:^|[^A-Za-z0-9_>])(?:date|gmdate)\s*\(\s*(?:'[^']*'|"[^"]*")\s*\)"#,
+        )
+        .unwrap();
+        one_arg_date.is_match(body)
+    }
+
+    fn strip_php_comments(src: &str, also_strip_strings: bool) -> String {
+        let mut out = String::with_capacity(src.len());
+        let b = src.as_bytes();
+        let n = b.len();
+        let mut i = 0usize;
+        while i < n {
+            if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i] == b'#' {
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(n);
+                out.push(' ');
+                continue;
+            }
+            if b[i] == b'\'' || b[i] == b'"' {
+                let q = b[i];
+                if !also_strip_strings {
+                    out.push(q as char);
+                } else {
+                    out.push(' ');
+                }
+                i += 1;
+                while i < n {
+                    let ch = b[i];
+                    if !also_strip_strings {
+                        out.push(ch as char);
+                    }
+                    if ch == b'\\' && i + 1 < n {
+                        i += 1;
+                        if !also_strip_strings {
+                            out.push(b[i] as char);
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    i += 1;
+                    if ch == q {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(b[i] as char);
+            i += 1;
+        }
+        out
+    }
+
+    fn is_php_builtin_const(name: &str) -> bool {
+        const EXACT: &[&str] = &[
+            "TRUE", "FALSE", "NULL", "INF", "NAN", "PHP_EOL", "PHP_VERSION", "PHP_BINARY",
+            "PHP_SAPI", "PHP_INT_MAX", "PHP_INT_MIN", "PHP_FLOAT_MAX", "DIRECTORY_SEPARATOR",
+            "PATH_SEPARATOR", "LOCK_EX", "FILE_APPEND", "FILE_IGNORE_NEW_LINES",
+            "FILE_SKIP_EMPTY_LINES", "GLOB_BRACE", "GLOB_ONLYDIR", "SORT_REGULAR",
+            "SORT_NUMERIC", "SORT_STRING", "SORT_ASC", "SORT_DESC", "CASE_LOWER",
+            "CASE_UPPER", "ENT_QUOTES", "ENT_HTML5", "ENT_SUBSTITUTE", "DATE_ATOM",
+            "DATE_RFC3339", "STR_PAD_LEFT", "STR_PAD_RIGHT", "STR_PAD_BOTH",
+            "ARRAY_FILTER_USE_BOTH", "ARRAY_FILTER_USE_KEY", "E_ALL", "E_ERROR",
+            "E_WARNING", "E_NOTICE", "M_PI", "M_E", "STDERR", "STDOUT", "STDIN",
+            "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS",
+            "UTF", "UTF8", "ASCII", "ISO", "SQL", "PDO", "DOM", "XML", "HTML", "JSON", "CSV",
+            "HTTP", "HTTPS", "URL", "URI", "UUID", "API", "JWT", "MCP", "RSS", "LLM", "PDF",
+        ];
+        if EXACT.contains(&name) {
+            return true;
+        }
+        const PREFIXES: &[&str] = &[
+            "CURLOPT_", "CURLINFO_", "CURLE_", "CURL_", "PREG_", "PDO_", "MYSQLI_",
+            "FILTER_", "PHP_", "MB_", "OPENSSL_", "IMAGETYPE_", "IMG_", "JSON_",
+            "STREAM_", "SOCKET_", "LOG_", "LC_", "DNS_", "UPLOAD_ERR_", "HTML_", "LIBXML_",
+        ];
+        PREFIXES.iter().any(|p| name.starts_with(p))
+    }
+
+    fn collect_bare_php_constants(scope: &str, out: &mut Vec<String>) {
+        if scope.trim().is_empty() {
+            return;
+        }
+        let bare_re = Regex::new(r"\b([A-Z][A-Z0-9_]{2,64})\b").unwrap();
+        let code_only = Self::strip_php_comments(scope, true);
+        for m in bare_re.find_iter(&code_only) {
+            let name = m.as_str();
+            if Self::is_php_builtin_const(name) {
+                continue;
+            }
+            let prefix = &code_only[..m.start()];
+            if prefix.ends_with("::") || prefix.ends_with("->") || prefix.ends_with('$') {
+                continue;
+            }
+            let prev_word = prefix.trim_end();
+            if prev_word.ends_with("const")
+                || prev_word.ends_with("class")
+                || prev_word.ends_with("interface")
+                || prev_word.ends_with("trait")
+                || prev_word.ends_with("enum")
+                || prev_word.ends_with("function")
+                || prev_word.ends_with("case")
+                || prev_word.ends_with("new")
+                || prev_word.ends_with("extends")
+                || prev_word.ends_with("implements")
+            {
+                continue;
+            }
+            let after = code_only[m.end()..].trim_start();
+            if after.starts_with("::") {
+                continue;
+            }
+            let s = name.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+
+    fn extract_php_class_property_constants(class_body: &str) -> Vec<String> {
+        let mut consts = Vec::new();
+        let prop_re = Regex::new(
+            r"(?ms)\b(?:(?:public|protected|private)\b(?:\s+(?:static|readonly)\b)*|(?:(?:static|readonly)\s+)+(?:public|protected|private)\b|\bvar\b)\s*(?:[?A-Za-z0-9_\\|&]+\s+)?\$[A-Za-z_][A-Za-z0-9_]*\s*=([^;]+);"
+        ).unwrap();
+        for cap in prop_re.captures_iter(class_body) {
+            Self::collect_bare_php_constants(&cap[1], &mut consts);
+        }
+        consts
+    }
+
+    fn extract_php_env_and_constants(body: &str, ctor_body: &str) -> (Vec<String>, Vec<String>) {
+        let mut envs: Vec<String> = Vec::new();
+        let mut consts: Vec<String> = Vec::new();
+        let push_u = |v: &mut Vec<String>, s: String| {
+            if !s.is_empty() && !v.contains(&s) {
+                v.push(s);
+            }
+        };
+
+        let env_re = Regex::new(
+            r#"(?:getenv\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\)|\$_ENV\s*\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\])"#
+        ).unwrap();
+        let env_cmp_re = Regex::new(
+            r#"(?:getenv\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\)|\$_ENV\s*\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\])\s*(?:===?|!==?)\s*['"]([^'"\n]{1,64})['"]"#
+        ).unwrap();
+        let def_re = Regex::new(r#"\bdefined\s*\(\s*['"]([A-Z][A-Z0-9_]{1,64})['"]\s*\)"#).unwrap();
+        let cmp_r_re = Regex::new(r#"\b([A-Z][A-Z0-9_]{2,64})\b\s*(?:===?|!==?)\s*['"]([^'"\n]{1,64})['"]"#).unwrap();
+        let cmp_l_re = Regex::new(r#"['"]([^'"\n]{1,64})['"]\s*(?:===?|!==?)\s*\b([A-Z][A-Z0-9_]{2,64})\b"#).unwrap();
+
+        for scope in [ctor_body, body] {
+            if scope.trim().is_empty() {
+                continue;
+            }
+            let no_comments = Self::strip_php_comments(scope, false);
+            for cap in env_re.captures_iter(&no_comments) {
+                let k = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+                push_u(&mut envs, k.to_string());
+            }
+            for cap in env_cmp_re.captures_iter(&no_comments) {
+                let k = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
+                push_u(&mut envs, format!("{}={}", k, &cap[3]));
+            }
+            for cap in def_re.captures_iter(&no_comments) {
+                let name = &cap[1];
+                if !Self::is_php_builtin_const(name) {
+                    push_u(&mut consts, name.to_string());
+                }
+            }
+            for cap in cmp_r_re.captures_iter(&no_comments) {
+                let name = &cap[1];
+                if !Self::is_php_builtin_const(name) {
+                    push_u(&mut consts, format!("{}={}", name, &cap[2]));
+                }
+            }
+            for cap in cmp_l_re.captures_iter(&no_comments) {
+                let name = &cap[2];
+                if !Self::is_php_builtin_const(name) {
+                    push_u(&mut consts, format!("{}={}", name, &cap[1]));
+                }
+            }
+            Self::collect_bare_php_constants(scope, &mut consts);
+        }
+        (envs, consts)
+    }
+
     fn extract_structural_string_samples(scope: &str, escaped_param: &str) -> Vec<String> {
         let mut explode_delims: Vec<String> = Vec::new();
         let mut contains_tokens: Vec<String> = Vec::new();
@@ -1317,14 +1555,7 @@ impl PhpExtractor {
             };
 
             let mut side_effects = Vec::new();
-            if body.contains("new \\DateTimeImmutable()")
-                || body.contains("new DateTimeImmutable()")
-                || body.contains("new \\DateTime()")
-                || body.contains("new DateTime()")
-                || body.contains("time()")
-                || body.contains("microtime(")
-                || body.contains("gettimeofday(")
-            {
+            if Self::body_has_clock_read(body) {
                 side_effects.push(DetectedSideEffect {
                     effect_type: "clock_read".to_string(),
                     target: "clock.now".to_string(),
@@ -1350,7 +1581,11 @@ impl PhpExtractor {
                     mockable: true,
                 });
             }
-            if body.contains("$_ENV") || body.contains("$_SERVER") || body.contains("exec(") || body.contains("system(") {
+            if body.contains("$_ENV")
+                || body.contains("$_SERVER")
+                || Self::has_standalone_php_call(body, "exec")
+                || Self::has_standalone_php_call(body, "system")
+            {
                 side_effects.push(DetectedSideEffect {
                     effect_type: "unmockable_side_effect".to_string(),
                     target: "global.state".to_string(),
@@ -1371,6 +1606,7 @@ impl PhpExtractor {
                 "",
             );
 
+            let (required_env_vars, required_constants) = Self::extract_php_env_and_constants(body, "");
             let id = if namespace.is_empty() { name.clone() } else { format!("{}\\{}", namespace, name) };
             out.push((
                 id,
@@ -1395,6 +1631,8 @@ impl PhpExtractor {
                         Self::line_at(content, whole.start()),
                         Self::line_at(content, Self::subslice_end(content, body).max(whole.end())),
                     ]),
+                    required_env_vars,
+                    required_constants,
                 },
             ));
         }
@@ -1454,13 +1692,16 @@ impl PhpExtractor {
         for (class_name, is_abstract, implements) in class_headers {
             let class_content = Self::extract_class_body(content, &class_name).unwrap_or(content);
             let regex_consts = Self::harvest_php_regex_consts(class_content);
+            let class_prop_consts = Self::extract_php_class_property_constants(class_content);
             let class_off = (class_content.as_ptr() as usize).saturating_sub(content.as_ptr() as usize);
 
             let mut constructor_params = Vec::new();
             let mut private_constructor = false;
+            let mut ctor_body_str = "";
             let mut static_factories = Vec::new();
             let public_properties = Vec::new();
             let mut methods = Vec::new();
+            let mut method_bodies: Vec<(String, String, bool)> = Vec::new();
 
             // Constructor Property Promotion and Standard Constructor (public, protected, or private, with balanced parens)
             let ctor_regex = Regex::new(r"(?m)(public|protected|private)?\s*function\s+__construct\s*\(").unwrap();
@@ -1474,6 +1715,7 @@ impl PhpExtractor {
                         .find('{')
                         .and_then(|rel_b| Self::extract_braced_slice(class_content, after_close + rel_b))
                         .unwrap_or("");
+                    ctor_body_str = ctor_body;
                     constructor_params = Self::parse_method_params(
                         params_str,
                         ctor_doc,
@@ -1586,14 +1828,7 @@ impl PhpExtractor {
                 }
 
                 // Clock reads
-                if method_body.contains("new \\DateTimeImmutable()")
-                    || method_body.contains("new DateTimeImmutable()")
-                    || method_body.contains("new \\DateTime()")
-                    || method_body.contains("new DateTime()")
-                    || method_body.contains("time()")
-                    || method_body.contains("microtime(")
-                    || method_body.contains("gettimeofday(")
-                {
+                if Self::body_has_clock_read(method_body) {
                     side_effects.push(DetectedSideEffect {
                         effect_type: "clock_read".to_string(),
                         target: "clock.now".to_string(),
@@ -1625,7 +1860,11 @@ impl PhpExtractor {
                 }
 
                 // Unmockable side effects & HTTP / FS seams
-                if method_body.contains("$_ENV") || method_body.contains("$_SERVER") || method_body.contains("exec(") || method_body.contains("system(") {
+                if method_body.contains("$_ENV")
+                    || method_body.contains("$_SERVER")
+                    || Self::has_standalone_php_call(method_body, "exec")
+                    || Self::has_standalone_php_call(method_body, "system")
+                {
                     side_effects.push(DetectedSideEffect {
                         effect_type: "unmockable_side_effect".to_string(),
                         target: "global.state".to_string(),
@@ -1642,6 +1881,19 @@ impl PhpExtractor {
                 let (reads_props, writes_props) = Self::extract_php_prop_accesses(method_body, &constructor_params);
                 let mock_call_hints = Self::extract_php_mock_call_hints(method_body, &constructor_params);
 
+                let (required_env_vars, mut required_constants) = Self::extract_php_env_and_constants(method_body, ctor_body_str);
+                for pc in &class_prop_consts {
+                    if !required_constants.contains(pc) {
+                        required_constants.push(pc.clone());
+                    }
+                }
+                if (method_body.contains("$this->view(") || ctor_body_str.contains("$this->view("))
+                    && !required_constants.iter().any(|c| c == "VIEW_NAMESPACE")
+                {
+                    required_constants.push("VIEW_NAMESPACE".to_string());
+                }
+
+                method_bodies.push((method_name.clone(), method_body.to_string(), visibility == "public"));
                 methods.push(PhpMethodMetadata {
                     name: method_name,
                     is_static,
@@ -1670,7 +1922,70 @@ impl PhpExtractor {
                             },
                         ),
                     ]),
+                    required_env_vars,
+                    required_constants,
                 });
+            }
+
+            // Propagate transitive clock_read and helper constants/env vars from non-public helpers
+            let clock_helpers: Vec<String> = method_bodies
+                .iter()
+                .filter(|(_, b, is_pub)| !is_pub && Self::body_has_clock_read(b))
+                .map(|(n, _, _)| n.clone())
+                .collect();
+            if !clock_helpers.is_empty() {
+                for (idx, m) in methods.iter_mut().enumerate() {
+                    if !m.is_public || m.detected_side_effects.iter().any(|e| e.effect_type == "clock_read") {
+                        continue;
+                    }
+                    if let Some((_, caller_body, _)) = method_bodies.get(idx) {
+                        if clock_helpers
+                            .iter()
+                            .any(|h| caller_body.contains(&format!("$this->{}(", h)))
+                        {
+                            m.detected_side_effects.push(DetectedSideEffect {
+                                effect_type: "clock_read".to_string(),
+                                target: "clock.now".to_string(),
+                                mockable: true,
+                            });
+                        }
+                    }
+                }
+            }
+
+            for _pass in 0..2 {
+                let helper_reqs: Vec<(String, Vec<String>, Vec<String>)> = methods
+                    .iter()
+                    .filter(|m| !m.is_public && (!m.required_constants.is_empty() || !m.required_env_vars.is_empty()))
+                    .map(|m| (m.name.clone(), m.required_constants.clone(), m.required_env_vars.clone()))
+                    .collect();
+                if helper_reqs.is_empty() {
+                    break;
+                }
+                for (idx, m) in methods.iter_mut().enumerate() {
+                    if let Some((_, caller_body, _)) = method_bodies.get(idx) {
+                        for (hname, hconsts, henvs) in &helper_reqs {
+                            if hname == &m.name {
+                                continue;
+                            }
+                            if caller_body.contains(&format!("$this->{}(", hname))
+                                || caller_body.contains(&format!("self::{}(", hname))
+                                || caller_body.contains(&format!("static::{}(", hname))
+                            {
+                                for c in hconsts {
+                                    if !m.required_constants.contains(c) {
+                                        m.required_constants.push(c.clone());
+                                    }
+                                }
+                                for e in henvs {
+                                    if !m.required_env_vars.contains(e) {
+                                        m.required_env_vars.push(e.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             classes.push(PhpClassMetadata {
@@ -2197,6 +2512,43 @@ mod tests {
         assert!(b.constraints.iter().any(|c| c == "struct_sample:/test/"), "{:?}", b.constraints);
         let c = &classes[0].methods[2].parameters[0];
         assert!(c.constraints.iter().any(|x| x == "struct_sample:/test/"), "{:?}", c.constraints);
+    }
+
+    #[test]
+    fn test_php_curl_exec_not_global_state_and_transitive_clock_read() {
+        let src = "<?php\nnamespace App;\nclass Client {\n    public function fetch(string $u) {\n        return curl_exec($u);\n    }\n    public function shellRun(string $c) {\n        return exec($c);\n    }\n    public function stamp(): string {\n        return date('Y-m-d H:i:s');\n    }\n    public function greet(string $k): string {\n        if ($k === 'now') { return $this->current_time($k); }\n        return $k;\n    }\n    private function current_time(string $p): string {\n        return date('H:i', time());\n    }\n}\n";
+        let doc = PhpExtractor::extract_source("app/Client.php", src).unwrap();
+        let fetch = doc.targets.iter().find(|t| t.id.ends_with("::fetch")).unwrap();
+        assert!(!fetch.detected_side_effects.iter().any(|e| !e.mockable), "{:?}", fetch.detected_side_effects);
+        let shell = doc.targets.iter().find(|t| t.id.ends_with("::shellRun")).unwrap();
+        assert!(shell.detected_side_effects.iter().any(|e| !e.mockable && e.target == "global.state"));
+        let stamp = doc.targets.iter().find(|t| t.id.ends_with("::stamp")).unwrap();
+        assert!(stamp.detected_side_effects.iter().any(|e| e.effect_type == "clock_read"));
+        let greet = doc.targets.iter().find(|t| t.id.ends_with("::greet")).unwrap();
+        assert!(greet.detected_side_effects.iter().any(|e| e.effect_type == "clock_read"));
+    }
+
+    #[test]
+    fn test_php_extracts_required_constants_and_env_vars() {
+        let src = "<?php\nnamespace App\\Controller;\nclass Portal {\n    public function __construct() {\n        $d = DB_SETTINGS;\n    }\n    public function run(): string {\n        $mode = getenv('APP_MODE');\n        if (defined('PORTAL') && PORTAL == 'FA') { return 'fa'; }\n        return $mode ?: PHP_EOL;\n    }\n}\n";
+        let doc = PhpExtractor::extract_source("app/Portal.php", src).unwrap();
+        let run = &doc.targets[0];
+        assert!(run.required_constants.contains(&"DB_SETTINGS".to_string()), "{:?}", run.required_constants);
+        assert!(run.required_constants.contains(&"PORTAL".to_string()), "{:?}", run.required_constants);
+        assert!(run.required_constants.contains(&"PORTAL=FA".to_string()), "{:?}", run.required_constants);
+        assert!(!run.required_constants.contains(&"PHP_EOL".to_string()), "{:?}", run.required_constants);
+        assert!(run.required_env_vars.contains(&"APP_MODE".to_string()), "{:?}", run.required_env_vars);
+    }
+
+    #[test]
+    fn test_php_class_property_constants_and_helper_propagation() {
+        let src = "<?php\nnamespace app\\models\\dwh\\helpers;\nclass ChartHelper {\n    public $projectID = DWH_PROJECT_ID;\n    public $colors = [DEFAULT_CHART_COLOR ?? '#0065ad'];\n    public function render(): array {\n        $token = $this->secretToken();\n        return [$this->projectID, $this->colors, $token];\n    }\n    private function secretToken(): string {\n        return $this->loadFromEnv();\n    }\n    private function loadFromEnv(): string {\n        return getenv('DWH_TOKEN') ?: DWH_DATASET_ID;\n    }\n}\n";
+        let doc = PhpExtractor::extract_source("app/models/dwh/helpers/ChartHelper.php", src).unwrap();
+        let render = doc.targets.iter().find(|t| t.id.ends_with("::render")).unwrap();
+        assert!(render.required_constants.contains(&"DWH_PROJECT_ID".to_string()), "{:?}", render.required_constants);
+        assert!(render.required_constants.contains(&"DEFAULT_CHART_COLOR".to_string()), "{:?}", render.required_constants);
+        assert!(render.required_constants.contains(&"DWH_DATASET_ID".to_string()), "{:?}", render.required_constants);
+        assert!(render.required_env_vars.contains(&"DWH_TOKEN".to_string()), "{:?}", render.required_env_vars);
     }
 
     #[test]

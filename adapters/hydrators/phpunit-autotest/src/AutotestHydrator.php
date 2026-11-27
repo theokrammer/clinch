@@ -118,6 +118,23 @@ final class AutotestHydrator
             }
         }
 
+        // Fallback: load case-mismatched PSR-4 source files (e.g. FeedProxy.php declaring class Feedproxy)
+        if ($targetClass !== '' && !class_exists($targetClass) && !empty($data['source']['file'])) {
+            $relSrc = ltrim((string)$data['source']['file'], '/');
+            $candidates = [
+                getcwd() . '/' . $relSrc,
+                dirname($scenarioFilePath, 2) . '/' . $relSrc,
+                dirname($scenarioFilePath, 3) . '/' . $relSrc,
+                dirname($scenarioFilePath, 4) . '/' . $relSrc,
+            ];
+            foreach ($candidates as $cand) {
+                if (is_file($cand)) {
+                    require_once $cand;
+                    break;
+                }
+            }
+        }
+
         // Prefer live PHP reflection types for constructor params so FQCNs match
         $refCtorParams = [];
         $ctorClass = $targetClass;
@@ -166,6 +183,34 @@ final class AutotestHydrator
         $prevUseCookies = ini_get('session.use_cookies');
         $prevSaveHandler = ini_get('session.save_handler');
         $prevSavePath = ini_get('session.save_path');
+        $autoloaderRegistered = false;
+        $missingClassAutoloader = static function (string $missingClass) use ($targetClass, $ctorClass, $concreteClass): void {
+            if (
+                $missingClass === ''
+                || $missingClass === $targetClass
+                || $missingClass === $ctorClass
+                || $missingClass === $concreteClass
+                || str_starts_with($missingClass, 'Autotest\\')
+                || str_starts_with($missingClass, 'PHPUnit\\')
+                || str_ends_with($missingClass, 'Exception')
+                || str_ends_with($missingClass, 'Error')
+                || class_exists($missingClass, false)
+                || interface_exists($missingClass, false)
+            ) {
+                return;
+            }
+            $clean = ltrim($missingClass, '\\');
+            if (!str_contains($clean, '\\') || str_starts_with($clean, 'Autotest\\') || str_starts_with($clean, 'PHPUnit\\')) {
+                return;
+            }
+            if (!preg_match('/^(?:[A-Za-z_][A-Za-z0-9_]*\\\\)+[A-Za-z_][A-Za-z0-9_]*$/', $clean)) {
+                return;
+            }
+            $pos = strrpos($clean, '\\');
+            $ns = substr($clean, 0, $pos);
+            $short = substr($clean, $pos + 1);
+            @eval("namespace {$ns}; class {$short} { public function __construct(...\$args) {} public function __call(string \$n, array \$a): mixed { return null; } public static function __callStatic(string \$n, array \$a): mixed { return null; } public function __get(string \$k): mixed { return null; } public function __set(string \$k, mixed \$v): void {} }");
+        };
         SeamController::apply($seams);
 
         try {
@@ -229,6 +274,9 @@ final class AutotestHydrator
                 }
             }
 
+            spl_autoload_register($missingClassAutoloader, true, false);
+            $autoloaderRegistered = true;
+
             $actualReturn = $this->targetInvoker->invokeTarget(
                 $targetId,
                 $mockInstances,
@@ -242,6 +290,9 @@ final class AutotestHydrator
         } catch (\Throwable $t) {
             $actualException = $t;
         } finally {
+            if ($autoloaderRegistered) {
+                spl_autoload_unregister($missingClassAutoloader);
+            }
             SeamController::restore();
             $this->restoreStaticState($staticSnapshots);
             if (function_exists('session_status') && session_status() === \PHP_SESSION_ACTIVE) {

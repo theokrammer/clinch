@@ -780,6 +780,45 @@ struct EnclosingCondition {
 }
 
 fn extract_balanced_cond_from(src_lines: &[&str], start_line_idx: usize) -> (String, String) {
+    let first_trimmed = src_lines[start_line_idx].trim();
+    let after_kw = first_trimmed
+        .strip_prefix("} else if ")
+        .or_else(|| first_trimmed.strip_prefix("else if "))
+        .or_else(|| first_trimmed.strip_prefix("elif "))
+        .or_else(|| first_trimmed.strip_prefix("if "));
+    if let Some(rest) = after_kw {
+        if !rest.trim_start().starts_with('(') {
+            let mut combined = String::new();
+            let max_hi = (start_line_idx + 4).min(src_lines.len());
+            for l in &src_lines[start_line_idx..max_hi] {
+                if !combined.is_empty() {
+                    combined.push(' ');
+                }
+                combined.push_str(l.trim());
+                let t = l.trim();
+                if t.ends_with(':') || t.ends_with('{') {
+                    break;
+                }
+            }
+            let c_trim = combined.trim();
+            let stripped_kw = c_trim
+                .strip_prefix("} else if ")
+                .or_else(|| c_trim.strip_prefix("else if "))
+                .or_else(|| c_trim.strip_prefix("elif "))
+                .or_else(|| c_trim.strip_prefix("if "))
+                .unwrap_or(c_trim);
+            let mut cond = stripped_kw
+                .trim_end_matches(|ch: char| ch == ':' || ch == '{' || ch.is_whitespace())
+                .trim();
+            if c_trim.ends_with('{') {
+                if let Some((_, rhs)) = cond.rsplit_once(';') {
+                    cond = rhs.trim();
+                }
+            }
+            return (c_trim.to_string(), cond.to_string());
+        }
+    }
+
     let mut combined = String::new();
     let max_hi = (start_line_idx + 6).min(src_lines.len());
     for l in &src_lines[start_line_idx..max_hi] {
@@ -811,10 +850,87 @@ fn extract_balanced_cond_from(src_lines: &[&str], start_line_idx: usize) -> (Str
     }
 }
 
+fn line_indent(raw: &str) -> usize {
+    raw.chars().take_while(|c| *c == ' ' || *c == '\t').count()
+}
+
 fn extract_enclosing_condition(src_lines: &[&str], method_start: usize, uncovered_line: usize) -> EnclosingCondition {
     let min_idx = method_start.saturating_sub(1);
     let unc_idx = uncovered_line.saturating_sub(1).min(src_lines.len().saturating_sub(1));
     let floor = unc_idx.saturating_sub(24).max(min_idx);
+
+    let slice = &src_lines[floor..=unc_idx];
+    let has_braces = slice.iter().any(|l| {
+        let t = l.trim();
+        t.ends_with('{') || t.starts_with('}')
+    });
+    let has_colon_ctrl = slice.iter().any(|l| {
+        let t = l.trim();
+        t.ends_with(':')
+            && (t.starts_with("if ")
+                || t.starts_with("elif ")
+                || t == "else:"
+                || t.starts_with("except")
+                || t.starts_with("case ")
+                || t.starts_with("match "))
+    });
+    if !has_braces && has_colon_ctrl {
+        let unc_trimmed = src_lines[unc_idx].trim();
+        let mut cur_indent = if unc_trimmed.is_empty() {
+            usize::MAX
+        } else {
+            line_indent(src_lines[unc_idx])
+        };
+        let mut in_else = false;
+        let mut else_indent: Option<usize> = None;
+        let mut cur = unc_idx;
+        while cur >= floor {
+            let raw = src_lines[cur];
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                let ind = line_indent(raw);
+                let is_header = trimmed.starts_with("if ")
+                    || trimmed.starts_with("elif ")
+                    || trimmed == "else:"
+                    || trimmed.starts_with("except")
+                    || trimmed.starts_with("case ")
+                    || trimmed.starts_with("match ");
+                let is_enclosing = if let Some(ei) = else_indent {
+                    ind == ei && (trimmed.starts_with("if ") || trimmed.starts_with("elif "))
+                } else {
+                    is_header && (ind < cur_indent || (cur == unc_idx && ind <= cur_indent))
+                };
+                if is_enclosing {
+                    if trimmed == "else:" {
+                        in_else = true;
+                        else_indent = Some(ind);
+                        cur_indent = ind;
+                    } else if trimmed.starts_with("if ") || trimmed.starts_with("elif ") {
+                        let (header, cond_expr) = extract_balanced_cond_from(src_lines, cur);
+                        return EnclosingCondition {
+                            header,
+                            cond_expr,
+                            in_else,
+                        };
+                    } else {
+                        return EnclosingCondition {
+                            header: src_lines[cur..=unc_idx.min(cur + 1)].join("\n"),
+                            cond_expr: String::new(),
+                            in_else,
+                        };
+                    }
+                } else if ind < cur_indent && !trimmed.starts_with("def ") {
+                    cur_indent = ind;
+                }
+            }
+            if cur == 0 || cur == floor {
+                break;
+            }
+            cur -= 1;
+        }
+        return EnclosingCondition::default();
+    }
+
     let mut cur = unc_idx;
     let mut skipped_blocks: isize = 0;
     let mut in_else = false;
@@ -843,9 +959,10 @@ fn extract_enclosing_condition(src_lines: &[&str], method_start: usize, uncovere
             || trimmed.starts_with("if(")
             || trimmed.starts_with("} else if")
             || trimmed.starts_with("else if")
-            || trimmed.starts_with("elseif");
+            || trimmed.starts_with("elseif")
+            || trimmed.starts_with("elif ");
 
-        if skipped_blocks <= 0 && (is_if_hdr || trimmed.starts_with("case ") || trimmed.contains("match (") || trimmed.contains("match(") || trimmed.contains("catch (") || trimmed.contains("catch(")) {
+        if skipped_blocks <= 0 && (is_if_hdr || trimmed.starts_with("case ") || trimmed.contains("match (") || trimmed.contains("match(") || trimmed.contains("catch (") || trimmed.contains("catch(") || trimmed.starts_with("except")) {
             if is_if_hdr {
                 let (header, cond_expr) = extract_balanced_cond_from(src_lines, cur);
                 return EnclosingCondition {
@@ -890,9 +1007,54 @@ fn index_method_line_ranges(lines: &[&str]) -> BTreeMap<String, (usize, usize)> 
     let fn_re = Regex::new(
         r"(?:public|protected|private|static|async|export|function|\s)*\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)"
     ).unwrap();
+    let go_fn_re = Regex::new(
+        r"^func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    ).unwrap();
+    let rust_fn_re = Regex::new(
+        r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\("
+    ).unwrap();
+    let py_def_re = Regex::new(
+        r"^(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    ).unwrap();
     let arrow_re = Regex::new(
         r"(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\([^)]*\)(?:\s*:\s*[^=]+)?\s*=>"
     ).unwrap();
+
+    // First pass for Python indentation-based `def` blocks when the file uses `def name(...):` without braces
+    let mut py_class: Option<(String, usize)> = None;
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let trimmed = raw_line.trim();
+        let ind = line_indent(raw_line);
+        if let Some((_, c_ind)) = py_class {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && ind <= c_ind && !trimmed.starts_with("class ") {
+                py_class = None;
+            }
+        }
+        if let Some(c_cap) = class_re.captures(trimmed) {
+            if trimmed.ends_with(':') {
+                py_class = Some((c_cap[1].to_string(), ind));
+            }
+        }
+        if let Some(d_cap) = py_def_re.captures(trimmed) {
+            let name = d_cap[1].to_string();
+            let start = idx + 1;
+            let mut end = start;
+            for j in (idx + 1)..lines.len() {
+                let t = lines[j].trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                if line_indent(lines[j]) <= ind {
+                    break;
+                }
+                end = j + 1;
+            }
+            if let Some((ref cls, _)) = py_class {
+                ranges.entry(format!("{}.{}", cls, name)).or_insert((start, end));
+            }
+            ranges.entry(name).or_insert((start, end));
+        }
+    }
 
     let mut current_class: Option<String> = None;
     let mut class_brace_depth: isize = 0;
@@ -920,6 +1082,10 @@ fn index_method_line_ranges(lines: &[&str]) -> BTreeMap<String, (usize, usize)> 
             || line.starts_with("return");
         let name_opt = if is_control {
             None
+        } else if let Some(cap) = go_fn_re.captures(line) {
+            Some(cap[1].to_string())
+        } else if let Some(cap) = rust_fn_re.captures(line) {
+            Some(cap[1].to_string())
         } else if let Some(cap) = arrow_re.captures(line) {
             Some(cap[1].to_string())
         } else if line.contains("function ")
@@ -1027,7 +1193,8 @@ fn synthesize_scenario_for_snippet(
 ) -> Option<ScenarioDefinition> {
     let base = target.scenarios.first()?.clone();
     let target_prefix = target.id.replace("::", "_").replace('\\', "_").replace('.', "_");
-    let is_php = autotest_core::LanguageProfile::infer(src_rel, &target.id).is_php();
+    let profile = autotest_core::LanguageProfile::infer(src_rel, &target.id);
+    let is_php = profile.is_php();
     let line_num = target_cov.line;
     let arm_suffix = target_cov
         .missed_arm
@@ -1044,8 +1211,8 @@ fn synthesize_scenario_for_snippet(
         _ => !enclosing.in_else,
     };
 
-    // 1. Uncovered `catch (...)` block -> force a mockable dependency to throw an exception
-    if snippet.contains("catch (") || snippet.contains("catch(") {
+    // 1. Uncovered `catch (...)` / `except ...` block -> force a mockable dependency to throw an exception
+    if snippet.contains("catch (") || snippet.contains("catch(") || snippet.contains("except ") || snippet.contains("except:") {
         let is_already_throwing = |eff_target: &str| -> bool {
             target.scenarios.iter().any(|s| {
                 s.mocks.iter().any(|m| match m {
@@ -1081,11 +1248,7 @@ fn synthesize_scenario_for_snippet(
                 returns: vec![FixtureReturn {
                     return_value: None,
                     exception: Some(FixtureException {
-                        exception_type: if is_php {
-                            "RuntimeException".to_string()
-                        } else {
-                            "Error".to_string()
-                        },
+                        exception_type: profile.default_exception_type.to_string(),
                         message: Some("simulated coverage failure".to_string()),
                     }),
                 }],
@@ -1120,7 +1283,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    if !is_php {
+    if profile.has_js_special_numbers {
         let nan_re = Regex::new(r"\b(?:Number\.)?isNaN\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)").unwrap();
         if want_true {
             if let Some(cap) = nan_re.captures(cur_line).or_else(|| nan_re.captures(snippet)) {
@@ -1203,6 +1366,8 @@ fn synthesize_scenario_for_snippet(
         let ce = &enclosing.cond_expr;
         let is_multi_param = ce.contains("&&")
             || ce.contains("||")
+            || ce.contains(" and ")
+            || ce.contains(" or ")
             || ce.contains('+')
             || ce.contains('-')
             || ce.contains('*')
@@ -1312,9 +1477,9 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 3. Constructor-state literal / boolean comparison & truthy/falsy guards (`$this->prop === 'lit'` or `if ($this->prop)` / `if (!this.prop)`)
+    // 3. Constructor-state literal / boolean comparison & truthy/falsy guards (`$this->prop === 'lit'`, `this.prop`, `self.prop`)
     let ctor_lit_re = Regex::new(
-        r#"(?:\$this->|this\.)([A-Za-z_][A-Za-z0-9_]*)\s*(?:===?|!==?)\s*(?:'([A-Za-z0-9_./:-]{1,32})'|"([A-Za-z0-9_./:-]{1,32})"|(true|false)|(-?\d+))"#
+        r#"(?:\$this->|this\.|self\.)([A-Za-z_][A-Za-z0-9_]*)\s*(?:===?|!==?)\s*(?:'([A-Za-z0-9_./:-]{1,32})'|"([A-Za-z0-9_./:-]{1,32})"|(true|false|True|False)|(-?\d+))"#
     ).unwrap();
     if let Some(cap) = ctor_lit_re.captures(snippet) {
         let prop = &cap[1];
@@ -1322,7 +1487,7 @@ fn synthesize_scenario_for_snippet(
             let val = if let Some(s) = cap.get(2).or_else(|| cap.get(3)) {
                 json!(s.as_str())
             } else if let Some(b) = cap.get(4) {
-                json!(b.as_str() == "true")
+                json!(b.as_str().eq_ignore_ascii_case("true"))
             } else if let Some(n) = cap.get(5) {
                 json!(n.as_str().parse::<i64>().unwrap_or(0))
             } else {
@@ -1337,7 +1502,7 @@ fn synthesize_scenario_for_snippet(
             return Some(sc);
         }
     }
-    let ctor_bool_re = Regex::new(r"if\s*\(\s*(!\s*)?(?:\$this->|this\.)([A-Za-z_][A-Za-z0-9_]*)\s*\)").unwrap();
+    let ctor_bool_re = Regex::new(r"(?:if|elif)\s*\(?\s*(!\s*|not\s+)?(?:\$this->|this\.|self\.)([A-Za-z_][A-Za-z0-9_]*)\s*\)?:?").unwrap();
     if let Some(cap) = ctor_bool_re.captures(cur_line).or_else(|| ctor_bool_re.captures(snippet)) {
         let negated = cap.get(1).is_some();
         let prop = &cap[2];
@@ -1461,7 +1626,7 @@ fn synthesize_scenario_for_snippet(
                 } else {
                     json!({ "$type": cls.name, "$ctor": [] })
                 };
-                if !is_php && !cls.source_file.is_empty() {
+                if profile.emit_dto_source_file && !cls.source_file.is_empty() {
                     obj["$source_file"] = json!(cls.source_file);
                 }
                 obj
@@ -1481,7 +1646,7 @@ fn synthesize_scenario_for_snippet(
         }
     }
     let type_fn_re = Regex::new(
-        r#"(?:typeof\s+([A-Za-z_][A-Za-z0-9_]*)\s*(===?|!==?)\s*['"]([a-z]+)['"]|(Array\.isArray|is_array|is_string|is_int|is_float|is_bool|is_callable|is_numeric|is_object)\s*\(\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\))"#
+        r#"(?:typeof\s+([A-Za-z_][A-Za-z0-9_]*)\s*(===?|!==?)\s*['"]([a-z]+)['"]|(Array\.isArray|is_array|is_string|is_int|is_float|is_bool|is_callable|is_numeric|is_object|callable)\s*\(\s*\$?([A-Za-z_][A-Za-z0-9_]*)\s*\)|isinstance\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\))"#
     ).unwrap();
     if let Some(cap) = type_fn_re.captures(snippet) {
         let (pname, val) = if let (Some(p), Some(op), Some(t)) = (cap.get(1), cap.get(2), cap.get(3)) {
@@ -1507,7 +1672,7 @@ fn synthesize_scenario_for_snippet(
             let v = if !want_true {
                 match f.as_str() {
                     "is_string" | "is_numeric" => json!(123),
-                    "Array.isArray" | "is_array" | "is_int" | "is_float" | "is_bool" | "is_callable" | "is_object" => {
+                    "Array.isArray" | "is_array" | "is_int" | "is_float" | "is_bool" | "is_callable" | "is_object" | "callable" => {
                         json!("non_matching_type")
                     }
                     _ => Value::Null,
@@ -1519,10 +1684,28 @@ fn synthesize_scenario_for_snippet(
                     "is_int" => json!(1),
                     "is_float" => json!(1.5),
                     "is_bool" => json!(true),
-                    "is_callable" => json!({ "$type": "Callback", "returns": null }),
+                    "is_callable" | "callable" => json!({ "$type": "Callback", "returns": null }),
                     "is_numeric" => json!("42"),
                     "is_object" => json!({}),
                     _ => Value::Null,
+                }
+            };
+            (p.as_str(), v)
+        } else if let (Some(p), Some(cls)) = (cap.get(6), cap.get(7)) {
+            let v = if !want_true {
+                match cls.as_str() {
+                    "str" => json!(123),
+                    _ => json!("non_matching_type"),
+                }
+            } else {
+                match cls.as_str() {
+                    "str" => json!("test"),
+                    "int" => json!(1),
+                    "float" => json!(1.5),
+                    "bool" => json!(true),
+                    "list" => json!(["test"]),
+                    "dict" => json!({}),
+                    other => json!({ "$type": "AutoMock", "class": other }),
                 }
             };
             (p.as_str(), v)
@@ -1543,16 +1726,16 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 5b. Collection / string length guards (`count($p) > N`, `p.length === N`)
+    // 5b. Collection / string length guards (`count($p) > N`, `p.length === N`, `len(p) > N`)
     let len_cmp_re = Regex::new(
-        r"(?:count\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\)|\b([A-Za-z_][A-Za-z0-9_]*)\.length)\s*(===|!==|<=|>=|==|!=|<|>)\s*(\d+)"
+        r"(?:count\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*\)|len\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)|\b([A-Za-z_][A-Za-z0-9_]*)\.length)\s*(===|!==|<=|>=|==|!=|<|>)\s*(\d+)"
     ).unwrap();
     if let Some(cap) = len_cmp_re.captures(snippet) {
-        let pname = cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str()).unwrap_or("");
-        let op = &cap[3];
+        let pname = cap.get(1).or_else(|| cap.get(2)).or_else(|| cap.get(3)).map(|m| m.as_str()).unwrap_or("");
+        let op = &cap[4];
         if let (Some(param), Ok(n)) = (
             target.signature.parameters.iter().find(|p| p.name == pname),
-            cap[4].parse::<usize>(),
+            cap[5].parse::<usize>(),
         ) {
             let k = if (matches!(op, "===" | "==") && n == 0)
                 || (op == "<=" && n == 0)
@@ -1688,15 +1871,15 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 7. Negated boolean / falsy guard (`if (!$p)`, `if (!p)`, `p === false`, `p === true`)
+    // 7. Negated boolean / falsy guard (`if (!$p)`, `if (!p)`, `if not p:`, `p === false`, `p is True`)
     let neg_bool_re = Regex::new(
-        r"(?:if\s*\(\s*!\$?([A-Za-z_][A-Za-z0-9_]*)\s*\)|\$?([A-Za-z_][A-Za-z0-9_]*)\s*===?\s*(true|false))"
+        r"(?:(?:if|elif)\s*(?:\(\s*!\$?|\s+not\s+)([A-Za-z_][A-Za-z0-9_]*)\s*(?:\)|:)|\$?([A-Za-z_][A-Za-z0-9_]*)\s*(?:===?|is)\s*(true|false|True|False))"
     ).unwrap();
     if let Some(cap) = neg_bool_re.captures(snippet) {
         let (pname, desired) = if let Some(p) = cap.get(1) {
             (p.as_str(), false)
         } else if let (Some(p), Some(b)) = (cap.get(2), cap.get(3)) {
-            (p.as_str(), b.as_str() == "true")
+            (p.as_str(), b.as_str().eq_ignore_ascii_case("true"))
         } else {
             ("", false)
         };
@@ -1785,8 +1968,28 @@ fn synthesize_scenario_for_snippet(
         }
     }
 
-    // 10. Uncovered null check (`=== null` or `=== undefined`)
-    if snippet.contains("=== null") || snippet.contains("=== undefined") || snippet.contains("isNull(") {
+    // 10. Uncovered null / None / nil check (`=== null`, `=== undefined`, `is None`, `is not None`, `== nil`, `!= nil`, `isNull(...)`)
+    let null_cmp_re = Regex::new(
+        r"(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*(===?|!==?|is not|is)\s*(null|undefined|None|nil)\b|\$?([A-Za-z_][A-Za-z0-9_]*)\s*(?:===?|!==?)\s*(null|undefined|nil))"
+    ).unwrap();
+    if let Some(cap) = null_cmp_re.captures(snippet) {
+        let pname = cap.get(1).or_else(|| cap.get(4)).map(|m| m.as_str()).unwrap_or("");
+        let op = cap.get(2).map(|m| m.as_str()).unwrap_or("==");
+        let neg_op = op.starts_with('!') || op == "is not";
+        let want_null = if neg_op { !want_true } else { want_true };
+        if let Some(param) = target.signature.parameters.iter().find(|p| p.name == pname).or_else(|| target.signature.parameters.first()) {
+            let mut sc = base.clone();
+            sc.name = format!("{}_cov_null_L{}{}", target_prefix, line_num, arm_suffix);
+            sc.locked = false;
+            sc.stale = false;
+            sc.tags = vec!["coverage_guided".to_string(), "null_branch".to_string()];
+            if let Value::Object(mut map) = sc.inputs.clone() {
+                map.insert(param.name.clone(), if want_null { Value::Null } else { json!("test") });
+                sc.inputs = Value::Object(map);
+                return Some(sc);
+            }
+        }
+    } else if snippet.contains("isNull(") {
         if let Some(p) = target.signature.parameters.first() {
             let mut sc = base.clone();
             sc.name = format!("{}_cov_null_L{}", target_prefix, line_num);
@@ -1886,6 +2089,8 @@ mod tests {
             writes_props: vec![],
             mock_call_hints: vec![],
             line_range: None,
+            required_env_vars: vec![],
+            required_constants: vec![],
             scenarios: vec![ScenarioDefinition {
                 name: "base".to_string(),
                 mode: ScenarioMode::SymbolicContract,
@@ -2528,5 +2733,125 @@ export function check(a: number, b: number): number {
         )
         .unwrap();
         assert_eq!(sc_ctor_neg.constructor_overrides.get("mode"), Some(&Value::Null));
+
+        // 5. Python indentation-based condition extraction + synthesis & Go brace-free-paren synthesis
+        let py_src = "\
+def evaluate(amount: int, items: list, flag: bool, tag: str | None) -> str:
+    if amount > 10 and items is not None:
+        return 'ok'
+    elif tag is None:
+        return 'no_tag'
+    else:
+        return 'fallback'
+";
+        let py_lines: Vec<&str> = py_src.lines().collect();
+        let py_ranges = index_method_line_ranges(&py_lines);
+        assert_eq!(py_ranges.get("evaluate"), Some(&(1, 7)));
+        let py_enc_else = extract_enclosing_condition(&py_lines, 1, 7);
+        assert!(py_enc_else.in_else);
+        assert!(py_enc_else.cond_expr.contains("tag is None"));
+
+        let mut py_tgt = sample_target(
+            "evaluate",
+            vec![
+                ParameterDefinition { name: "amount".to_string(), param_type: "int".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "items".to_string(), param_type: "list".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "flag".to_string(), param_type: "bool".to_string(), constraints: vec![], default_value: None },
+                ParameterDefinition { name: "tag".to_string(), param_type: "str".to_string(), constraints: vec![], default_value: None },
+            ],
+        );
+        py_tgt.kind = TargetKind::Function;
+        py_tgt.detected_side_effects = vec![autotest_core::DetectedSideEffect {
+            effect_type: "interface_call".to_string(),
+            target: "repo.save".to_string(),
+            mockable: true,
+        }];
+        let py_enc_if = extract_enclosing_condition(&py_lines, 1, 3);
+        let sc_py_joint = synthesize_scenario_for_snippet(
+            &py_tgt,
+            "src/eval.py",
+            "return 'ok'",
+            &py_enc_if,
+            py_src,
+            &UncoveredTarget { line: 2, kind: Some(BranchKind::If), missed_arm: Some(0), is_partial: true },
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_py_joint.inputs["amount"], json!(11));
+
+        let sc_py_len = synthesize_scenario_for_snippet(
+            &py_tgt,
+            "src/eval.py",
+            "if len(items) > 2:",
+            &empty_enc,
+            "if len(items) > 2:\n  pass\n",
+            &UncoveredTarget::line_only(1),
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_py_len.inputs["items"].as_array().map(|a| a.len()), Some(3));
+
+        let sc_py_isinstance = synthesize_scenario_for_snippet(
+            &py_tgt,
+            "src/eval.py",
+            "if isinstance(amount, int):",
+            &empty_enc,
+            "if isinstance(amount, int):\n  pass\n",
+            &UncoveredTarget::line_only(1),
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_py_isinstance.inputs["amount"], json!(1));
+
+        let sc_py_not_flag = synthesize_scenario_for_snippet(
+            &py_tgt,
+            "src/eval.py",
+            "if not flag:",
+            &empty_enc,
+            "if not flag:\n  pass\n",
+            &UncoveredTarget::line_only(1),
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_py_not_flag.inputs["flag"], json!(false));
+
+        let sc_py_except = synthesize_scenario_for_snippet(
+            &py_tgt,
+            "src/eval.py",
+            "except Exception:",
+            &empty_enc,
+            "except Exception:\n  pass\n",
+            &UncoveredTarget::line_only(1),
+            &idx,
+        )
+        .unwrap();
+        assert!(!sc_py_except.mocks.is_empty());
+
+        let go_lines = vec![
+            "func Check(err string) bool {",
+            "    if err != nil {",
+            "        return false",
+            "    }",
+            "    return true",
+            "}",
+        ];
+        assert_eq!(index_method_line_ranges(&go_lines).get("Check"), Some(&(1, 6)));
+        let go_enc = extract_enclosing_condition(&go_lines, 1, 3);
+        assert_eq!(go_enc.cond_expr, "err != nil");
+        let go_tgt = sample_target(
+            "Check",
+            vec![ParameterDefinition { name: "err".to_string(), param_type: "string".to_string(), constraints: vec![], default_value: None }],
+        );
+        let sc_go_nil = synthesize_scenario_for_snippet(
+            &go_tgt,
+            "pkg/check.go",
+            "if err != nil {",
+            &go_enc,
+            &go_lines.join("\n"),
+            &UncoveredTarget { line: 2, kind: Some(BranchKind::If), missed_arm: Some(1), is_partial: true },
+            &idx,
+        )
+        .unwrap();
+        assert_eq!(sc_go_nil.inputs["err"], Value::Null);
     }
 }

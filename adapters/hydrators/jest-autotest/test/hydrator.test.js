@@ -931,5 +931,35 @@ console.log('  Loader $ref resolution tests passed');
   }
   console.log('  Boxed String / Boolean record/hydrate test passed');
 
+  // SeamController env_vars pre-load + ModuleStubber missing module & inaf:env test
+  {
+    const tmpEnvDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'autotest-env-stub-'));
+    const origCwd = process.cwd();
+    try {
+      const modTs = path.join(tmpEnvDir, 'flag.ts');
+      fs.writeFileSync(
+        modTs,
+        "import { env } from 'inaf:env';\nimport { missingHelper } from '@private/missing-pkg';\nconst ENABLED = env('AT_TOP_FLAG') === 'on';\nexport function checkFlag(): boolean { missingHelper.ping(); return ENABLED; }\n",
+      );
+      const scPath = path.join(tmpEnvDir, 'flag.autotest.json');
+      const scOff = { name: 'flag_off', seams: { env_vars: { AT_TOP_FLAG: 'off' } }, inputs: {}, expected: { outcome: 'return', value: false } };
+      const scOn = { name: 'flag_on', seams: { env_vars: { AT_TOP_FLAG: 'on' } }, inputs: {}, expected: { outcome: 'return', value: true } };
+      fs.writeFileSync(scPath, JSON.stringify({
+        schema_version: '1.0',
+        source: { file: 'flag.ts', content_hash: 'sha256:x', analyzer: 'test', dependencies: {} },
+        fixtures: {},
+        targets: [{ id: 'checkFlag', kind: 'function', signature: { constructor_args: [], parameters: [] }, detected_side_effects: [], scenarios: [scOff, scOn] }],
+      }));
+      process.chdir(tmpEnvDir);
+      await executeAutotestScenario(scPath, scOff);
+      await executeAutotestScenario(scPath, scOn);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(process.env, 'AT_TOP_FLAG'), false);
+    } finally {
+      process.chdir(origCwd);
+      fs.rmSync(tmpEnvDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  ModuleStubber & env_vars top-level cache-bust test passed');
+
   console.log('\nAll @autotest/jest hydrator tests passed!');
 })();

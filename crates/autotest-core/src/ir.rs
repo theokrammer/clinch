@@ -90,6 +90,10 @@ pub struct SeamConfig {
     pub http_responses: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fs_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constants: BTreeMap<String, serde_json::Value>,
 }
 
 impl SeamConfig {
@@ -98,6 +102,8 @@ impl SeamConfig {
             && self.rng_seed.is_none()
             && self.http_responses.is_empty()
             && self.fs_files.is_empty()
+            && self.env_vars.is_empty()
+            && self.constants.is_empty()
     }
 }
 
@@ -143,6 +149,10 @@ pub struct TargetDefinition {
     pub mock_call_hints: Vec<MockCallHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_range: Option<[usize; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_env_vars: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_constants: Vec<String>,
     #[serde(default)]
     pub scenarios: Vec<ScenarioDefinition>,
 }

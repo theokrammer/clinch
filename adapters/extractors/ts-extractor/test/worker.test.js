@@ -271,3 +271,21 @@ assert.strictEqual(fromMillisT.signature.parameters[0].param_type, 'number');
 assert(fromMillisT.signature.parameters[0].constraints.includes('type_guard:number'));
 assert(!fromMillisT.signature.parameters[0].constraints.includes('eq:number'));
 assert.strictEqual(fromMillisT.signature.parameters[1].param_type, 'object');
+
+// Test 9: typed exported arrow functions (`export const x: Type = async (...) =>`)
+const typedArrowTs = `
+export const authHandler: RequestHandler = async (request: IRequest) => {
+  return request;
+};
+export const fnTyped: (x: string) => number = (x) => {
+  return x.length;
+};
+`;
+const typedArrowRes = worker.handleRequest({
+  jsonrpc: '2.0',
+  id: 9,
+  method: 'extract_file',
+  params: { file_path: 'src/auth.ts', source_content: typedArrowTs }
+});
+assert(typedArrowRes.result.targets.find(t => t.id === 'authHandler'));
+assert(typedArrowRes.result.targets.find(t => t.id === 'fnTyped'));

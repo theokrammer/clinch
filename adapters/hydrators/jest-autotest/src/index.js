@@ -8,6 +8,7 @@ const { TargetInvoker } = require('./TargetInvoker');
 const { OutcomeAsserter } = require('./OutcomeAsserter');
 const { RecorderHook } = require('./RecorderHook');
 const { SeamController } = require('./SeamController');
+const { ModuleStubber } = require('./ModuleStubber');
 
 /**
  * AutotestHydrator: main entry-point for @autotest/jest.
@@ -328,8 +329,38 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
   }
 
   const classRegistry = Object.assign({}, options.classRegistry || {});
+  ModuleStubber.install({
+    projectRoot: process.cwd(),
+    registerTs: typeof options.loadModule !== 'function' && !process.env.JEST_WORKER_ID && !process.env.VITEST,
+  });
+  const preEnv = scenarioSpec.seams && scenarioSpec.seams.env_vars && typeof scenarioSpec.seams.env_vars === 'object'
+    ? scenarioSpec.seams.env_vars
+    : null;
+  const envKey = preEnv ? JSON.stringify(Object.entries(preEnv).sort(([a], [b]) => a.localeCompare(b))) : '';
+  if (envKey !== (executeAutotestScenario._lastEnvKey || '')) {
+    if (envKey !== '' || executeAutotestScenario._lastEnvKey) {
+      moduleCache.clear();
+      if (require && require.cache) {
+        const cwdPrefix = process.cwd() + path.sep;
+        const nmSeg = `${path.sep}node_modules${path.sep}`;
+        const hydratorDirPrefix = __dirname + path.sep;
+        for (const cachedKey of Object.keys(require.cache)) {
+          if (
+            cachedKey.startsWith(cwdPrefix)
+            && !cachedKey.includes(nmSeg)
+            && !cachedKey.startsWith(hydratorDirPrefix)
+          ) {
+            delete require.cache[cachedKey];
+          }
+        }
+      }
+    }
+    executeAutotestScenario._lastEnvKey = envKey;
+  }
+  const restorePreLoadSeams = preEnv ? SeamController.apply({ env_vars: preEnv }) : () => {};
 
-  // Pre-load any cross-file DTO $source_file dependencies referenced in inputs/overrides/mocks
+  try {
+    // Pre-load any cross-file DTO $source_file dependencies referenced in inputs/overrides/mocks
   const sourceDeps = new Map();
   const collectSourceRefs = (val) => {
     if (!val || typeof val !== 'object') return;
@@ -413,15 +444,19 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
         continue;
       }
       try {
-        let mod = moduleCache.get(candidate);
+        let mod = (!preEnv && moduleCache.get(candidate)) || null;
         if (!mod) {
+          if (preEnv && require.cache && require.cache[candidate]) {
+            delete require.cache[candidate];
+          }
           if (typeof options.loadModule === 'function') {
             mod = await options.loadModule(candidate);
           } else {
             try {
               mod = require(candidate);
             } catch (reqErr) {
-              mod = await import(pathToFileURL(candidate).href);
+              const bust = preEnv ? `?autotest_env=${encodeURIComponent(envKey)}` : '';
+              mod = await import(pathToFileURL(candidate).href + bust);
             }
           }
           if (mod) {
@@ -471,6 +506,9 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
   if (record) {
     hydrator.flushRecordings();
   }
+  } finally {
+    restorePreLoadSeams();
+  }
 }
 
 module.exports = {
@@ -484,4 +522,5 @@ module.exports = {
   OutcomeAsserter,
   RecorderHook,
   SeamController,
+  ModuleStubber,
 };

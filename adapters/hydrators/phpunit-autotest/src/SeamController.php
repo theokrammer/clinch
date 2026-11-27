@@ -12,6 +12,7 @@ final class SeamController
 
     private static bool $hadEnvClock = false;
     private static mixed $prevEnvClock = null;
+    private static array $savedEnv = [];
     private static bool $fsWrapperRegistered = false;
     private static bool $httpWrapperRegistered = false;
 
@@ -38,6 +39,31 @@ final class SeamController
         self::$prevEnvClock = self::$hadEnvClock ? $_ENV['AUTOTEST_CLOCK_ISO'] : null;
         if (self::$clockIso !== null) {
             $_ENV['AUTOTEST_CLOCK_ISO'] = self::$clockIso;
+        }
+
+        if (isset($seams['constants']) && is_array($seams['constants'])) {
+            foreach ($seams['constants'] as $constName => $constVal) {
+                if (is_string($constName) && $constName !== '' && !defined($constName)) {
+                    @define($constName, $constVal);
+                }
+            }
+        }
+
+        self::$savedEnv = [];
+        if (isset($seams['env_vars']) && is_array($seams['env_vars'])) {
+            foreach ($seams['env_vars'] as $envKey => $envVal) {
+                if (!is_string($envKey) || $envKey === '') {
+                    continue;
+                }
+                self::$savedEnv[$envKey] = [
+                    'had_env' => array_key_exists($envKey, $_ENV),
+                    'env_val' => $_ENV[$envKey] ?? null,
+                    'getenv_val' => getenv($envKey),
+                ];
+                $strVal = is_scalar($envVal) || $envVal === null ? (string)$envVal : (string)json_encode($envVal);
+                $_ENV[$envKey] = $strVal;
+                @putenv("{$envKey}={$strVal}");
+            }
         }
 
         if (!empty(self::$fsFiles)) {
@@ -114,6 +140,20 @@ final class SeamController
         }
         self::$hadEnvClock = false;
         self::$prevEnvClock = null;
+
+        foreach (self::$savedEnv as $envKey => $prev) {
+            if ($prev['had_env']) {
+                $_ENV[$envKey] = $prev['env_val'];
+            } else {
+                unset($_ENV[$envKey]);
+            }
+            if ($prev['getenv_val'] !== false) {
+                @putenv("{$envKey}={$prev['getenv_val']}");
+            } else {
+                @putenv($envKey);
+            }
+        }
+        self::$savedEnv = [];
 
         if (self::$fsWrapperRegistered) {
             if (in_array('autotest-fs', stream_get_wrappers(), true)) {
