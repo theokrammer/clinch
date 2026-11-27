@@ -6,6 +6,7 @@ pub mod mock;
 pub mod project_index;
 pub mod scaffolder;
 pub mod solver;
+pub mod testsuite_generator;
 
 pub use autotest_proto as proto;
 pub use cache::{AstHashes, DependencyGraph};
@@ -19,6 +20,7 @@ pub use project_index::{
 };
 pub use scaffolder::EntrypointScaffolder;
 pub use solver::{solve_condition_for_params, SolverConfig, SymbolicSolver};
+pub use testsuite_generator::{GeneratedTestFile, TestFramework, TestSuiteGenerator};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {

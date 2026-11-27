@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use autotest_core::{
     FixtureDeduplicator, MergeMode, ProjectIndex, ScenarioDocument, ScenarioMerger, SolverConfig,
-    SymbolicSolver,
+    SymbolicSolver, TestFramework, TestSuiteGenerator,
 };
 pub use config::AutotestConfig;
 
@@ -54,6 +54,12 @@ pub enum Commands {
         /// Maximum coverage-guided feedback iterations
         #[arg(long, default_value_t = 2)]
         max_iterations: usize,
+        /// Emit standalone native test suite files directly from IR scenarios
+        #[arg(long)]
+        emit_tests: bool,
+        /// Output directory for generated native test suites (with --emit-tests)
+        #[arg(long, default_value = "tests/generated")]
+        output_dir: String,
     },
     /// Shortcut to record outcomes in OS sandbox
     Record {
@@ -66,8 +72,27 @@ pub enum Commands {
         #[arg(long, default_value_t = 2)]
         max_iterations: usize,
     },
-    /// Generate native test runner bridge files
-    SyncTests,
+    /// Generate native test runner bridge files (and optionally native test suites with --native)
+    SyncTests {
+        /// Also generate standalone native test suite files directly from IR scenarios
+        #[arg(long)]
+        native: bool,
+        /// Output directory for generated native test suites (with --native)
+        #[arg(long, default_value = "tests/generated")]
+        output_dir: String,
+    },
+    /// Generate standalone native test suites (PHPUnit, Vitest, Jest, Node test) from IR scenarios
+    ExportTests {
+        /// Output directory for generated test suite files
+        #[arg(long, default_value = "tests/generated")]
+        output_dir: String,
+        /// Target framework override (phpunit, phpunit-legacy, vitest, jest, jest-ts, jest-js, node)
+        #[arg(long)]
+        framework: Option<String>,
+        /// Restrict export to matching path prefixes or globs
+        #[arg(long)]
+        include: Vec<String>,
+    },
     /// Verify scenario suite (fails on unresolved stale scenarios or pending staging files)
     Verify,
     /// Approve and merge staged recordings (.autotest.staging.json) into primary scenarios
@@ -94,6 +119,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             exclude,
             coverage_guided,
             max_iterations,
+            emit_tests,
+            output_dir,
         } => {
             handle_generate_with_options(
                 &current_dir,
@@ -106,6 +133,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     exclude,
                     coverage_guided,
                     max_iterations,
+                    emit_tests,
+                    output_dir: Some(output_dir),
                 },
             )?;
         }
@@ -125,11 +154,25 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     exclude: Vec::new(),
                     coverage_guided,
                     max_iterations,
+                    emit_tests: false,
+                    output_dir: None,
                 },
             )?;
         }
-        Commands::SyncTests => {
-            handle_sync_tests(&current_dir)?;
+        Commands::SyncTests { native, output_dir } => {
+            handle_sync_tests_with_options(&current_dir, native, Some(Path::new(&output_dir)))?;
+        }
+        Commands::ExportTests {
+            output_dir,
+            framework,
+            include,
+        } => {
+            handle_export_tests(
+                &current_dir,
+                Some(Path::new(&output_dir)),
+                framework.as_deref(),
+                &include,
+            )?;
         }
         Commands::Verify => {
             handle_verify(&current_dir)?;
@@ -294,6 +337,14 @@ fn should_run_language(dir: &Path, lang_name: &str) -> bool {
 }
 
 pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
+    handle_sync_tests_with_options(dir, false, None)
+}
+
+pub fn handle_sync_tests_with_options(
+    dir: &Path,
+    native: bool,
+    output_dir: Option<&Path>,
+) -> anyhow::Result<()> {
     let config = AutotestConfig::load_from_dir(dir)?;
     let tests_dir = dir.join("tests");
     fs::create_dir_all(&tests_dir)?;
@@ -321,6 +372,10 @@ pub fn handle_sync_tests(dir: &Path) -> anyhow::Result<()> {
         }
         fs::write(&bridge_path, bridge_code)?;
         println!("Generated {} bridge: {}", driver.name(), bridge_path.display());
+    }
+
+    if native {
+        handle_export_tests(dir, output_dir, None, &[])?;
     }
 
     Ok(())
@@ -396,6 +451,8 @@ pub struct GenerateOptions {
     pub exclude: Vec<String>,
     pub coverage_guided: bool,
     pub max_iterations: usize,
+    pub emit_tests: bool,
+    pub output_dir: Option<String>,
 }
 
 pub fn matches_scope_pattern(rel_path: &str, pattern: &str) -> bool {
@@ -893,6 +950,16 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
     // 4. Optional coverage-guided feedback loop
     if opts.coverage_guided {
         coverage_feedback::run_coverage_guided_loop(dir, &config, &project_index, opts.max_iterations)?;
+    }
+
+    // 5. Optionally export native test-framework files from generated/recorded IR
+    if opts.emit_tests {
+        handle_export_tests(
+            dir,
+            opts.output_dir.as_deref().map(Path::new),
+            None,
+            &opts.include,
+        )?;
     }
 
     Ok(())
@@ -1621,4 +1688,177 @@ pub fn handle_approve(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<(
         total_scenarios, total_files
     );
     Ok(())
+}
+
+fn parse_framework_override(raw: &str, src_lower: &str) -> anyhow::Result<TestFramework> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "phpunit" => Ok(TestFramework::PhpUnit),
+        "phpunit-legacy" | "phpunit9" => Ok(TestFramework::PhpUnitLegacy),
+        "vitest" => Ok(TestFramework::Vitest),
+        "jest-ts" => Ok(TestFramework::JestTs),
+        "jest-js" => Ok(TestFramework::JestJs),
+        "jest" => {
+            if src_lower.ends_with(".ts")
+                || src_lower.ends_with(".tsx")
+                || src_lower.ends_with(".mts")
+                || src_lower.ends_with(".cts")
+            {
+                Ok(TestFramework::JestTs)
+            } else {
+                Ok(TestFramework::JestJs)
+            }
+        }
+        "node" | "node-test" | "node:test" => Ok(TestFramework::NodeTest),
+        other => anyhow::bail!(
+            "Unsupported test framework '{}' (expected phpunit, phpunit-legacy, vitest, jest, jest-ts, jest-js, node)",
+            other
+        ),
+    }
+}
+
+fn resolve_framework_for_doc(
+    config: &AutotestConfig,
+    src_file: &str,
+    framework_override: Option<&str>,
+) -> anyhow::Result<Option<TestFramework>> {
+    let lower = src_file.to_ascii_lowercase();
+    if let Some(ov) = framework_override {
+        return Ok(Some(parse_framework_override(ov, &lower)?));
+    }
+    if lower.ends_with(".php") {
+        let fw = config
+            .languages
+            .get("php")
+            .map(|c| c.test_framework.to_ascii_lowercase())
+            .unwrap_or_else(|| "phpunit".to_string());
+        return Ok(Some(if fw.contains("legacy") {
+            TestFramework::PhpUnitLegacy
+        } else {
+            TestFramework::PhpUnit
+        }));
+    }
+    if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+    {
+        let fw = config
+            .languages
+            .get("typescript")
+            .or_else(|| config.languages.get("javascript"))
+            .map(|c| c.test_framework.to_ascii_lowercase())
+            .unwrap_or_else(|| "vitest".to_string());
+        if fw == "vitest" {
+            return Ok(Some(TestFramework::Vitest));
+        }
+        if fw == "node" {
+            return Ok(Some(TestFramework::NodeTest));
+        }
+        if lower.ends_with(".ts")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".mts")
+            || lower.ends_with(".cts")
+        {
+            return Ok(Some(TestFramework::JestTs));
+        }
+        return Ok(Some(TestFramework::JestJs));
+    }
+    Ok(None)
+}
+
+pub fn handle_export_tests(
+    dir: &Path,
+    output_dir: Option<&Path>,
+    framework_override: Option<&str>,
+    include: &[String],
+) -> anyhow::Result<Vec<PathBuf>> {
+    let config = AutotestConfig::load_from_dir(dir)?;
+    let scenario_dir = dir.join(&config.project.scenario_dir);
+    if !scenario_dir.exists() {
+        anyhow::bail!("Scenario directory not found: {}", scenario_dir.display());
+    }
+
+    let (out_rel_dir, abs_out_override): (String, Option<PathBuf>) = match output_dir {
+        Some(p) if p.is_absolute() => {
+            if let Ok(stripped) = p.strip_prefix(dir) {
+                (stripped.to_string_lossy().replace('\\', "/"), None)
+            } else {
+                ("tests/generated".to_string(), Some(p.to_path_buf()))
+            }
+        }
+        Some(p) => (p.to_string_lossy().replace('\\', "/"), None),
+        None => ("tests/generated".to_string(), None),
+    };
+
+    let mut scenario_files = Vec::new();
+    for entry in walkdir::WalkDir::new(&scenario_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy();
+        if fname.ends_with(".autotest.json") && !fname.ends_with(".autotest.staging.json") {
+            scenario_files.push(p.to_path_buf());
+        }
+    }
+    scenario_files.sort();
+
+    let mut written_files = Vec::new();
+    let mut total_scenarios = 0usize;
+
+    for sf in scenario_files {
+        let content = fs::read_to_string(&sf)?;
+        let doc: ScenarioDocument = serde_json::from_str(&content)?;
+        if !include.is_empty() {
+            let rel_sc = sf
+                .strip_prefix(&scenario_dir)
+                .unwrap_or(&sf)
+                .to_string_lossy()
+                .to_string();
+            let matched = include.iter().any(|pat| {
+                matches_scope_pattern(&doc.source.file, pat) || matches_scope_pattern(&rel_sc, pat)
+            });
+            if !matched {
+                continue;
+            }
+        }
+
+        let Some(fw) = resolve_framework_for_doc(&config, &doc.source.file, framework_override)? else {
+            continue;
+        };
+
+        let Some(generated) = TestSuiteGenerator::generate_for_document(&doc, fw, &out_rel_dir) else {
+            continue;
+        };
+
+        let target_path = if let Some(ref abs_base) = abs_out_override {
+            let inner_rel = Path::new(&generated.relative_path)
+                .strip_prefix(&out_rel_dir)
+                .unwrap_or_else(|_| Path::new(&generated.relative_path));
+            abs_base.join(inner_rel)
+        } else {
+            dir.join(&generated.relative_path)
+        };
+
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&target_path, &generated.content)?;
+        total_scenarios += doc.targets.iter().map(|t| t.scenarios.len()).sum::<usize>();
+        written_files.push(target_path);
+    }
+
+    println!(
+        "Exported {} native test file(s) covering {} scenario(s).",
+        written_files.len(),
+        total_scenarios
+    );
+    Ok(written_files)
 }

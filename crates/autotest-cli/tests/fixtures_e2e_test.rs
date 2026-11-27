@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use autotest_cli::{
-    handle_approve, handle_generate, handle_sync_tests, handle_verify, AutotestConfig,
+    handle_approve, handle_export_tests, handle_generate, handle_sync_tests, handle_verify,
+    AutotestConfig,
 };
 use autotest_core::ScenarioDocument;
 
@@ -97,6 +98,25 @@ fn e2e_fixture_js_esm_full_offline_pipeline() {
         "node --test on js-esm failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    let exported = handle_export_tests(dir, Some(Path::new("tests/generated")), None, &[])
+        .expect("export-tests on js-esm");
+    assert!(!exported.is_empty(), "expected exported .test.mjs files");
+    let mut node_args = vec!["--test".to_string()];
+    for p in &exported {
+        node_args.push(p.to_string_lossy().to_string());
+    }
+    let exported_out = Command::new("node")
+        .args(&node_args)
+        .current_dir(dir)
+        .output()
+        .expect("run node --test on generated js-esm suites");
+    assert!(
+        exported_out.status.success(),
+        "node --test on exported suites failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&exported_out.stdout),
+        String::from_utf8_lossy(&exported_out.stderr)
     );
 }
 
@@ -208,6 +228,29 @@ echo "PHP_OK:" . $tc->assertions . "\n";
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+
+    let php_exported = handle_export_tests(dir, Some(Path::new("tests/generated")), None, &[])
+        .expect("export-tests on php-basic");
+    assert!(!php_exported.is_empty(), "expected exported PHPUnit test files");
+    let mut combined_php = String::new();
+    for p in &php_exported {
+        let lint = Command::new("php")
+            .args(["-l", &p.to_string_lossy()])
+            .current_dir(dir)
+            .output()
+            .expect("php -l generated suite");
+        assert!(
+            lint.status.success(),
+            "php -l failed for {}:\n{}",
+            p.display(),
+            String::from_utf8_lossy(&lint.stderr)
+        );
+        combined_php.push_str(&fs::read_to_string(p).unwrap());
+    }
+    assert!(combined_php.contains("public function test_"));
+    assert!(combined_php.contains("Money::of("));
+    assert!(combined_php.contains("BracketFormatter"));
+    assert!(combined_php.contains("$this->assert"));
 }
 
 #[test]
@@ -253,4 +296,25 @@ fn e2e_fixture_ts_advanced_generation_and_rpc() {
         .targets
         .iter()
         .any(|t| t.id == "StrictPolicy.threshold" && !t.scenarios.is_empty()));
+
+    let vitest_files = handle_export_tests(dir, Some(Path::new("tests/generated")), None, &[])
+        .expect("export-tests vitest on ts-advanced");
+    assert!(!vitest_files.is_empty());
+    let vitest_src = fs::read_to_string(&vitest_files[0]).unwrap();
+    assert!(vitest_src.contains("describe("));
+    assert!(vitest_src.contains("it("));
+    assert!(vitest_src.contains("vi.fn()") || vitest_src.contains("expect("));
+
+    let jest_files = handle_export_tests(
+        dir,
+        Some(Path::new("tests/generated-jest")),
+        Some("jest"),
+        &[],
+    )
+    .expect("export-tests jest on ts-advanced");
+    assert!(!jest_files.is_empty());
+    let jest_src = fs::read_to_string(&jest_files[0]).unwrap();
+    assert!(jest_src.contains("describe("));
+    assert!(jest_src.contains("it("));
+    assert!(jest_src.contains("jest.fn()") || jest_src.contains("expect("));
 }
