@@ -185,24 +185,124 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_config_or_build_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.contains(".config.")
+        || lower.starts_with("gulpfile.")
+        || lower.starts_with("gruntfile.")
+        || lower.starts_with("build-utils.")
+        || lower.starts_with(".eslintrc.")
+        || lower.starts_with(".prettierrc.")
+        || (lower.starts_with("tsconfig") && lower.ends_with(".json"))
+        || lower.starts_with("webpack.")
+        || lower.starts_with("rollup.")
+}
+
+pub(crate) fn dir_contains_source_files_with_exts(dir: &Path, exts: &[&str]) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    for entry in walkdir::WalkDir::new(dir)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !name.starts_with('.')
+                && !matches!(
+                    name.as_ref(),
+                    "node_modules"
+                        | "vendor"
+                        | "dist"
+                        | "build"
+                        | "coverage"
+                        | "target"
+                        | "tests"
+                        | "test"
+                        | "__tests__"
+                        | "docs"
+                        | "doc"
+                        | "examples"
+                        | "e2e"
+                )
+        })
+        .filter_map(|e| e.ok())
+    {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy();
+        let lower = fname.to_ascii_lowercase();
+        if is_config_or_build_filename(&lower)
+            || lower.ends_with(".d.ts")
+            || lower.contains(".test.")
+            || lower.contains(".spec.")
+            || lower.contains(".min.")
+            || fname.ends_with("Test.php")
+        {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if exts.contains(&ext.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn detect_source_roots(dir: &Path) -> Vec<String> {
     let mut roots = Vec::new();
+    let known_source_exts = [
+        "php", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py", "go", "rs", "rb",
+        "java", "kt", "cs",
+    ];
 
-    // 1. Monorepo pattern: packages/*/src or packages/*
-    let packages_dir = dir.join("packages");
-    if packages_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&packages_dir) {
-            for entry in entries.filter_map(|e| e.ok()) {
-                let p = entry.path();
-                if p.is_dir() {
-                    let pkg_name = entry.file_name().to_string_lossy().to_string();
-                    if p.join("src").is_dir() {
-                        roots.push(format!("packages/{}/src", pkg_name));
-                    } else if p.join("lib").is_dir() {
-                        roots.push(format!("packages/{}/lib", pkg_name));
-                    } else {
-                        roots.push(format!("packages/{}", pkg_name));
-                    }
+    // 1. Monorepo patterns: packages/* or pkgs/* (sorted deterministically)
+    for container in ["packages", "pkgs"] {
+        let container_dir = dir.join(container);
+        if !container_dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&container_dir) {
+            let mut subdirs: Vec<String> = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            subdirs.sort();
+            for pkg_name in subdirs {
+                let low = pkg_name.to_ascii_lowercase();
+                if pkg_name.starts_with('.')
+                    || matches!(
+                        low.as_str(),
+                        "docs"
+                            | "doc"
+                            | "dev"
+                            | "benchmarks"
+                            | "benchmark"
+                            | "examples"
+                            | "example"
+                            | "e2e"
+                            | "scripts"
+                            | "tmp"
+                            | "coverage"
+                            | "dist"
+                            | "build"
+                    )
+                {
+                    continue;
+                }
+                let p = container_dir.join(&pkg_name);
+                if p.join("src").is_dir() {
+                    roots.push(format!("{}/{}/src", container, pkg_name));
+                } else if p.join("lib").is_dir() {
+                    roots.push(format!("{}/{}/lib", container, pkg_name));
+                } else if dir_contains_source_files_with_exts(&p, &known_source_exts) {
+                    roots.push(format!("{}/{}", container, pkg_name));
                 }
             }
         }
@@ -218,16 +318,24 @@ pub fn detect_source_roots(dir: &Path) -> Vec<String> {
         roots.push("lib".to_string());
     }
 
-    // 3b. Common framework source roots (lambdas, renderer, app)
+    // 3b. Common framework source roots (lambdas, renderer + companion dirs, app)
     if roots.is_empty() {
         for candidate in ["lambdas", "renderer", "app"] {
             if dir.join(candidate).is_dir() {
                 roots.push(candidate.to_string());
             }
         }
+        if roots.iter().any(|r| r == "renderer") {
+            let js_exts = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+            for companion in ["components", "assets/js"] {
+                if dir_contains_source_files_with_exts(&dir.join(companion), &js_exts) {
+                    roots.push(companion.to_string());
+                }
+            }
+        }
     }
 
-    // 4. Fallback to root "." if source files exist at root
+    // 4. Fallback to root "." if actual non-config source files exist at root
     if roots.is_empty() {
         let mut known_exts: HashSet<String> = ["py", "go", "rs", "rb", "java", "kt", "cs"]
             .iter()
@@ -251,7 +359,23 @@ pub fn detect_source_roots(dir: &Path) -> Vec<String> {
             let has_root_sources = entries.filter_map(|e| e.ok()).any(|e| {
                 let p = e.path();
                 if p.is_file() {
-                    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let fname = e.file_name().to_string_lossy().to_string();
+                    let lower = fname.to_ascii_lowercase();
+                    if fname.starts_with('.')
+                        || is_config_or_build_filename(&lower)
+                        || lower.ends_with(".d.ts")
+                        || lower.contains(".test.")
+                        || lower.contains(".spec.")
+                        || lower.contains(".min.")
+                        || fname.ends_with("Test.php")
+                    {
+                        return false;
+                    }
+                    let ext = p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     known_exts.contains(&ext)
                 } else {
                     false
@@ -1861,4 +1985,42 @@ pub fn handle_export_tests(
         total_scenarios
     );
     Ok(written_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_source_roots_handles_pkgs_companions_and_ignores_root_configs() {
+        // 1. pkgs/ monorepo (like date-fns) skips docs/dev and sorts deterministically
+        let tmp_pkgs = tempfile::tempdir().unwrap();
+        let d1 = tmp_pkgs.path();
+        fs::create_dir_all(d1.join("pkgs/utc/src")).unwrap();
+        fs::create_dir_all(d1.join("pkgs/core/src")).unwrap();
+        fs::create_dir_all(d1.join("pkgs/docs")).unwrap();
+        fs::create_dir_all(d1.join("pkgs/dev")).unwrap();
+        fs::write(d1.join("pkgs/docs/readme.md"), "docs").unwrap();
+        let roots_pkgs = detect_source_roots(d1);
+        assert_eq!(roots_pkgs, vec!["pkgs/core/src", "pkgs/utc/src"]);
+
+        // 2. renderer + components + assets/js (like bnn-de-templates)
+        let tmp_ren = tempfile::tempdir().unwrap();
+        let d2 = tmp_ren.path();
+        fs::create_dir_all(d2.join("renderer")).unwrap();
+        fs::create_dir_all(d2.join("components")).unwrap();
+        fs::create_dir_all(d2.join("assets/js")).unwrap();
+        fs::write(d2.join("components/Button.ts"), "export const x = 1;").unwrap();
+        fs::write(d2.join("assets/js/main.js"), "export function init() {}").unwrap();
+        let roots_ren = detect_source_roots(d2);
+        assert_eq!(roots_ren, vec!["renderer", "components", "assets/js"]);
+
+        // 3. Config-only root files do not trigger "." fallback
+        let tmp_cfg = tempfile::tempdir().unwrap();
+        let d3 = tmp_cfg.path();
+        fs::write(d3.join("jest.config.js"), "module.exports = {};").unwrap();
+        fs::write(d3.join("gulpfile.mjs"), "export default {};").unwrap();
+        let roots_cfg = detect_source_roots(d3);
+        assert_eq!(roots_cfg, vec!["src"]);
+    }
 }

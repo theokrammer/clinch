@@ -1,9 +1,45 @@
 pub struct EntrypointScaffolder;
 
+fn php_project_root_expr(bridge_depth: usize) -> String {
+    match bridge_depth {
+        0 => "__DIR__".to_string(),
+        1 => "dirname(__DIR__)".to_string(),
+        n => format!("dirname(__DIR__, {})", n),
+    }
+}
+
+fn js_project_root_expr(bridge_depth: usize) -> String {
+    if bridge_depth == 0 {
+        "__dirname".to_string()
+    } else {
+        let ups = vec![".."; bridge_depth].join("/");
+        format!("path.resolve(__dirname, '{}')", ups)
+    }
+}
+
+fn js_scenario_dir_expr(bridge_depth: usize, scenario_dir: &str) -> String {
+    let clean = scenario_dir.trim_start_matches('/');
+    if bridge_depth == 0 {
+        format!("path.resolve(__dirname, '{}')", clean)
+    } else {
+        let ups = vec![".."; bridge_depth].join("/");
+        if clean.is_empty() {
+            format!("path.resolve(__dirname, '{}')", ups)
+        } else {
+            format!("path.resolve(__dirname, '{}/{}')", ups, clean)
+        }
+    }
+}
+
 impl EntrypointScaffolder {
     /// Generates PHPUnit test bridge with #[DataProvider]
     /// Supports targeted execution via AUTOTEST_FILE and optional AUTOTEST_INDEX env vars.
     pub fn generate_phpunit_bridge(scenario_dir: &str) -> String {
+        Self::generate_phpunit_bridge_with_depth(scenario_dir, 1)
+    }
+
+    pub fn generate_phpunit_bridge_with_depth(scenario_dir: &str, bridge_depth: usize) -> String {
+        let root_expr = php_project_root_expr(bridge_depth);
         format!(
             r#"<?php
 declare(strict_types=1);
@@ -39,7 +75,7 @@ final class AutotestBridgeTest extends TestCase
      */
     public static function collectScenarios(?string $filePath = null, ?int $index = null): array
     {{
-        $projectRoot = dirname(__DIR__);
+        $projectRoot = {root_expr};
         $dir = $projectRoot . '/{scenario_dir}';
         $files = [];
 
@@ -93,13 +129,21 @@ final class AutotestBridgeTest extends TestCase
     }}
 }}
 "#,
+            root_expr = root_expr,
             scenario_dir = scenario_dir.trim_start_matches('/')
         )
     }
 
     /// PHPUnit < 10 variant: uses the `@dataProvider` docblock instead of the `#[DataProvider]` attribute.
     pub fn generate_phpunit_bridge_legacy(scenario_dir: &str) -> String {
-        Self::generate_phpunit_bridge(scenario_dir).replace(
+        Self::generate_phpunit_bridge_legacy_with_depth(scenario_dir, 1)
+    }
+
+    pub fn generate_phpunit_bridge_legacy_with_depth(
+        scenario_dir: &str,
+        bridge_depth: usize,
+    ) -> String {
+        Self::generate_phpunit_bridge_with_depth(scenario_dir, bridge_depth).replace(
             "#[DataProvider('scenarioProvider')]",
             "/**\n     * @dataProvider scenarioProvider\n     */",
         )
@@ -107,6 +151,12 @@ final class AutotestBridgeTest extends TestCase
 
     /// Plain-JavaScript (CommonJS) Jest bridge for repos without TypeScript/Babel-TS support.
     pub fn generate_jest_js_bridge(scenario_dir: &str) -> String {
+        Self::generate_jest_js_bridge_with_depth(scenario_dir, 1)
+    }
+
+    pub fn generate_jest_js_bridge_with_depth(scenario_dir: &str, bridge_depth: usize) -> String {
+        let project_root_expr = js_project_root_expr(bridge_depth);
+        let scenario_dir_expr = js_scenario_dir_expr(bridge_depth, scenario_dir);
         format!(
             r#"const fs = require('node:fs');
 const path = require('node:path');
@@ -115,7 +165,7 @@ const {{ executeAutotestScenario }} = require('@autotest/jest');
 function collectScenarios(dir, fileFilter, indexFilter) {{
   const files = [];
   if (fileFilter) {{
-    const projectRoot = path.resolve(__dirname, '..');
+    const projectRoot = {project_root_expr};
     const candidates = [fileFilter, path.resolve(projectRoot, fileFilter), path.resolve(dir, fileFilter)];
     const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
     if (!found) {{
@@ -157,7 +207,7 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
   return results;
 }}
 
-const scenarioDir = path.resolve(__dirname, '../{scenario_dir}');
+const scenarioDir = {scenario_dir_expr};
 const fileFilter = process.env.AUTOTEST_FILE || undefined;
 const indexFilter = process.env.AUTOTEST_INDEX !== undefined && process.env.AUTOTEST_INDEX !== ''
   ? Number.parseInt(process.env.AUTOTEST_INDEX, 10)
@@ -173,13 +223,24 @@ describe('Autotest Scenarios', () => {{
   }});
 }});
 "#,
-            scenario_dir = scenario_dir.trim_start_matches('/')
+            project_root_expr = project_root_expr,
+            scenario_dir_expr = scenario_dir_expr
         )
     }
 
     /// Generates TypeScript / Vitest / Jest test bridge with test.each
     /// Supports targeted execution via AUTOTEST_FILE and optional AUTOTEST_INDEX env vars.
     pub fn generate_ts_bridge(scenario_dir: &str, is_vitest: bool) -> String {
+        Self::generate_ts_bridge_with_depth(scenario_dir, is_vitest, 1)
+    }
+
+    pub fn generate_ts_bridge_with_depth(
+        scenario_dir: &str,
+        is_vitest: bool,
+        bridge_depth: usize,
+    ) -> String {
+        let project_root_expr = js_project_root_expr(bridge_depth);
+        let scenario_dir_expr = js_scenario_dir_expr(bridge_depth, scenario_dir);
         let runner_import = if is_vitest {
             "import { describe, it, expect, vi } from 'vitest';"
         } else {
@@ -200,7 +261,7 @@ import {{ executeAutotestScenario }} from '@autotest/jest';
 function collectScenarios(dir: string, fileFilter?: string, indexFilter?: number): Array<[string, any, string]> {{
   const files: string[] = [];
   if (fileFilter) {{
-    const projectRoot = path.resolve(__dirname, '..');
+    const projectRoot = {project_root_expr};
     const candidates = [fileFilter, path.resolve(projectRoot, fileFilter), path.resolve(dir, fileFilter)];
     const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
     if (!found) {{
@@ -242,7 +303,7 @@ function collectScenarios(dir: string, fileFilter?: string, indexFilter?: number
   return results;
 }}
 
-const scenarioDir = path.resolve(__dirname, '../{scenario_dir}');
+const scenarioDir = {scenario_dir_expr};
 const fileFilter = process.env.AUTOTEST_FILE || undefined;
 const indexFilter = process.env.AUTOTEST_INDEX !== undefined && process.env.AUTOTEST_INDEX !== ''
   ? Number.parseInt(process.env.AUTOTEST_INDEX, 10)
@@ -260,13 +321,20 @@ describe('Autotest Scenarios', () => {{
 "#,
             runner_import = runner_import,
             load_module_expr = load_module_expr,
-            scenario_dir = scenario_dir.trim_start_matches('/')
+            project_root_expr = project_root_expr,
+            scenario_dir_expr = scenario_dir_expr
         )
     }
 
     /// Generates built-in Node.js test runner (`node --test`) ESM bridge
     /// Supports targeted execution via AUTOTEST_FILE and optional AUTOTEST_INDEX env vars.
     pub fn generate_node_bridge(scenario_dir: &str) -> String {
+        Self::generate_node_bridge_with_depth(scenario_dir, 1)
+    }
+
+    pub fn generate_node_bridge_with_depth(scenario_dir: &str, bridge_depth: usize) -> String {
+        let project_root_expr = js_project_root_expr(bridge_depth);
+        let scenario_dir_expr = js_scenario_dir_expr(bridge_depth, scenario_dir);
         format!(
             r#"import {{ describe, it }} from 'node:test';
 import * as fs from 'node:fs';
@@ -289,7 +357,7 @@ try {{
 function collectScenarios(dir, fileFilter, indexFilter) {{
   const files = [];
   if (fileFilter) {{
-    const projectRoot = path.resolve(__dirname, '..');
+    const projectRoot = {project_root_expr};
     const candidates = [fileFilter, path.resolve(projectRoot, fileFilter), path.resolve(dir, fileFilter)];
     const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
     if (!found) {{
@@ -331,7 +399,7 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
   return results;
 }}
 
-const scenarioDir = path.resolve(__dirname, '../{scenario_dir}');
+const scenarioDir = {scenario_dir_expr};
 const fileFilter = process.env.AUTOTEST_FILE || undefined;
 const indexFilter = process.env.AUTOTEST_INDEX !== undefined && process.env.AUTOTEST_INDEX !== ''
   ? Number.parseInt(process.env.AUTOTEST_INDEX, 10)
@@ -348,22 +416,39 @@ describe('Autotest Scenarios', () => {{
   }}
 }});
 "#,
-            scenario_dir = scenario_dir.trim_start_matches('/')
+            project_root_expr = project_root_expr,
+            scenario_dir_expr = scenario_dir_expr
         )
     }
 
     /// Generates PHPUnit bridge importing an offline vendored hydrator autoloader.
     pub fn generate_phpunit_bridge_vendored(scenario_dir: &str, relative_autoload_path: &str) -> String {
+        Self::generate_phpunit_bridge_vendored_with_depth(scenario_dir, relative_autoload_path, 1)
+    }
+
+    pub fn generate_phpunit_bridge_vendored_with_depth(
+        scenario_dir: &str,
+        relative_autoload_path: &str,
+        bridge_depth: usize,
+    ) -> String {
         let rel = relative_autoload_path.trim_start_matches('/');
         let ns_with_autoload = format!("namespace Tests;\n\nrequire_once __DIR__ . '/{}';\n", rel);
-        Self::generate_phpunit_bridge(scenario_dir)
+        Self::generate_phpunit_bridge_with_depth(scenario_dir, bridge_depth)
             .replacen("namespace Tests;\n", &ns_with_autoload, 1)
     }
 
     /// Generates plain-JS Jest bridge importing an offline vendored hydrator.
     pub fn generate_jest_js_bridge_vendored(scenario_dir: &str, relative_hydrator_path: &str) -> String {
+        Self::generate_jest_js_bridge_vendored_with_depth(scenario_dir, relative_hydrator_path, 1)
+    }
+
+    pub fn generate_jest_js_bridge_vendored_with_depth(
+        scenario_dir: &str,
+        relative_hydrator_path: &str,
+        bridge_depth: usize,
+    ) -> String {
         let spec = Self::relative_js_specifier(relative_hydrator_path);
-        Self::generate_jest_js_bridge(scenario_dir)
+        Self::generate_jest_js_bridge_with_depth(scenario_dir, bridge_depth)
             .replacen("require('@autotest/jest')", &format!("require('{}')", spec), 1)
     }
 
@@ -373,15 +458,32 @@ describe('Autotest Scenarios', () => {{
         is_vitest: bool,
         relative_hydrator_path: &str,
     ) -> String {
+        Self::generate_ts_bridge_vendored_with_depth(scenario_dir, is_vitest, relative_hydrator_path, 1)
+    }
+
+    pub fn generate_ts_bridge_vendored_with_depth(
+        scenario_dir: &str,
+        is_vitest: bool,
+        relative_hydrator_path: &str,
+        bridge_depth: usize,
+    ) -> String {
         let spec = Self::relative_js_specifier(relative_hydrator_path);
-        Self::generate_ts_bridge(scenario_dir, is_vitest)
+        Self::generate_ts_bridge_with_depth(scenario_dir, is_vitest, bridge_depth)
             .replacen("from '@autotest/jest'", &format!("from '{}'", spec), 1)
     }
 
     /// Generates Node built-in test runner bridge importing an offline vendored hydrator.
     pub fn generate_node_bridge_vendored(scenario_dir: &str, relative_hydrator_path: &str) -> String {
+        Self::generate_node_bridge_vendored_with_depth(scenario_dir, relative_hydrator_path, 1)
+    }
+
+    pub fn generate_node_bridge_vendored_with_depth(
+        scenario_dir: &str,
+        relative_hydrator_path: &str,
+        bridge_depth: usize,
+    ) -> String {
         let spec = Self::relative_js_specifier(relative_hydrator_path);
-        Self::generate_node_bridge(scenario_dir)
+        Self::generate_node_bridge_with_depth(scenario_dir, bridge_depth)
             .replacen("require('@autotest/jest')", &format!("require('{}')", spec), 1)
     }
 
@@ -447,5 +549,23 @@ mod tests {
 
         let node_esm = EntrypointScaffolder::generate_node_bridge("tests/scenarios");
         assert!(node_esm.contains(r"!/\.(?:[mc]?[jt]sx?)$/.test(srcFile)"));
+    }
+
+    #[test]
+    fn test_bridge_project_root_depth_0_1_2() {
+        let php0 = EntrypointScaffolder::generate_phpunit_bridge_with_depth("tests/scenarios", 0);
+        assert!(php0.contains("$projectRoot = __DIR__;"));
+        let php2 = EntrypointScaffolder::generate_phpunit_bridge_with_depth("tests/scenarios", 2);
+        assert!(php2.contains("$projectRoot = dirname(__DIR__, 2);"));
+
+        let ts0 = EntrypointScaffolder::generate_ts_bridge_with_depth("tests/scenarios", false, 0);
+        assert!(ts0.contains("const projectRoot = __dirname;"));
+        assert!(ts0.contains("const scenarioDir = path.resolve(__dirname, 'tests/scenarios');"));
+        let ts2 = EntrypointScaffolder::generate_ts_bridge_with_depth("tests/scenarios", true, 2);
+        assert!(ts2.contains("const projectRoot = path.resolve(__dirname, '../..');"));
+        assert!(ts2.contains("const scenarioDir = path.resolve(__dirname, '../../tests/scenarios');"));
+
+        let node2 = EntrypointScaffolder::generate_node_bridge_with_depth("tests/scenarios", 2);
+        assert!(node2.contains("const scenarioDir = path.resolve(__dirname, '../../tests/scenarios');"));
     }
 }
