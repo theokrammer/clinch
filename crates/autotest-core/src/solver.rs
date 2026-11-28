@@ -10,12 +10,22 @@ use crate::ir::{
 use crate::language::LanguageProfile;
 use crate::project_index::{invalid_sample_from_regex, ClassIndexEntry, ClassPropMethodEntry, ProjectIndex};
 
-const MAX_SCENARIOS_PER_TARGET: usize = 28;
+const DEFAULT_MAX_SCENARIOS: usize = 28;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SolverProfile {
+    Smoke,
+    #[default]
+    Standard,
+    Exhaustive,
+}
 
 #[derive(Debug, Clone)]
 pub struct SolverConfig {
     pub max_depth: usize,
     pub max_loop_unroll: usize,
+    pub max_scenarios_per_target: usize,
+    pub profile: SolverProfile,
 }
 
 impl Default for SolverConfig {
@@ -23,6 +33,8 @@ impl Default for SolverConfig {
         Self {
             max_depth: 8,
             max_loop_unroll: 2,
+            max_scenarios_per_target: DEFAULT_MAX_SCENARIOS,
+            profile: SolverProfile::Standard,
         }
     }
 }
@@ -60,6 +72,7 @@ impl SymbolicSolver {
 
         let profile = LanguageProfile::infer(source_file, &target.id);
         let max_depth = self.config.max_depth.min(4);
+        let max_scenarios = self.config.max_scenarios_per_target.max(1);
         let mut scenarios = Vec::new();
         let mut seen_fps: HashSet<String> = HashSet::new();
         let target_prefix = target.id.replace("::", "_").replace('\\', "_").replace('.', "_");
@@ -197,9 +210,187 @@ impl SymbolicSolver {
                     expected_events: Vec::new(),
                 },
             },
-            MAX_SCENARIOS_PER_TARGET,
+            max_scenarios,
         );
 
+        if self.config.profile == SolverProfile::Smoke {
+            // Curated smoke suite: nominal + at most 1 negative/guard + 1 mocked dependency (+ fallback alt)
+            'smoke_neg: for param in &target.signature.parameters {
+                for constraint in &param.constraints {
+                    if let Some((invalid_val, exc_name)) =
+                        generate_negative_sample(&param.param_type, constraint, &profile)
+                    {
+                        let mut inputs = Map::new();
+                        for other in &target.signature.parameters {
+                            if other.name == param.name {
+                                inputs.insert(param.name.clone(), invalid_val.clone());
+                            } else {
+                                inputs.insert(
+                                    other.name.clone(),
+                                    boundary_inputs.get(&other.name).cloned().unwrap_or_else(|| {
+                                        synthesize_value_for_param(
+                                            other,
+                                            index,
+                                            source_file,
+                                            false,
+                                            &profile,
+                                            0,
+                                            max_depth,
+                                        )
+                                    }),
+                                );
+                            }
+                        }
+                        if push_unique_scenario(
+                            &mut scenarios,
+                            &mut seen_fps,
+                            ScenarioDefinition {
+                                name: format!(
+                                    "{}_guard_{}_{}_throws",
+                                    target_prefix,
+                                    param.name,
+                                    sanitize_tag(constraint)
+                                ),
+                                mode: ScenarioMode::SymbolicContract,
+                                locked: false,
+                                stale: false,
+                                tags: vec!["guard_clause".to_string(), "negative".to_string()],
+                                mocks: Vec::new(),
+                                setup_calls: Vec::new(),
+                                post_calls: Vec::new(),
+                                invoke_returned_args: None,
+                                factory: default_factory.clone(),
+                                concrete_class: None,
+                                concrete_source_file: None,
+                                constructor_overrides: BTreeMap::new(),
+                                metadata_seeds: Vec::new(),
+                                seams: SeamConfig::default(),
+                                inputs: Value::Object(inputs),
+                                expected: ExpectedOutcome {
+                                    outcome: OutcomeKind::Exception,
+                                    expected_type: None,
+                                    value: None,
+                                    exception_type: Some(exc_name),
+                                    message_contains: Some(param.name.clone()),
+                                    expected_events: Vec::new(),
+                                },
+                            },
+                            max_scenarios,
+                        ) {
+                            break 'smoke_neg;
+                        }
+                    }
+                }
+            }
+
+            if !target.signature.constructor_args.is_empty() {
+                let mut unique_effects: Vec<(&str, &str, Option<&str>)> = Vec::new();
+                let mut seen_targets = HashSet::new();
+                for eff in &target.detected_side_effects {
+                    if eff.mockable
+                        && (eff.effect_type == "interface_call" || eff.effect_type == "service_call")
+                        && seen_targets.insert(eff.target.clone())
+                    {
+                        let (dep_name, dep_method) = eff
+                            .target
+                            .split_once('.')
+                            .or_else(|| eff.target.split_once("::"))
+                            .unwrap_or(("", eff.target.as_str()));
+                        let dep_type = target
+                            .signature
+                            .constructor_args
+                            .iter()
+                            .find(|p| p.name == dep_name)
+                            .map(|p| p.param_type.as_str())
+                            .unwrap_or("");
+                        let ret_type = if !dep_type.is_empty() {
+                            index.resolve_method_return_type(dep_type, dep_method)
+                        } else {
+                            None
+                        };
+                        unique_effects.push((eff.target.as_str(), dep_method, ret_type));
+                    }
+                }
+                if !unique_effects.is_empty() {
+                    let inline_mocks: Vec<MockReferenceOrInline> = unique_effects
+                        .iter()
+                        .map(|(eff_target, dep_method, ret_ty)| {
+                            let mock_ret = if let Some(rt) = ret_ty {
+                                synthesize_value_for_type(
+                                    rt,
+                                    dep_method,
+                                    index,
+                                    source_file,
+                                    true,
+                                    &profile,
+                                    0,
+                                    max_depth,
+                                )
+                            } else {
+                                synthesize_mock_return_for_target(eff_target)
+                            };
+                            make_inline_mock(eff_target, mock_ret)
+                        })
+                        .collect();
+                    push_unique_scenario(
+                        &mut scenarios,
+                        &mut seen_fps,
+                        ScenarioDefinition {
+                            name: format!("{}_with_mocked_dep", target_prefix),
+                            mode: ScenarioMode::SymbolicContract,
+                            locked: false,
+                            stale: false,
+                            tags: vec!["mocked_dependency".to_string(), "branch_coverage".to_string()],
+                            mocks: inline_mocks,
+                            setup_calls: Vec::new(),
+                            post_calls: Vec::new(),
+                            invoke_returned_args: None,
+                            factory: default_factory.clone(),
+                            concrete_class: None,
+                            concrete_source_file: None,
+                            constructor_overrides: BTreeMap::new(),
+                            metadata_seeds: Vec::new(),
+                            seams: SeamConfig::default(),
+                            inputs: Value::Object(boundary_inputs.clone()),
+                            expected: ExpectedOutcome {
+                                outcome: OutcomeKind::Return,
+                                expected_type: target.signature.return_type.clone(),
+                                value: target.signature.return_type.as_deref().map(default_return_for_type),
+                                exception_type: None,
+                                message_contains: None,
+                                expected_events: Vec::new(),
+                            },
+                        },
+                        max_scenarios,
+                    );
+                }
+            }
+
+            if scenarios.len() <= 1 {
+                let (alt_inputs, _) = self.generate_boundary_inputs_with_index(
+                    &target.signature.parameters,
+                    true,
+                    index,
+                    source_file,
+                    &profile,
+                );
+                if !alt_inputs.is_empty() && alt_inputs != boundary_inputs {
+                    push_unique_scenario(
+                        &mut scenarios,
+                        &mut seen_fps,
+                        make_simple_scenario(
+                            format!("{}_boundary_alt", target_prefix),
+                            vec!["boundary".to_string(), "branch_coverage".to_string()],
+                            default_factory.clone(),
+                            BTreeMap::new(),
+                            Value::Object(alt_inputs),
+                            target.signature.return_type.as_deref(),
+                        ),
+                        max_scenarios,
+                    );
+                }
+            }
+        } else {
         // 1b. Contrasting boundary scenario
         let (mut alt_inputs, _) = self.generate_boundary_inputs_with_index(
             &target.signature.parameters,
@@ -253,7 +444,7 @@ impl SymbolicSolver {
                         expected_events: Vec::new(),
                     },
                 },
-                MAX_SCENARIOS_PER_TARGET,
+                max_scenarios,
             );
         }
 
@@ -289,7 +480,7 @@ impl SymbolicSolver {
                                         Value::Object(inputs),
                                         target.signature.return_type.as_deref(),
                                     ),
-                                    MAX_SCENARIOS_PER_TARGET,
+                                    max_scenarios,
                                 );
                             }
                         }
@@ -331,7 +522,7 @@ impl SymbolicSolver {
                             Value::Object(inputs),
                             target.signature.return_type.as_deref(),
                         ),
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     );
                 }
             }
@@ -360,7 +551,7 @@ impl SymbolicSolver {
                         Value::Object(boundary_inputs.clone()),
                         target.signature.return_type.as_deref(),
                     ),
-                    MAX_SCENARIOS_PER_TARGET,
+                    max_scenarios,
                 );
             }
         }
@@ -409,7 +600,7 @@ impl SymbolicSolver {
                             expected_events: Vec::new(),
                         },
                     },
-                    MAX_SCENARIOS_PER_TARGET,
+                    max_scenarios,
                 );
                 if (!alt_inputs.is_empty() && alt_inputs != boundary_inputs) || alt_ret_args != nominal_ret_args {
                     let alt_in = if !alt_inputs.is_empty() {
@@ -446,7 +637,7 @@ impl SymbolicSolver {
                                 expected_events: Vec::new(),
                             },
                         },
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     );
                 }
             } else {
@@ -479,7 +670,7 @@ impl SymbolicSolver {
                             expected_events: Vec::new(),
                         },
                     },
-                    MAX_SCENARIOS_PER_TARGET,
+                    max_scenarios,
                 );
                 if !alt_inputs.is_empty() && alt_inputs != boundary_inputs {
                     push_unique_scenario(
@@ -511,7 +702,7 @@ impl SymbolicSolver {
                                 expected_events: Vec::new(),
                             },
                         },
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     );
                 }
             }
@@ -579,7 +770,7 @@ impl SymbolicSolver {
                                             expected_events: Vec::new(),
                                         },
                                     },
-                                    MAX_SCENARIOS_PER_TARGET,
+                                    max_scenarios,
                                 );
                             }
                         }
@@ -644,7 +835,7 @@ impl SymbolicSolver {
                                         Value::Object(inputs),
                                         target.signature.return_type.as_deref(),
                                     ),
-                                    MAX_SCENARIOS_PER_TARGET,
+                                    max_scenarios,
                                 );
                             }
                             cmp_count += 1;
@@ -672,7 +863,7 @@ impl SymbolicSolver {
                                 Value::Object(inputs),
                                 target.signature.return_type.as_deref(),
                             ),
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
                 }
@@ -698,7 +889,7 @@ impl SymbolicSolver {
                                 Value::Object(inputs),
                                 target.signature.return_type.as_deref(),
                             ),
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                         branch_count += 1;
                     }
@@ -738,7 +929,7 @@ impl SymbolicSolver {
                             Value::Object(inputs),
                             target.signature.return_type.as_deref(),
                         ),
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     ) {
                         branch_count += 1;
                     }
@@ -766,7 +957,7 @@ impl SymbolicSolver {
                             Value::Object(inputs),
                             target.signature.return_type.as_deref(),
                         ),
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     ) {
                         struct_count += 1;
                     }
@@ -790,7 +981,7 @@ impl SymbolicSolver {
                             Value::Object(inputs),
                             target.signature.return_type.as_deref(),
                         ),
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     );
                 }
             }
@@ -819,7 +1010,7 @@ impl SymbolicSolver {
                         Value::Object(empty_inputs),
                         target.signature.return_type.as_deref(),
                     ),
-                    MAX_SCENARIOS_PER_TARGET,
+                    max_scenarios,
                 );
 
                 let multi_val = multi_element_collection_for_type(
@@ -844,7 +1035,7 @@ impl SymbolicSolver {
                         Value::Object(multi_inputs),
                         target.signature.return_type.as_deref(),
                     ),
-                    MAX_SCENARIOS_PER_TARGET,
+                    max_scenarios,
                 );
             }
         }
@@ -869,7 +1060,7 @@ impl SymbolicSolver {
                                 Value::Object(inputs),
                                 target.signature.return_type.as_deref(),
                             ),
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
                 } else if let Some(arith_expr) = rc.strip_prefix("arith:") {
@@ -889,7 +1080,7 @@ impl SymbolicSolver {
                                 Value::Object(inputs),
                                 target.signature.return_type.as_deref(),
                             ),
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
                 } else if let Some(comp_expr) = rc.strip_prefix("compound:") {
@@ -912,7 +1103,7 @@ impl SymbolicSolver {
                                 Value::Object(inputs),
                                 target.signature.return_type.as_deref(),
                             ),
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
                 }
@@ -1004,7 +1195,7 @@ impl SymbolicSolver {
                             Value::Object(boundary_inputs.clone()),
                             target.signature.return_type.as_deref(),
                         ),
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     ) {
                         ctor_vars += 1;
                     }
@@ -1057,7 +1248,7 @@ impl SymbolicSolver {
                             Value::Object(boundary_inputs.clone()),
                             target.signature.return_type.as_deref(),
                         ),
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     ) {
                         f_vars += 1;
                     }
@@ -1099,7 +1290,7 @@ impl SymbolicSolver {
                     Value::Object(prop_inputs),
                     target.signature.return_type.as_deref(),
                 ),
-                MAX_SCENARIOS_PER_TARGET,
+                max_scenarios,
             );
         }
 
@@ -1113,6 +1304,7 @@ impl SymbolicSolver {
             source_file,
             &profile,
             max_depth,
+            max_scenarios,
             &mut scenarios,
             &mut seen_fps,
         );
@@ -1190,7 +1382,7 @@ impl SymbolicSolver {
                             expected_events: Vec::new(),
                         },
                     },
-                    MAX_SCENARIOS_PER_TARGET,
+                    max_scenarios,
                 );
 
                 // Sequential multi-return mock scenarios
@@ -1277,7 +1469,7 @@ impl SymbolicSolver {
                                     expected_events: Vec::new(),
                                 },
                             },
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
                 }
@@ -1336,7 +1528,7 @@ impl SymbolicSolver {
                                 expected_events: Vec::new(),
                             },
                         },
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     );
                 }
 
@@ -1397,7 +1589,7 @@ impl SymbolicSolver {
                                     expected_events: Vec::new(),
                                 },
                             },
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
                 }
@@ -1463,7 +1655,7 @@ impl SymbolicSolver {
                                                 expected_events: Vec::new(),
                                             },
                                         },
-                                        MAX_SCENARIOS_PER_TARGET,
+                                        max_scenarios,
                                     );
                                 }
                             }
@@ -1527,7 +1719,7 @@ impl SymbolicSolver {
                                 expected_events: Vec::new(),
                             },
                         },
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     );
                 }
 
@@ -1621,7 +1813,7 @@ impl SymbolicSolver {
                                         expected_events: Vec::new(),
                                     },
                                 },
-                                MAX_SCENARIOS_PER_TARGET,
+                                max_scenarios,
                             );
                         }
                     }
@@ -1704,7 +1896,7 @@ impl SymbolicSolver {
                                     expected_events: Vec::new(),
                                 },
                             },
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
 
@@ -1768,7 +1960,7 @@ impl SymbolicSolver {
                                     expected_events: Vec::new(),
                                 },
                             },
-                            MAX_SCENARIOS_PER_TARGET,
+                            max_scenarios,
                         );
                     }
                 }
@@ -1866,7 +2058,7 @@ impl SymbolicSolver {
                         expected_events: Vec::new(),
                     },
                 },
-                MAX_SCENARIOS_PER_TARGET,
+                max_scenarios,
             );
         }
 
@@ -1932,7 +2124,7 @@ impl SymbolicSolver {
                         expected_events: Vec::new(),
                     },
                 },
-                MAX_SCENARIOS_PER_TARGET,
+                max_scenarios,
             );
         }
 
@@ -1971,7 +2163,7 @@ impl SymbolicSolver {
                         expected_events,
                     },
                 },
-                MAX_SCENARIOS_PER_TARGET,
+                max_scenarios,
             );
         }
 
@@ -2022,10 +2214,11 @@ impl SymbolicSolver {
                                 expected_events: Vec::new(),
                             },
                         },
-                        MAX_SCENARIOS_PER_TARGET,
+                        max_scenarios,
                     );
                 }
             }
+        }
         }
 
         // Bootstrap env vars & constants seeding + branch-driving seam variants
@@ -2092,6 +2285,7 @@ impl SymbolicSolver {
             }
         }
 
+        if self.config.profile != SolverProfile::Smoke {
         for (k, v) in env_branches {
             if base_env_vars.get(&k).map(|s| s.as_str()) == Some(v.as_str()) {
                 continue;
@@ -2131,7 +2325,7 @@ impl SymbolicSolver {
                         expected_events: Vec::new(),
                     },
                 },
-                MAX_SCENARIOS_PER_TARGET,
+                max_scenarios,
             );
         }
 
@@ -2174,8 +2368,9 @@ impl SymbolicSolver {
                         expected_events: Vec::new(),
                     },
                 },
-                MAX_SCENARIOS_PER_TARGET,
+                max_scenarios,
             );
+        }
         }
 
         // Propagate resolved concrete class / constructor overrides / bootstrap seams onto all generated scenarios
@@ -2225,6 +2420,7 @@ impl SymbolicSolver {
         let source_file = doc.source.file.clone();
         let profile = LanguageProfile::infer(&source_file, "");
         let max_depth = self.config.max_depth.min(4);
+        let max_scenarios = self.config.max_scenarios_per_target.max(1);
 
         // Resolve inter-procedural forwarded and scoped lookup-table constraints before solving targets
         for target in &mut doc.targets {
@@ -2308,7 +2504,8 @@ impl SymbolicSolver {
             let base_inputs = target.scenarios[0].inputs.clone();
 
             // A. Single-class multi-mutator chains for reader/getter methods
-            if let Some((cls, method)) = split_class_method(&target.id) {
+            if self.config.profile != SolverProfile::Smoke && target.scenarios.len() < max_scenarios {
+                if let Some((cls, method)) = split_class_method(&target.id) {
                 if is_reader_method(method, &profile) {
                     if let Some(mutators) = class_mutators.get(cls) {
                         let setup_calls: Vec<SetupCall> = mutators
@@ -2355,7 +2552,7 @@ impl SymbolicSolver {
                 }
 
                 // A2. Multi-step ordered property-flow stateful chains (`writes_props` -> `reads_props`, including inherited writers)
-                if !target.reads_props.is_empty() && target.scenarios.len() < MAX_SCENARIOS_PER_TARGET {
+                if !target.reads_props.is_empty() && target.scenarios.len() < max_scenarios {
                     let available = class_prop_methods
                         .get(cls)
                         .cloned()
@@ -2507,6 +2704,7 @@ impl SymbolicSolver {
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -2841,6 +3039,7 @@ fn push_param_override_scenario(
     tags: &[&str],
     default_factory: &Option<SetupCall>,
     return_type: Option<&str>,
+    max_scenarios: usize,
 ) {
     let mut inputs = boundary_inputs.clone();
     inputs.insert(param_name.to_string(), val);
@@ -2855,7 +3054,7 @@ fn push_param_override_scenario(
             Value::Object(inputs),
             return_type,
         ),
-        MAX_SCENARIOS_PER_TARGET,
+        max_scenarios,
     );
 }
 
@@ -2930,6 +3129,7 @@ fn synthesize_branch_polarity_scenarios(
     source_file: &str,
     profile: &LanguageProfile,
     max_depth: usize,
+    max_scenarios: usize,
     scenarios: &mut Vec<ScenarioDefinition>,
     seen_fps: &mut HashSet<String>,
 ) {
@@ -2938,7 +3138,7 @@ fn synthesize_branch_polarity_scenarios(
     let mut opt_toggled = 0usize;
 
     for param in &target.signature.parameters {
-        if scenarios.len() >= MAX_SCENARIOS_PER_TARGET {
+        if scenarios.len() >= max_scenarios {
             break;
         }
         let resolved_cs = index.resolve_dynamic_constraints_for_file(source_file, &param.constraints, 0);
@@ -2988,6 +3188,7 @@ fn synthesize_branch_polarity_scenarios(
                         &["union_variant", "branch_coverage"],
                         default_factory,
                         return_type,
+                        max_scenarios,
                     );
                 }
             }
@@ -3006,6 +3207,7 @@ fn synthesize_branch_polarity_scenarios(
                 &["bool_polarity", "branch_coverage"],
                 default_factory,
                 return_type,
+                max_scenarios,
             );
             bool_flipped += 1;
         }
@@ -3028,6 +3230,7 @@ fn synthesize_branch_polarity_scenarios(
                         &["optional_present", "branch_coverage"],
                         default_factory,
                         return_type,
+                        max_scenarios,
                     );
                     opt_toggled += 1;
                 }
@@ -3048,6 +3251,7 @@ fn synthesize_branch_polarity_scenarios(
                     &["optional_null", "branch_coverage"],
                     default_factory,
                     return_type,
+                    max_scenarios,
                 );
                 opt_toggled += 1;
             }
@@ -3089,6 +3293,7 @@ fn synthesize_branch_polarity_scenarios(
                 &["options_populated", "branch_coverage"],
                 default_factory,
                 return_type,
+                max_scenarios,
             );
             let empty_val = if is_js_automock {
                 let mut undefined_props = Map::new();
@@ -3111,6 +3316,7 @@ fn synthesize_branch_polarity_scenarios(
                 &["options_empty", "branch_coverage"],
                 default_factory,
                 return_type,
+                max_scenarios,
             );
             if let Value::Object(base_obj) = populated {
                 let mut bool_fields = Vec::new();
@@ -3137,6 +3343,7 @@ fn synthesize_branch_polarity_scenarios(
                             &["options_bool_flip", "branch_coverage"],
                             default_factory,
                             return_type,
+                            max_scenarios,
                         );
                     }
                 }
@@ -3168,6 +3375,7 @@ fn synthesize_branch_polarity_scenarios(
                         &["type_guard", "branch_coverage"],
                         default_factory,
                         return_type,
+                        max_scenarios,
                     );
                     push_param_override_scenario(
                         scenarios,
@@ -3179,6 +3387,7 @@ fn synthesize_branch_polarity_scenarios(
                         &["type_guard", "branch_coverage"],
                         default_factory,
                         return_type,
+                        max_scenarios,
                     );
                 } else if let Some(cls) = c.strip_prefix("instanceof:") {
                     let matched = if !profile.supports_date_immutable && cls.eq_ignore_ascii_case("Date") {
@@ -3198,6 +3407,7 @@ fn synthesize_branch_polarity_scenarios(
                         &["instanceof_guard", "branch_coverage"],
                         default_factory,
                         return_type,
+                        max_scenarios,
                     );
                     push_param_override_scenario(
                         scenarios,
@@ -3209,6 +3419,7 @@ fn synthesize_branch_polarity_scenarios(
                         &["instanceof_guard", "branch_coverage"],
                         default_factory,
                         return_type,
+                        max_scenarios,
                     );
                 }
             }
@@ -3226,6 +3437,7 @@ fn synthesize_branch_polarity_scenarios(
                     &["nan_guard", "branch_coverage"],
                     default_factory,
                     return_type,
+                    max_scenarios,
                 );
             }
             let has_date_arm = split_top_level_union(t).iter().any(|arm| {
@@ -3243,6 +3455,7 @@ fn synthesize_branch_polarity_scenarios(
                     &["invalid_date", "branch_coverage"],
                     default_factory,
                     return_type,
+                    max_scenarios,
                 );
             }
         }
@@ -6162,6 +6375,65 @@ mod tests {
         let php_nom = php_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
         assert_eq!(php_nom.seams.constants.get("ROOT"), Some(&json!("/tmp/app/")));
         assert!(php_nom.seams.constants.contains_key("DWH_PROJECT_ID"), "{:?}", php_nom.seams.constants);
+    }
+
+    #[test]
+    fn test_solver_smoke_profile_and_configurable_max_scenarios() {
+        let mut target = make_target(
+            "Billing::charge",
+            vec![
+                ParameterDefinition {
+                    name: "amount".to_string(),
+                    param_type: "int".to_string(),
+                    constraints: vec!["> 0".to_string()],
+                    default_value: None,
+                },
+                ParameterDefinition {
+                    name: "flag".to_string(),
+                    param_type: "bool".to_string(),
+                    constraints: vec![],
+                    default_value: None,
+                },
+            ],
+        );
+        target.signature.constructor_args = vec![ParameterDefinition {
+            name: "gateway".to_string(),
+            param_type: "Gateway".to_string(),
+            constraints: vec![],
+            default_value: None,
+        }];
+        target.detected_side_effects = vec![DetectedSideEffect {
+            effect_type: "interface_call".to_string(),
+            target: "gateway.charge".to_string(),
+            mockable: true,
+        }];
+
+        let smoke_solver = SymbolicSolver::new(SolverConfig {
+            max_scenarios_per_target: 3,
+            profile: SolverProfile::Smoke,
+            ..Default::default()
+        });
+        let smoke_scs = smoke_solver.solve_target_with_index(&target, "src/Billing.php", &ProjectIndex::default());
+        assert!(smoke_scs.len() <= 3, "Smoke profile should be <= 3 scenarios, got {}", smoke_scs.len());
+        assert!(smoke_scs.iter().any(|s| s.name.ends_with("_boundary_nominal")));
+        assert!(
+            smoke_scs.iter().any(|s| s.tags.iter().any(|t| t == "negative")),
+            "Smoke profile should include a negative/guard scenario: {:?}",
+            smoke_scs.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+        assert!(
+            smoke_scs.iter().any(|s| s.name.ends_with("_with_mocked_dep")),
+            "Smoke profile should include a mocked dependency scenario: {:?}",
+            smoke_scs.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+
+        let capped_solver = SymbolicSolver::new(SolverConfig {
+            max_scenarios_per_target: 2,
+            profile: SolverProfile::Standard,
+            ..Default::default()
+        });
+        let capped_scs = capped_solver.solve_target_with_index(&target, "src/Billing.php", &ProjectIndex::default());
+        assert_eq!(capped_scs.len(), 2);
     }
 }
 

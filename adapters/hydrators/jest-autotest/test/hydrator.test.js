@@ -961,5 +961,75 @@ console.log('  Loader $ref resolution tests passed');
   }
   console.log('  ModuleStubber & env_vars top-level cache-bust test passed');
 
+  // V8 coverage, throw_site, mock_trace & prune/orphan-fixture merge test
+  {
+    const tmpCovDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'autotest-cov-trace-'));
+    const origCwd = process.cwd();
+    try {
+      const modJs = path.join(tmpCovDir, 'calc_cov.js');
+      fs.writeFileSync(
+        modJs,
+        `class CalcCov {\n  constructor(dep) { this.dep = dep; }\n  compute(x) {\n    if (x < 0) { throw new Error('neg'); }\n    if (x > 10) { x = 10; }\n    return this.dep.check(x) ? x * 2 : x;\n  }\n}\nmodule.exports = { CalcCov };\n`
+      );
+      const scPath = path.join(tmpCovDir, 'calc_cov.autotest.json');
+      const stPath = path.join(tmpCovDir, 'calc_cov.autotest.staging.json');
+      const scThrow = { name: 'neg', inputs: { x: -1 }, mocks: [], expected: { outcome: 'return' } };
+      const scTrue = { name: 'pos_true', inputs: { x: 4 }, mocks: [{ $ref: '#/fixtures/mock_check' }], expected: { outcome: 'return' } };
+      const scTakenIf = { name: 'pos_taken_if', inputs: { x: 20 }, mocks: [{ $ref: '#/fixtures/mock_check' }], expected: { outcome: 'return' } };
+      fs.writeFileSync(scPath, JSON.stringify({
+        schema_version: '1.0',
+        source: { file: 'calc_cov.js', content_hash: 'sha256:1', analyzer: 'test', dependencies: {} },
+        fixtures: {
+          mock_check: { target: 'dep.check', when_args: [], returns: [{ return: true }] },
+          mock_dead: { target: 'dep.dead', when_args: [], returns: [{ return: false }] },
+        },
+        targets: [{
+          id: 'CalcCov.compute',
+          kind: 'method',
+          signature: {
+            constructor_args: [{ name: 'dep', type: 'Dep' }],
+            parameters: [{ name: 'x', type: 'number' }],
+            return_type: 'number',
+          },
+          detected_side_effects: [],
+          scenarios: [scThrow, scTrue, scTakenIf],
+        }],
+      }, null, 2));
+      process.chdir(tmpCovDir);
+      await executeAutotestScenario(scPath, scThrow, { record: true, coverage: true });
+      await executeAutotestScenario(scPath, scTrue, { record: true, coverage: true });
+      await executeAutotestScenario(scPath, scTakenIf, { record: true, coverage: true });
+      const staged = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+      assert.strictEqual(staged.length, 3);
+      assert(staged[0].throw_site && staged[0].throw_site.endsWith(':4'), `Expected throw_site at line 4, got ${staged[0].throw_site}`);
+      assert.strictEqual(staged[1].mock_trace['dep.check'], 1);
+      assert(staged[1].coverage && staged[1].coverage.driver === 'v8');
+      assert(staged[1].coverage.branches.some(b => b.startsWith('hit:')), 'Expected V8 hit: range tokens');
+      assert(staged[1].coverage.branches.some(b => b.startsWith('skip:')), 'Expected V8 skip: hole token for untaken if');
+      assert(staged[1].coverage.lines.includes(6), `Expected line 6 in JS line hits, got ${JSON.stringify(staged[1].coverage.lines)}`);
+      assert(
+        staged[2].coverage.branches.some(b => b.startsWith('hit:'))
+          && staged[2].coverage.branches.join('|') !== staged[1].coverage.branches.join('|'),
+        'Taken vs skipped if branch must produce distinct V8 hit:/skip: tokens',
+      );
+
+      // Mark neg and pos_taken_if pruned in staging and verify RecorderHook.mergeVerifiedStaging prunes them + mock_dead
+      staged[0].status = 'pruned';
+      staged[1].status = 'kept';
+      staged[2].status = 'pruned';
+      fs.writeFileSync(stPath, JSON.stringify(staged, null, 2));
+      const hookMerge = new RecorderHook();
+      assert.strictEqual(hookMerge.mergeVerifiedStaging(stPath), true);
+      const mergedDoc = JSON.parse(fs.readFileSync(scPath, 'utf8'));
+      assert.deepStrictEqual(mergedDoc.targets[0].scenarios.map(s => s.name), ['pos_true']);
+      assert(!('mock_dead' in mergedDoc.fixtures), 'Orphan fixture should be removed');
+      assert('mock_check' in mergedDoc.fixtures, 'Live fixture should be kept');
+    } finally {
+      process.chdir(origCwd);
+      fs.rmSync(tmpCovDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  JS V8 coverage, throw_site, mock_trace & prune merge tests passed');
+
   console.log('\nAll @autotest/jest hydrator tests passed!');
 })();

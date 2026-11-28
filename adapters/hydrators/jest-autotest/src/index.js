@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { pathToFileURL } = require('url');
+const { pathToFileURL, fileURLToPath } = require('url');
 const { Loader } = require('./Loader');
 const { DtoHydrator } = require('./DtoHydrator');
 const { MockBinder } = require('./MockBinder');
@@ -9,6 +9,216 @@ const { OutcomeAsserter } = require('./OutcomeAsserter');
 const { RecorderHook } = require('./RecorderHook');
 const { SeamController } = require('./SeamController');
 const { ModuleStubber } = require('./ModuleStubber');
+
+class V8CoverageCollector {
+  constructor() {
+    this.session = null;
+    this.enabled = false;
+    this.failed = false;
+    this.needsReset = true;
+    this.lineTableCache = new Map();
+  }
+
+  markDirty() {
+    this.needsReset = true;
+  }
+
+  _post(method, params = {}) {
+    return new Promise((resolve, reject) => {
+      try {
+        this.session.post(method, params, (err, res) => {
+          if (err) reject(err);
+          else resolve(res);
+        });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  async ensureStarted() {
+    if (this.enabled) return true;
+    if (this.failed) return false;
+    try {
+      const inspector = require('node:inspector');
+      this.session = new inspector.Session();
+      this.session.connect();
+      await this._post('Profiler.enable');
+      await this._post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+      this.enabled = true;
+      this.needsReset = true;
+      return true;
+    } catch (_) {
+      this.failed = true;
+      return false;
+    }
+  }
+
+  async resetDelta() {
+    if (!this.enabled || !this.needsReset) return;
+    try {
+      await this._post('Profiler.takePreciseCoverage');
+      this.needsReset = false;
+    } catch (_) {
+    }
+  }
+
+  _normalizeScriptUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    let u = rawUrl.split('?')[0].split('#')[0];
+    if (u.startsWith('file://')) {
+      try {
+        u = fileURLToPath(u);
+      } catch (_) {
+        u = u.slice('file://'.length);
+      }
+    }
+    if (u.startsWith('/@fs/')) {
+      u = u.slice('/@fs'.length);
+    }
+    return u.replace(/\\/g, '/');
+  }
+
+  _getLineStarts(filePath) {
+    if (this.lineTableCache.has(filePath)) {
+      return this.lineTableCache.get(filePath);
+    }
+    try {
+      const text = fs.readFileSync(filePath, 'utf8');
+      const starts = [0];
+      for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) === 10) {
+          starts.push(i + 1);
+        }
+      }
+      this.lineTableCache.set(filePath, starts);
+      return starts;
+    } catch (_) {
+      this.lineTableCache.set(filePath, null);
+      return null;
+    }
+  }
+
+  _offsetToLine(starts, offset) {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (starts[mid] <= offset) {
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return hi + 1;
+  }
+
+  async collectForSource(absSourceFile, relSourceFile) {
+    if (!this.enabled) return null;
+    let res;
+    try {
+      res = await this._post('Profiler.takePreciseCoverage');
+      this.needsReset = false;
+    } catch (_) {
+      return null;
+    }
+    const normAbs = absSourceFile ? absSourceFile.replace(/\\/g, '/') : '';
+    const normRel = relSourceFile ? relSourceFile.replace(/\\/g, '/').replace(/^\.\//, '') : '';
+    const targetBase = path.basename(normAbs || normRel);
+    const isPlainJs = /\.(?:[mc]?js)$/i.test(normAbs || normRel);
+    const lineStarts = isPlainJs && normAbs ? this._getLineStarts(normAbs) : null;
+
+    const branchSet = new Set();
+    const lineSet = new Set();
+    for (const script of (res && res.result) || []) {
+      if (!script.url || (targetBase && !script.url.includes(targetBase))) continue;
+      const sUrl = this._normalizeScriptUrl(script.url);
+      if (!sUrl) continue;
+      const matches = (normAbs && sUrl === normAbs)
+        || (normRel && (sUrl.endsWith('/' + normRel) || sUrl === normRel));
+      if (!matches) continue;
+      for (const fn of script.functions || []) {
+        if (!fn.ranges || fn.ranges.length === 0 || fn.ranges[0].count === 0) continue;
+        const ranges = fn.ranges.slice().sort((a, b) => a.startOffset - b.startOffset || b.endOffset - a.endOffset);
+        const fnKey = `${ranges[0].startOffset}-${ranges[0].endOffset}`;
+        const stack = [];
+        const ptSet = new Set();
+        for (const r of ranges) {
+          ptSet.add(r.startOffset);
+          ptSet.add(r.endOffset);
+          while (stack.length > 0 && stack[stack.length - 1].endOffset <= r.startOffset) {
+            stack.pop();
+          }
+          const parent = stack.length > 0 ? stack[stack.length - 1] : null;
+          if (r.count === 0 && parent && parent.count > 0 && r.endOffset > r.startOffset) {
+            branchSet.add(`skip:${fnKey}:${r.startOffset}:${r.endOffset}`);
+          }
+          stack.push(r);
+        }
+        const pts = Array.from(ptSet).sort((a, b) => a - b);
+        let runStart = null;
+        let runEnd = null;
+        const flushRun = () => {
+          if (runStart === null || runEnd === null || runEnd <= runStart) {
+            runStart = null;
+            runEnd = null;
+            return;
+          }
+          branchSet.add(`hit:${fnKey}:${runStart}:${runEnd}`);
+          if (lineStarts) {
+            const startLine = this._offsetToLine(lineStarts, runStart);
+            const endLine = this._offsetToLine(lineStarts, Math.max(runStart, runEnd - 1));
+            for (let ln = startLine; ln <= endLine; ln++) {
+              lineSet.add(ln);
+            }
+          }
+          runStart = null;
+          runEnd = null;
+        };
+        for (let i = 0; i + 1 < pts.length; i++) {
+          const a = pts[i];
+          const b = pts[i + 1];
+          if (a >= b) continue;
+          let innermost = null;
+          for (let j = ranges.length - 1; j >= 0; j--) {
+            const r = ranges[j];
+            if (r.startOffset <= a && r.endOffset >= b) {
+              innermost = r;
+              break;
+            }
+          }
+          if (innermost && innermost.count > 0) {
+            if (runStart === null) {
+              runStart = a;
+              runEnd = b;
+            } else if (runEnd === a) {
+              runEnd = b;
+            } else {
+              flushRun();
+              runStart = a;
+              runEnd = b;
+            }
+          } else {
+            flushRun();
+          }
+        }
+        flushRun();
+      }
+    }
+    const branches = Array.from(branchSet).sort();
+    const lines = Array.from(lineSet).sort((a, b) => a - b);
+    return { driver: 'v8', lines, branches };
+  }
+}
+
+const v8Collector = new V8CoverageCollector();
+const sharedRecorderHook = new RecorderHook();
+let lastBatchedScenarioPath = null;
+let exitHookRegistered = false;
+
+function flushAllRecordings() {
+  return sharedRecorderHook.flush();
+}
 
 /**
  * AutotestHydrator: main entry-point for @autotest/jest.
@@ -24,14 +234,14 @@ const { ModuleStubber } = require('./ModuleStubber');
  *   });
  */
 class AutotestHydrator {
-  constructor() {
+  constructor(recorderHook = null) {
     this.loader = new Loader();
     this.dtoHydrator = new DtoHydrator();
     this.mockBinder = new MockBinder(this.dtoHydrator);
     this.dtoHydrator.setMockBinder(this.mockBinder);
     this.targetInvoker = new TargetInvoker(this.dtoHydrator);
     this.outcomeAsserter = new OutcomeAsserter(this.dtoHydrator);
-    this.recorderHook = new RecorderHook();
+    this.recorderHook = recorderHook || new RecorderHook();
   }
 
   /**
@@ -49,6 +259,7 @@ class AutotestHydrator {
 
     // Build mock instances & constructor_overrides keyed by constructor parameter name
     const capturedEvents = [];
+    const mockTrace = {};
     const mockInstances = {};
     const ctorOverrides = scenarioSpec.constructor_overrides || {};
     const primitiveTypes = new Set(['string', 'number', 'boolean', 'any', 'unknown', 'object', 'void', 'null', 'undefined']);
@@ -56,7 +267,13 @@ class AutotestHydrator {
     const staticSnapshots = this._captureStaticState(classRegistry);
     const seams = scenarioSpec.seams || {};
     const restoreSeams = SeamController.apply(seams);
+    const wantCoverage = Boolean(options.record) && (Boolean(options.coverage) || process.env.AUTOTEST_COVERAGE === '1');
+    if (wantCoverage) {
+      await v8Collector.ensureStarted();
+      await v8Collector.resetDelta();
+    }
     let outcome;
+    let capturedCoverage = null;
     try {
       for (const param of ctorArgs) {
         if (Object.prototype.hasOwnProperty.call(ctorOverrides, param.name)) {
@@ -79,6 +296,7 @@ class AutotestHydrator {
           const { mock, verify } = this.mockBinder.createMock(matchingMocks, classRegistry, {
             recursive: true,
             eventSink: capturedEvents,
+            traceSink: mockTrace,
           });
           mockInstances[param.name] = mock;
           // Store verifier for post-invocation
@@ -92,6 +310,9 @@ class AutotestHydrator {
     } catch (invokeErr) {
       outcome = { result: null, error: invokeErr, events: capturedEvents };
     } finally {
+      if (wantCoverage) {
+        capturedCoverage = await v8Collector.collectForSource(options.absSourceFile || '', options.relSourceFile || '');
+      }
       restoreSeams();
       this._restoreStaticState(staticSnapshots);
     }
@@ -103,7 +324,15 @@ class AutotestHydrator {
       const hasUnseededClock = effects.some(e => (e.type === 'clock_read' || e.effect_type === 'clock_read') && !seams.clock_iso);
       const nonDeterministic = hasRng || hasUnseededClock
         || (Array.isArray(scenarioSpec.invoke_returned_args) && /random|alphabet|nanoid/i.test(targetDef.id || ''));
-      this.recorderHook.recordOutcome(scenarioFilePath, targetDef.id, scenarioSpec.name, outcome, { nonDeterministic });
+      const throwSite = outcome.error
+        ? this.recorderHook.extractThrowSite(outcome.error, options.relSourceFile || '')
+        : null;
+      this.recorderHook.recordOutcome(scenarioFilePath, targetDef.id, scenarioSpec.name, outcome, {
+        nonDeterministic,
+        coverage: capturedCoverage,
+        throwSite,
+        mockTrace,
+      });
       return;
     }
 
@@ -296,8 +525,22 @@ function registerModuleConstructors(mod) {
  * @param {object} [options] - Optional settings: { expect, classRegistry, record, loadModule, targetId }
  */
 async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options = {}) {
-  const hydrator = new AutotestHydrator();
+  const batchStaging = options.batchStaging !== undefined
+    ? Boolean(options.batchStaging)
+    : process.env.AUTOTEST_BATCH_STAGING === '1';
   const resolvedPath = path.resolve(scenarioFilePath);
+  if (batchStaging) {
+    if (lastBatchedScenarioPath && lastBatchedScenarioPath !== resolvedPath) {
+      sharedRecorderHook.flush();
+    }
+    lastBatchedScenarioPath = resolvedPath;
+    if (!exitHookRegistered) {
+      exitHookRegistered = true;
+      process.once('beforeExit', flushAllRecordings);
+      process.once('exit', flushAllRecordings);
+    }
+  }
+  const hydrator = new AutotestHydrator(batchStaging ? sharedRecorderHook : null);
   let doc = docCache.get(resolvedPath);
   if (!doc) {
     doc = hydrator.loader.loadScenarioFile(resolvedPath);
@@ -307,6 +550,7 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
   // Find matching target definition for this scenario
   const requestedTargetId = options.targetId || scenarioSpec.$target_id || null;
   let matchedTarget = null;
+  let matchedScenario = null;
   for (const target of doc.targets || []) {
     if (requestedTargetId && target.id !== requestedTargetId) {
       continue;
@@ -314,6 +558,7 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
     for (const sc of target.scenarios || []) {
       if (sc.name === scenarioSpec.name) {
         matchedTarget = target;
+        matchedScenario = sc;
         break;
       }
     }
@@ -340,6 +585,7 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
   if (envKey !== (executeAutotestScenario._lastEnvKey || '')) {
     if (envKey !== '' || executeAutotestScenario._lastEnvKey) {
       moduleCache.clear();
+      v8Collector.markDirty();
       if (require && require.cache) {
         const cwdPrefix = process.cwd() + path.sep;
         const nmSeg = `${path.sep}node_modules${path.sep}`;
@@ -409,6 +655,7 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
           }
           if (depMod) {
             moduleCache.set(cand, depMod);
+            v8Collector.markDirty();
             registerModuleConstructors(depMod);
           }
         }
@@ -461,6 +708,7 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
           }
           if (mod) {
             moduleCache.set(candidate, mod);
+            v8Collector.markDirty();
             registerModuleConstructors(mod);
           }
         }
@@ -493,17 +741,28 @@ async function executeAutotestScenario(scenarioFilePath, scenarioSpec, options =
 
   const expectFn = options.expect || (typeof expect === 'function' ? expect : null);
   const record = options.record !== undefined ? options.record : Boolean(process.env.AUTOTEST_RECORD);
+  const relSourceFile = (doc.source && doc.source.file) ? String(doc.source.file) : '';
+  const absSourceFile = relSourceFile ? path.resolve(process.cwd(), relSourceFile) : '';
+
+  const effectiveScenario = (scenarioSpec && Array.isArray(scenarioSpec.mocks) && scenarioSpec.mocks.some(m => m && m.$ref) && matchedScenario)
+    ? { ...scenarioSpec, mocks: matchedScenario.mocks }
+    : scenarioSpec;
 
   await hydrator.executeScenario(
     resolvedPath,
     matchedTarget,
-    scenarioSpec,
+    effectiveScenario,
     classRegistry,
     expectFn,
-    { record }
+    {
+      record,
+      coverage: options.coverage,
+      relSourceFile,
+      absSourceFile,
+    }
   );
 
-  if (record) {
+  if (record && !batchStaging) {
     hydrator.flushRecordings();
   }
   } finally {
@@ -515,6 +774,7 @@ module.exports = {
   AutotestHydrator,
   createAutotestSuite,
   executeAutotestScenario,
+  flushAllRecordings,
   Loader,
   DtoHydrator,
   MockBinder,

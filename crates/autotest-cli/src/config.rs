@@ -2,11 +2,63 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetProfile {
+    Smoke,
+    Standard,
+    Exhaustive,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScopeConfig {
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<BudgetProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_scenarios: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minimize: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub php_driver: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MinimizationSection {
+    pub enabled: bool,
+    pub php_driver: String,
+    pub inline_branch_tiebreak_cap: usize,
+}
+
+impl Default for MinimizationSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            php_driver: "pcov".to_string(),
+            inline_branch_tiebreak_cap: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveScope {
+    pub profile: BudgetProfile,
+    pub max_scenarios_per_target: usize,
+    pub minimize: bool,
+    pub php_driver: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutotestConfig {
     pub project: ProjectConfig,
     pub solver: SolverSection,
+    pub minimization: MinimizationSection,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<ScopeConfig>,
     pub languages: BTreeMap<String, LanguageConfig>,
     pub sandbox: SandboxSection,
 }
@@ -36,6 +88,10 @@ impl Default for ProjectConfig {
 pub struct SolverSection {
     pub max_depth: usize,
     pub max_loop_unroll: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_scenarios_per_target: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<BudgetProfile>,
 }
 
 impl Default for SolverSection {
@@ -43,6 +99,8 @@ impl Default for SolverSection {
         Self {
             max_depth: 8,
             max_loop_unroll: 2,
+            max_scenarios_per_target: None,
+            profile: None,
         }
     }
 }
@@ -156,10 +214,9 @@ impl Default for AutotestConfig {
                 deduplicate_fixtures: true,
                 canonical_sort: true,
             },
-            solver: SolverSection {
-                max_depth: 8,
-                max_loop_unroll: 2,
-            },
+            solver: SolverSection::default(),
+            minimization: MinimizationSection::default(),
+            scopes: Vec::new(),
             languages,
             sandbox: SandboxSection {
                 mode: "os_native".to_string(),
@@ -172,6 +229,54 @@ impl Default for AutotestConfig {
 }
 
 impl AutotestConfig {
+    pub fn resolve_scope_for_path(&self, rel_path: &str) -> EffectiveScope {
+        let mut profile = self.solver.profile.unwrap_or(BudgetProfile::Standard);
+        let mut explicit_max = self.solver.max_scenarios_per_target;
+        let mut minimize = self.minimization.enabled;
+        let mut explicit_minimize: Option<bool> = None;
+        let mut php_driver = self.minimization.php_driver.clone();
+
+        for scope in &self.scopes {
+            if scope
+                .paths
+                .iter()
+                .any(|pat| crate::matches_scope_pattern(rel_path, pat))
+            {
+                if let Some(p) = scope.profile {
+                    profile = p;
+                }
+                if let Some(m) = scope.max_scenarios {
+                    explicit_max = Some(m);
+                }
+                if let Some(min) = scope.minimize {
+                    explicit_minimize = Some(min);
+                }
+                if let Some(ref drv) = scope.php_driver {
+                    php_driver = drv.clone();
+                }
+            }
+        }
+
+        if let Some(min) = explicit_minimize {
+            minimize = min;
+        } else if profile == BudgetProfile::Exhaustive {
+            minimize = false;
+        }
+
+        let default_max = match profile {
+            BudgetProfile::Smoke => 3,
+            BudgetProfile::Standard | BudgetProfile::Exhaustive => 28,
+            BudgetProfile::Disabled => 0,
+        };
+
+        EffectiveScope {
+            profile,
+            max_scenarios_per_target: explicit_max.unwrap_or(default_max),
+            minimize,
+            php_driver,
+        }
+    }
+
     pub fn load_from_dir(dir: &Path) -> anyhow::Result<Self> {
         let path = dir.join("autotest.toml");
         if !path.exists() {
@@ -187,5 +292,55 @@ impl AutotestConfig {
         let content = toml::to_string_pretty(self)?;
         std::fs::write(path, content)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scopes_last_match_wins_and_profile_defaults() {
+        let raw = r#"
+[minimization]
+enabled = true
+php_driver = "pcov"
+
+[[scopes]]
+paths = ["src/**"]
+profile = "smoke"
+
+[[scopes]]
+paths = ["src/billing/**"]
+profile = "standard"
+max_scenarios = 12
+php_driver = "hybrid"
+
+[[scopes]]
+paths = ["src/billing/legacy/**"]
+profile = "disabled"
+
+[[scopes]]
+paths = ["src/exhaustive/**"]
+profile = "exhaustive"
+"#;
+        let cfg: AutotestConfig = toml::from_str(raw).unwrap();
+
+        let s1 = cfg.resolve_scope_for_path("src/dto/User.php");
+        assert_eq!(s1.profile, BudgetProfile::Smoke);
+        assert_eq!(s1.max_scenarios_per_target, 3);
+        assert!(s1.minimize);
+
+        let s2 = cfg.resolve_scope_for_path("src/billing/Invoice.php");
+        assert_eq!(s2.profile, BudgetProfile::Standard);
+        assert_eq!(s2.max_scenarios_per_target, 12);
+        assert_eq!(s2.php_driver, "hybrid");
+
+        let s3 = cfg.resolve_scope_for_path("src/billing/legacy/Old.php");
+        assert_eq!(s3.profile, BudgetProfile::Disabled);
+
+        let s4 = cfg.resolve_scope_for_path("src/exhaustive/Core.php");
+        assert_eq!(s4.profile, BudgetProfile::Exhaustive);
+        assert!(!s4.minimize);
     }
 }

@@ -11,6 +11,9 @@ final class AutotestHydrator
     private TargetInvoker $targetInvoker;
     private OutcomeAsserter $outcomeAsserter;
     private RecorderHook $recorderHook;
+    /** @var array<string, list<array<string, mixed>>> */
+    private static array $pendingStaging = [];
+    private static bool $shutdownRegistered = false;
 
     public function __construct()
     {
@@ -167,6 +170,30 @@ final class AutotestHydrator
         $actualException = null;
         $seams = is_array($scenarioSpec['seams'] ?? null) ? $scenarioSpec['seams'] : [];
         $this->mockBinder->resetCapturedEvents();
+        $this->mockBinder->resetMockCallTrace();
+        $isRecordMode = getenv('AUTOTEST_RECORD') !== false || !empty($options['record']);
+        $wantCoverage = $isRecordMode && (
+            getenv('AUTOTEST_COVERAGE') === '1'
+            || !empty($options['coverage'])
+            || !empty($options['xdebug_branches'])
+            || getenv('AUTOTEST_XDEBUG_BRANCHES') === '1'
+        );
+        $absSourceFile = $wantCoverage
+            ? $this->resolveSourceFilePath(is_string($data['source']['file'] ?? null) ? $data['source']['file'] : null, $scenarioFilePath)
+            : null;
+        if ($absSourceFile !== null && is_file($absSourceFile)) {
+            require_once $absSourceFile;
+        }
+        $covMode = null;
+        if ($wantCoverage && $absSourceFile !== null) {
+            if ((!empty($options['xdebug_branches']) || getenv('AUTOTEST_XDEBUG_BRANCHES') === '1') && function_exists('xdebug_start_code_coverage')) {
+                $covMode = 'xdebug';
+            } elseif (function_exists('pcov\\start') && (bool)ini_get('pcov.enabled')) {
+                $covMode = 'pcov';
+            }
+        }
+        $covStarted = false;
+        $capturedCoverage = null;
         $initialObLevel = ob_get_level();
         $staticClasses = [];
         if ($targetClass !== '') {
@@ -219,9 +246,25 @@ final class AutotestHydrator
             }
             @eval("namespace {$ns}; class {$short} { public function __construct(...\$args) {} public function __call(string \$n, array \$a): mixed { return null; } public static function __callStatic(string \$n, array \$a): mixed { return null; } public function __get(string \$k): mixed { return null; } public function __set(string \$k, mixed \$v): void {} }");
         };
+        $savedSuperglobals = [
+            'GET' => $_GET,
+            'POST' => $_POST,
+            'COOKIE' => $_COOKIE,
+            'FILES' => $_FILES,
+            'SERVER' => $_SERVER,
+            'REQUEST' => $_REQUEST,
+        ];
         SeamController::apply($seams);
 
         try {
+            if ($covMode === 'pcov') {
+                \pcov\clear();
+                \pcov\start();
+                $covStarted = true;
+            } elseif ($covMode === 'xdebug') {
+                \xdebug_start_code_coverage(\XDEBUG_CC_UNUSED | \XDEBUG_CC_DEAD_CODE | \XDEBUG_CC_BRANCH_CHECK);
+                $covStarted = true;
+            }
             $mockInstances = [];
             foreach ($constructorArgsSpec as $ctorParam) {
                 $paramType = $ctorParam['type'];
@@ -298,10 +341,66 @@ final class AutotestHydrator
         } catch (\Throwable $t) {
             $actualException = $t;
         } finally {
+            if ($covStarted) {
+                if ($covMode === 'pcov') {
+                    \pcov\stop();
+                    $rawCov = $absSourceFile !== null ? \pcov\collect(\pcov\inclusive, [$absSourceFile]) : [];
+                    \pcov\clear();
+                    $hitLines = [];
+                    foreach (($rawCov[$absSourceFile] ?? []) as $ln => $hits) {
+                        if ((int)$hits > 0) {
+                            $hitLines[] = (int)$ln;
+                        }
+                    }
+                    sort($hitLines);
+                    $capturedCoverage = [
+                        'driver' => 'pcov',
+                        'lines' => $hitLines,
+                    ];
+                } elseif ($covMode === 'xdebug') {
+                    $rawCov = \xdebug_get_code_coverage();
+                    \xdebug_stop_code_coverage(true);
+                    $fileCov = $absSourceFile !== null ? ($rawCov[$absSourceFile] ?? []) : [];
+                    $hitLines = [];
+                    foreach (($fileCov['lines'] ?? []) as $ln => $flag) {
+                        if ((int)$flag > 0) {
+                            $hitLines[] = (int)$ln;
+                        }
+                    }
+                    sort($hitLines);
+                    $hitBranches = [];
+                    foreach (($fileCov['functions'] ?? []) as $fnName => $fnData) {
+                        foreach (($fnData['branches'] ?? []) as $opStart => $br) {
+                            if (!empty($br['hit'])) {
+                                $hitBranches[] = $fnName . ':' . $opStart;
+                            }
+                            foreach (($br['out_hit'] ?? []) as $idx => $outHit) {
+                                if (!empty($outHit)) {
+                                    $targetOp = $br['out'][$idx] ?? $idx;
+                                    $hitBranches[] = $fnName . ':' . $opStart . '->' . $targetOp;
+                                }
+                            }
+                        }
+                    }
+                    $hitBranches = array_values(array_unique($hitBranches));
+                    sort($hitBranches);
+                    $capturedCoverage = [
+                        'driver' => 'xdebug',
+                        'lines' => $hitLines,
+                        'branches' => $hitBranches,
+                    ];
+                }
+            }
             if ($autoloaderRegistered) {
                 spl_autoload_unregister($missingClassAutoloader);
             }
             SeamController::restore();
+            $_GET = $savedSuperglobals['GET'];
+            $_POST = $savedSuperglobals['POST'];
+            $_COOKIE = $savedSuperglobals['COOKIE'];
+            $_FILES = $savedSuperglobals['FILES'];
+            $_SERVER = $savedSuperglobals['SERVER'];
+            $_REQUEST = $savedSuperglobals['REQUEST'];
             $this->restoreStaticState($staticSnapshots);
             if (function_exists('session_status') && session_status() === \PHP_SESSION_ACTIVE) {
                 @session_write_close();
@@ -329,11 +428,26 @@ final class AutotestHydrator
         }
 
         $capturedEvents = $this->mockBinder->getCapturedEvents();
+        $mockTrace = $this->mockBinder->getMockCallTrace();
 
-        if (getenv('AUTOTEST_RECORD') !== false || !empty($options['record'])) {
+        if ($isRecordMode) {
             $recorded = $this->recorderHook->recordOutcome($actualReturn, $actualException, $nonDeterministic, $capturedEvents);
             if (json_encode($recorded) === false) {
                 unset($recorded['value']);
+            }
+            $scenarioName = $scenarioSpec['name'] ?? 'unnamed';
+            if (!empty($options['xdebug_out'])) {
+                $xOutPath = (string)$options['xdebug_out'];
+                $existingMap = [];
+                if (is_file($xOutPath)) {
+                    $dec = json_decode((string)file_get_contents($xOutPath), true);
+                    if (is_array($dec)) {
+                        $existingMap = $dec;
+                    }
+                }
+                $existingMap[$targetId . '::' . $scenarioName] = $capturedCoverage ?? ['driver' => 'xdebug', 'lines' => [], 'branches' => []];
+                file_put_contents($xOutPath, json_encode($existingMap, JSON_UNESCAPED_SLASHES));
+                return;
             }
             if (!empty($options['record_output'])) {
                 file_put_contents($options['record_output'], json_encode($recorded, JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE));
@@ -342,14 +456,6 @@ final class AutotestHydrator
                 if ($stagingPath === $scenarioFilePath) {
                     $stagingPath = $scenarioFilePath . '.staging.json';
                 }
-                $entries = [];
-                if (file_exists($stagingPath)) {
-                    $decoded = json_decode((string)file_get_contents($stagingPath), true);
-                    if (is_array($decoded)) {
-                        $entries = $decoded;
-                    }
-                }
-                $scenarioName = $scenarioSpec['name'] ?? 'unnamed';
                 $entry = [
                     'target' => $targetId,
                     'scenario' => $scenarioName,
@@ -357,20 +463,29 @@ final class AutotestHydrator
                     'mode' => 'recorded_sandbox',
                     'expected' => $recorded,
                 ];
-                $replaced = false;
-                foreach ($entries as $idx => $existing) {
-                    if (($existing['target'] ?? null) === $targetId && ($existing['scenario'] ?? null) === $scenarioName) {
-                        $entries[$idx] = $entry;
-                        $replaced = true;
-                        break;
+                if ($capturedCoverage !== null) {
+                    $entry['coverage'] = $capturedCoverage;
+                }
+                if ($actualException !== null) {
+                    $throwSite = $this->recorderHook->extractThrowSite(
+                        $actualException,
+                        is_string($data['source']['file'] ?? null) ? $data['source']['file'] : null
+                    );
+                    if ($throwSite !== null && $throwSite !== '') {
+                        $entry['throw_site'] = $throwSite;
                     }
                 }
-                if (!$replaced) {
-                    $entries[] = $entry;
+                if (!empty($mockTrace)) {
+                    $entry['mock_trace'] = $mockTrace;
                 }
-                $encoded = json_encode($entries, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
-                if (is_string($encoded)) {
-                    file_put_contents($stagingPath, $encoded);
+                if (getenv('AUTOTEST_BATCH_STAGING') === '1' || !empty($options['batch_staging'])) {
+                    self::$pendingStaging[$stagingPath][$targetId . "\0" . $scenarioName] = $entry;
+                    if (!self::$shutdownRegistered) {
+                        self::$shutdownRegistered = true;
+                        register_shutdown_function([self::class, 'flushStaging']);
+                    }
+                } else {
+                    self::writeStagingEntries($stagingPath, [$targetId . "\0" . $scenarioName => $entry]);
                 }
             }
             return;
@@ -378,6 +493,73 @@ final class AutotestHydrator
 
         // 5. Outcome assertion
         $this->outcomeAsserter->assertOutcome($actualReturn, $actualException, $expected, $testCase, $capturedEvents);
+    }
+
+    public static function flushStaging(?string $onlyPath = null): void
+    {
+        $paths = $onlyPath !== null ? [$onlyPath] : array_keys(self::$pendingStaging);
+        foreach ($paths as $stagingPath) {
+            $batch = self::$pendingStaging[$stagingPath] ?? null;
+            if (!is_array($batch) || empty($batch)) {
+                continue;
+            }
+            self::writeStagingEntries($stagingPath, $batch);
+            unset(self::$pendingStaging[$stagingPath]);
+        }
+    }
+
+    /**
+     * @param array<string, array<string, mixed>> $batch
+     */
+    private static function writeStagingEntries(string $stagingPath, array $batch): void
+    {
+        $entries = [];
+        $indexByKey = [];
+        if (file_exists($stagingPath)) {
+            $decoded = json_decode((string)file_get_contents($stagingPath), true);
+            if (is_array($decoded)) {
+                $entries = $decoded;
+                foreach ($entries as $idx => $existing) {
+                    $k = ($existing['target'] ?? '') . "\0" . ($existing['scenario'] ?? '');
+                    $indexByKey[$k] = $idx;
+                }
+            }
+        }
+        foreach ($batch as $key => $entry) {
+            if (isset($indexByKey[$key])) {
+                $entries[$indexByKey[$key]] = $entry;
+            } else {
+                $indexByKey[$key] = count($entries);
+                $entries[] = $entry;
+            }
+        }
+        $encoded = json_encode($entries, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        if (is_string($encoded)) {
+            file_put_contents($stagingPath, $encoded);
+        }
+    }
+
+    private function resolveSourceFilePath(?string $sourceFile, string $scenarioFilePath): ?string
+    {
+        if ($sourceFile === null || $sourceFile === '') {
+            return null;
+        }
+        if (is_file($sourceFile)) {
+            return realpath($sourceFile) ?: $sourceFile;
+        }
+        $rel = ltrim(str_replace('\\', '/', $sourceFile), '/');
+        $candidates = [
+            getcwd() . '/' . $rel,
+            dirname($scenarioFilePath, 2) . '/' . $rel,
+            dirname($scenarioFilePath, 3) . '/' . $rel,
+            dirname($scenarioFilePath, 4) . '/' . $rel,
+        ];
+        foreach ($candidates as $cand) {
+            if (is_file($cand)) {
+                return realpath($cand) ?: $cand;
+            }
+        }
+        return null;
     }
 
     /**

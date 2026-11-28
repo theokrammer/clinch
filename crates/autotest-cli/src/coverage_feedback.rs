@@ -10,8 +10,8 @@ use autotest_core::{
     TargetDefinition,
 };
 use crate::{
-    build_vitest_alias_entries, handle_approve, handle_record_execution, prepare_embedded_js_hydrator,
-    should_run_language_cfg, AutotestConfig,
+    build_vitest_alias_entries, handle_approve, handle_record_execution_with_options,
+    prepare_embedded_js_hydrator, should_run_language_cfg, AutotestConfig, RecordOptions,
 };
 
 const MAX_SCENARIOS_PER_TARGET_PER_ITER: usize = 5;
@@ -125,7 +125,18 @@ pub fn run_coverage_guided_loop(
             "[coverage-guided] Added {} targeted scenarios; recording & approving...",
             added
         );
-        handle_record_execution(dir, config)?;
+        let _ = handle_record_execution_with_options(
+            dir,
+            config,
+            None,
+            &RecordOptions {
+                minimize: config.minimization.enabled,
+                branch_exact: config
+                    .minimization
+                    .php_driver
+                    .eq_ignore_ascii_case("hybrid"),
+            },
+        )?;
         let _ = handle_approve(dir, None);
     }
 

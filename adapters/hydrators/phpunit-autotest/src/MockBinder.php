@@ -8,6 +8,8 @@ final class MockBinder
     private static ?self $activeInstance = null;
     private DtoHydrator $dtoHydrator;
     private array $capturedEvents = [];
+    /** @var array<string, int> */
+    private array $mockCallTrace = [];
 
     public function __construct(DtoHydrator $dtoHydrator)
     {
@@ -27,6 +29,29 @@ final class MockBinder
     public function getCapturedEvents(): array
     {
         return $this->capturedEvents;
+    }
+
+    public function resetMockCallTrace(): void
+    {
+        $this->mockCallTrace = [];
+    }
+
+    public function recordMockCall(string $key): void
+    {
+        if ($key === '') {
+            return;
+        }
+        $this->mockCallTrace[$key] = ($this->mockCallTrace[$key] ?? 0) + 1;
+    }
+
+    /**
+     * @return array<string, int>
+     */
+    public function getMockCallTrace(): array
+    {
+        $trace = $this->mockCallTrace;
+        ksort($trace);
+        return $trace;
     }
 
     private function maybeRecordEvent(string $methodName, array $args): void
@@ -110,7 +135,8 @@ final class MockBinder
             $invocation = $mock->expects($firstExpectCalls !== null ? $testCase->exactly($firstExpectCalls) : $testCase->any())
                 ->method($methodName);
 
-            $invocation->willReturnCallback(function (...$actualArgs) use ($methodName, $methodSpecs, $singleSpec, &$callIndices) {
+            $invocation->willReturnCallback(function (...$actualArgs) use ($interfaceOrClass, $methodName, $methodSpecs, $singleSpec, &$callIndices) {
+                $this->recordMockCall($interfaceOrClass . '::' . $methodName);
                 $this->maybeRecordEvent($methodName, $actualArgs);
 
                 $chosenIdx = null;
@@ -190,6 +216,7 @@ final class MockBinder
                         $rt = $m->getReturnType();
                         $mock->method($mName)->willReturnCallback(
                             function (...$actualArgs) use ($mName, $rt, $mock, $interfaceOrClass, $depth, $testCase) {
+                                $this->recordMockCall($interfaceOrClass . '::' . $mName);
                                 $this->maybeRecordEvent($mName, $actualArgs);
                                 if ($rt instanceof \ReflectionNamedType) {
                                     $rtName = $rt->getName();
@@ -532,8 +559,10 @@ final class MockBinder
         return true;
     }
 
-    public function dispatchDynamicCall(array $specs, string $name, array $args, int $callIndex = 0): mixed
+    public function dispatchDynamicCall(array $specs, string $name, array $args, int $callIndex = 0, string $targetType = ''): mixed
     {
+        $tracePrefix = $targetType !== '' ? $targetType : 'mock';
+        $this->recordMockCall($tracePrefix . '::' . $name);
         $this->maybeRecordEvent($name, $args);
         $matchingSpecs = [];
         foreach ($specs as $spec) {
@@ -587,18 +616,20 @@ final class MockBinder
     private function createDynamicMockInterface(string $interfaceOrClass, array $mockSpecs, int $depth = 0): object
     {
         if (!interface_exists($interfaceOrClass) && !class_exists($interfaceOrClass)) {
-            return new class($mockSpecs, $this) {
+            return new class($mockSpecs, $this, $interfaceOrClass) {
                 private array $specs;
                 private MockBinder $binder;
+                private string $targetType;
                 private array $callCounts = [];
-                public function __construct(array $specs, MockBinder $binder) {
+                public function __construct(array $specs, MockBinder $binder, string $targetType) {
                     $this->specs = $specs;
                     $this->binder = $binder;
+                    $this->targetType = $targetType;
                 }
                 public function __call(string $name, array $args): mixed {
                     $idx = $this->callCounts[$name] ?? 0;
                     $this->callCounts[$name] = $idx + 1;
-                    return $this->binder->dispatchDynamicCall($this->specs, $name, $args, $idx);
+                    return $this->binder->dispatchDynamicCall($this->specs, $name, $args, $idx, $this->targetType);
                 }
             };
         }
@@ -676,6 +707,7 @@ final class MockBinder
                 : "public function __call(string \$name, array \$args): mixed {\n                    return \$this->__dispatch(\$name, \$args);\n                }";
             $methodsStr = implode("\n", $methodsCode);
             $implementsOrExtends = $ref->isInterface() ? "implements \\{$interfaceOrClass}" : "extends \\{$interfaceOrClass}";
+            $escapedTargetType = addslashes($interfaceOrClass);
             $code = "class {$className} {$implementsOrExtends} {
                 private array \$__specs;
                 private \\Autotest\\Hydrator\\MockBinder \$__binder;
@@ -689,7 +721,7 @@ final class MockBinder
                 public function __dispatch(string \$name, array \$args): mixed {
                     \$idx = \$this->__callCounts[\$name] ?? 0;
                     \$this->__callCounts[\$name] = \$idx + 1;
-                    return \$this->__binder->dispatchDynamicCall(\$this->__specs, \$name, \$args, \$idx);
+                    return \$this->__binder->dispatchDynamicCall(\$this->__specs, \$name, \$args, \$idx, '{$escapedTargetType}');
                 }
                 {$defaultCallMethod}
                 {$methodsStr}

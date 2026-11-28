@@ -10,6 +10,7 @@ use thiserror::Error;
 mod analyzer;
 mod ast_extract;
 mod constraints;
+mod inline_branches;
 mod mago_parse;
 mod metadata;
 
@@ -88,6 +89,10 @@ impl PhpExtractor {
         project_dir: Option<&Path>,
     ) {
         metadata::harvest_php_defines_ast(index, content, project_dir);
+    }
+
+    pub fn find_inline_branch_lines(content: &str) -> std::collections::HashSet<usize> {
+        inline_branches::find_inline_branch_lines(content)
     }
 }
 
@@ -597,5 +602,39 @@ class Inspector
         let opt_cs = &t.signature.parameters[1].constraints;
         assert!(opt_cs.contains(&"type_guard:callable".to_string()));
         assert!(opt_cs.contains(&"nullable_guard".to_string()));
+    }
+
+    #[test]
+    fn test_find_inline_branch_lines_detects_compound_and_ignores_plain_multiline_if() {
+        let code = r#"<?php
+class Demo {
+    public function plain(int $x): int {
+        if ($x > 0) {
+            return 1;
+        }
+        return 0;
+    }
+
+    public function inlineBranches(int $a, ?int $b): int {
+        $ok = $a > 0 && $b !== null;
+        $t = $ok ? 1 : 2;
+        $c = $b ?? 0;
+        $b ??= 5;
+        if ($a === 9) { return 9; }
+        return match ($c) {
+            0 => $t,
+            default => $b,
+        };
+    }
+}
+"#;
+        let lines = PhpExtractor::find_inline_branch_lines(code);
+        assert!(!lines.contains(&4) && !lines.contains(&5) && !lines.contains(&6), "plain multiline if must not be flagged: {:?}", lines);
+        assert!(lines.contains(&11), "&& line 11 expected: {:?}", lines);
+        assert!(lines.contains(&12), "?: line 12 expected: {:?}", lines);
+        assert!(lines.contains(&13), "?? line 13 expected: {:?}", lines);
+        assert!(lines.contains(&14), "??= line 14 expected: {:?}", lines);
+        assert!(lines.contains(&15), "single-line if line 15 expected: {:?}", lines);
+        assert!(lines.contains(&16), "match line 16 expected: {:?}", lines);
     }
 }

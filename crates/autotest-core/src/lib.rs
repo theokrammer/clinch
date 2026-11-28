@@ -19,7 +19,7 @@ pub use project_index::{
     EnumCaseEntry, ProjectIndex,
 };
 pub use scaffolder::EntrypointScaffolder;
-pub use solver::{solve_condition_for_params, SolverConfig, SymbolicSolver};
+pub use solver::{solve_condition_for_params, SolverConfig, SolverProfile, SymbolicSolver};
 pub use testsuite_generator::{GeneratedTestFile, TestFramework, TestSuiteGenerator};
 
 #[derive(Debug, thiserror::Error)]

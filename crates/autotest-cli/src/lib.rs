@@ -2,16 +2,18 @@ pub mod config;
 pub mod coverage_feedback;
 pub mod external_extractor;
 pub mod language_driver;
+pub mod minimizer;
+pub mod review;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use clap::{Parser, Subcommand};
 use autotest_core::{
-    FixtureDeduplicator, MergeMode, ProjectIndex, ScenarioDocument, ScenarioMerger, SolverConfig,
-    SymbolicSolver, TestFramework, TestSuiteGenerator,
+    DependencyGraph, FixtureDeduplicator, MergeMode, ProjectIndex, ScenarioDocument, ScenarioMerger,
+    SolverConfig, SolverProfile, SymbolicSolver, TestFramework, TestSuiteGenerator,
 };
-pub use config::AutotestConfig;
+pub use config::{AutotestConfig, BudgetProfile, EffectiveScope};
 
 #[derive(Parser, Debug)]
 #[command(name = "autotest", version, about = "Deterministic, language-agnostic contract testing engine")]
@@ -60,6 +62,18 @@ pub enum Commands {
         /// Output directory for generated native test suites (with --emit-tests)
         #[arg(long, default_value = "tests/generated")]
         output_dir: String,
+        /// Disable post-record greedy coverage minimization
+        #[arg(long)]
+        no_minimize: bool,
+        /// Use hybrid PCOV + targeted Xdebug branch check for PHP minimization
+        #[arg(long)]
+        branch_exact: bool,
+        /// Restrict generation/recording to files changed since <git-ref> (plus uncommitted edits)
+        #[arg(long)]
+        changed_since: Option<String>,
+        /// Also regenerate transitive dependents of --changed-since files
+        #[arg(long)]
+        with_dependents: bool,
     },
     /// Shortcut to record outcomes in OS sandbox
     Record {
@@ -71,6 +85,12 @@ pub enum Commands {
         /// Maximum coverage-guided feedback iterations
         #[arg(long, default_value_t = 2)]
         max_iterations: usize,
+        /// Disable post-record greedy coverage minimization
+        #[arg(long)]
+        no_minimize: bool,
+        /// Use hybrid PCOV + targeted Xdebug branch check for PHP minimization
+        #[arg(long)]
+        branch_exact: bool,
     },
     /// Generate native test runner bridge files (and optionally native test suites with --native)
     SyncTests {
@@ -95,11 +115,20 @@ pub enum Commands {
     },
     /// Verify scenario suite (fails on unresolved stale scenarios or pending staging files)
     Verify,
+    /// Review pending staged outcomes (.autotest.staging.json) in a compact table
+    Review {
+        /// Optional specific staging or scenario file to review
+        #[arg(long)]
+        file: Option<String>,
+    },
     /// Approve and merge staged recordings (.autotest.staging.json) into primary scenarios
     Approve {
         /// Optional specific staging or scenario file to approve
         #[arg(long)]
         file: Option<String>,
+        /// Interactively review, drop, restore, or lock scenarios before approving
+        #[arg(long, short = 'i')]
+        interactive: bool,
     },
 }
 
@@ -121,6 +150,10 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             max_iterations,
             emit_tests,
             output_dir,
+            no_minimize,
+            branch_exact,
+            changed_since,
+            with_dependents,
         } => {
             handle_generate_with_options(
                 &current_dir,
@@ -135,6 +168,10 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     max_iterations,
                     emit_tests,
                     output_dir: Some(output_dir),
+                    no_minimize,
+                    branch_exact,
+                    changed_since,
+                    with_dependents,
                 },
             )?;
         }
@@ -142,6 +179,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             non_interactive,
             coverage_guided,
             max_iterations,
+            no_minimize,
+            branch_exact,
         } => {
             handle_generate_with_options(
                 &current_dir,
@@ -156,6 +195,10 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     max_iterations,
                     emit_tests: false,
                     output_dir: None,
+                    no_minimize,
+                    branch_exact,
+                    changed_since: None,
+                    with_dependents: false,
                 },
             )?;
         }
@@ -177,8 +220,15 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Verify => {
             handle_verify(&current_dir)?;
         }
-        Commands::Approve { file } => {
-            handle_approve(&current_dir, file.as_deref())?;
+        Commands::Review { file } => {
+            review::handle_review(&current_dir, file.as_deref())?;
+        }
+        Commands::Approve { file, interactive } => {
+            if interactive {
+                review::handle_approve_interactive(&current_dir, file.as_deref())?;
+            } else {
+                handle_approve(&current_dir, file.as_deref())?;
+            }
         }
     }
 
@@ -577,6 +627,161 @@ pub struct GenerateOptions {
     pub max_iterations: usize,
     pub emit_tests: bool,
     pub output_dir: Option<String>,
+    pub no_minimize: bool,
+    pub branch_exact: bool,
+    pub changed_since: Option<String>,
+    pub with_dependents: bool,
+}
+
+pub fn resolve_changed_files(dir: &Path, git_ref: &str) -> anyhow::Result<HashSet<String>> {
+    use std::process::Command;
+
+    let inside = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(dir)
+        .output();
+    match inside {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => anyhow::bail!(
+            "--changed-since requires a git repository ({})",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => anyhow::bail!("Failed to execute git for --changed-since: {}", e),
+    }
+
+    let prefix_out = Command::new("git")
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(dir)
+        .output()?;
+    let prefix = String::from_utf8_lossy(&prefix_out.stdout)
+        .trim()
+        .replace('\\', "/");
+
+    let normalize_git_path = |raw: &str| -> Option<String> {
+        let norm = raw.trim().trim_matches('"').replace('\\', "/");
+        if norm.is_empty() {
+            return None;
+        }
+        if prefix.is_empty() {
+            Some(norm.trim_start_matches("./").to_string())
+        } else {
+            norm.strip_prefix(&prefix).map(|s| s.to_string())
+        }
+    };
+
+    let mut changed = HashSet::new();
+    let diff_spec = format!("{}...HEAD", git_ref);
+    let diff_out = Command::new("git")
+        .args(["diff", "--name-only", "--diff-filter=ACMRT", &diff_spec])
+        .current_dir(dir)
+        .output()?;
+    if !diff_out.status.success() {
+        let stderr = String::from_utf8_lossy(&diff_out.stderr);
+        anyhow::bail!(
+            "git diff {} failed (check that ref '{}' exists): {}",
+            diff_spec,
+            git_ref,
+            stderr.trim()
+        );
+    }
+    for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
+        if let Some(rel) = normalize_git_path(line) {
+            changed.insert(rel);
+        }
+    }
+
+    let status_out = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()?;
+    if status_out.status.success() {
+        for raw_line in String::from_utf8_lossy(&status_out.stdout).lines() {
+            if raw_line.len() < 4 {
+                continue;
+            }
+            let xy = &raw_line[..2];
+            if xy.contains('D') {
+                continue;
+            }
+            let path_part = raw_line[3..].trim();
+            let actual_path = if let Some((_old, new_p)) = path_part.split_once(" -> ") {
+                new_p
+            } else {
+                path_part
+            };
+            if let Some(rel) = normalize_git_path(actual_path) {
+                changed.insert(rel);
+            }
+        }
+    }
+
+    Ok(changed)
+}
+
+fn expand_changed_with_dependents(
+    all_docs: &[(PathBuf, ScenarioDocument, EffectiveScope, String)],
+    changed: &mut HashSet<String>,
+) {
+    let mut graph = DependencyGraph::new();
+    let mut file_to_keys: HashMap<String, Vec<String>> = HashMap::new();
+
+    for (_sc_path, doc, _scope, rel) in all_docs {
+        let mut keys = vec![rel.clone()];
+        let mut deps = doc.source.dependencies.clone();
+        for target in &doc.targets {
+            let cls_part = target
+                .id
+                .split("::")
+                .next()
+                .and_then(|s| s.split('.').next())
+                .unwrap_or("");
+            if !cls_part.is_empty() {
+                keys.push(cls_part.to_string());
+                if let Some(short) = cls_part.rsplit('\\').next() {
+                    if short != cls_part {
+                        keys.push(short.to_string());
+                    }
+                }
+            }
+            for p in target
+                .signature
+                .constructor_args
+                .iter()
+                .chain(target.signature.parameters.iter())
+            {
+                let ty = p.param_type.trim().trim_start_matches('?');
+                if !ty.is_empty() && !matches!(ty.to_ascii_lowercase().as_str(), "string" | "int" | "float" | "bool" | "array" | "object" | "mixed" | "number" | "boolean" | "any" | "unknown" | "void") {
+                    deps.entry(ty.to_string()).or_insert_with(|| "ref".to_string());
+                    if let Some(short) = ty.rsplit('\\').next() {
+                        deps.entry(short.to_string()).or_insert_with(|| "ref".to_string());
+                    }
+                }
+            }
+            for imp in &target.signature.implements {
+                deps.entry(imp.clone()).or_insert_with(|| "ref".to_string());
+                if let Some(short) = imp.rsplit('\\').next() {
+                    deps.entry(short.to_string()).or_insert_with(|| "ref".to_string());
+                }
+            }
+        }
+        file_to_keys.insert(rel.clone(), keys);
+        graph.record_dependencies(rel, deps);
+    }
+
+    let mut changed_contracts = HashMap::new();
+    for f in changed.iter() {
+        changed_contracts.insert(f.clone(), "__changed__".to_string());
+        if let Some(keys) = file_to_keys.get(f) {
+            for k in keys {
+                changed_contracts.insert(k.clone(), "__changed__".to_string());
+            }
+        }
+    }
+
+    let invalidated = graph.find_invalidated_files(&changed_contracts);
+    for dep_file in invalidated {
+        changed.insert(dep_file);
+    }
 }
 
 pub fn matches_scope_pattern(rel_path: &str, pattern: &str) -> bool {
@@ -666,14 +871,18 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
     let mut skipped_by_reason: std::collections::BTreeMap<&'static str, Vec<String>> =
         std::collections::BTreeMap::new();
 
-    let solver = SymbolicSolver::new(SolverConfig {
-        max_depth: config.solver.max_depth,
-        max_loop_unroll: config.solver.max_loop_unroll,
-    });
+    let solver_base_depth = config.solver.max_depth;
+    let solver_base_unroll = config.solver.max_loop_unroll;
+    let mut changed_files_opt = opts
+        .changed_since
+        .as_deref()
+        .map(|git_ref| resolve_changed_files(dir, git_ref))
+        .transpose()?;
 
     let mut project_index = ProjectIndex::new();
     project_index.index_bootstrap_files(dir);
-    let mut pending_docs: Vec<(PathBuf, ScenarioDocument)> = Vec::new();
+    let mut all_extracted_docs: Vec<(PathBuf, ScenarioDocument, EffectiveScope, String)> = Vec::new();
+    let mut pending_docs: Vec<(PathBuf, ScenarioDocument, EffectiveScope)> = Vec::new();
 
     // Pass 1: Scan configured source roots, index metadata/interfaces/classes, and extract targets
     for (lang_name, lang_cfg) in &config.languages {
@@ -834,18 +1043,45 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                     );
                 }
 
-                // Scope filtering
-                let out_of_scope = (!effective_includes.is_empty()
+                let norm_rel_path = rel_path_str.replace('\\', "/");
+                let eff_scope = config.resolve_scope_for_path(&norm_rel_path);
+                let excluded_by_scope_cfg = eff_scope.profile == BudgetProfile::Disabled;
+                let excluded_by_changed = changed_files_opt
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&norm_rel_path));
+                let excluded_by_filter = (!effective_includes.is_empty()
                     && !effective_includes.iter().any(|pat| matches_scope_pattern(&rel_path_str, pat)))
                     || effective_excludes.iter().any(|pat| matches_scope_pattern(&rel_path_str, pat));
+
+                let defer_for_dependents = opts.with_dependents
+                    && changed_files_opt.is_some()
+                    && excluded_by_changed
+                    && !excluded_by_scope_cfg
+                    && !excluded_by_filter;
+
+                // Scope filtering
+                let out_of_scope = excluded_by_scope_cfg
+                    || (excluded_by_changed && !defer_for_dependents)
+                    || excluded_by_filter;
                 if out_of_scope {
-                    // For external extractors (custom languages), still harvest indexed_metadata & contracts before skipping
+                    // Always index contracts & metadata for cross-file synthesis even when out of scope
                     if !content.starts_with("#!") {
                         if let Some(ref mut client) = primary_rpc_client {
                             if let Ok((ext_doc, maybe_meta)) = client.extract_file_with_metadata(&rel_path_str, &content) {
                                 if let Some(ref ext_meta) = maybe_meta {
                                     project_index.ingest_external_metadata(&rel_path_str, &profile, ext_meta);
                                 }
+                                project_index.index_document(&ext_doc);
+                            }
+                        } else if matches!(
+                            profile.id,
+                            autotest_core::LangId::TypeScript | autotest_core::LangId::JavaScript
+                        ) {
+                            if let Ok(ext_doc) = autotest_ts_precheck::TsPrecheckExtractor::extract_source(&rel_path_str, &content) {
+                                project_index.index_document(&ext_doc);
+                            }
+                        } else if profile.is_php() {
+                            if let Ok(ext_doc) = autotest_php_extractor::PhpExtractor::extract_source(&rel_path_str, &content) {
                                 project_index.index_document(&ext_doc);
                             }
                         }
@@ -954,7 +1190,6 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                     continue;
                 }
 
-                total_source_files += 1;
                 project_index.index_document(&extracted_doc);
 
                 let scenario_filename = if root == "."
@@ -969,13 +1204,41 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                     format!("{}.autotest.json", rel_without_ext.display())
                 };
                 let target_scenario_path = scenario_dir.join(scenario_filename);
-                pending_docs.push((target_scenario_path, extracted_doc));
+                if opts.with_dependents && changed_files_opt.is_some() {
+                    all_extracted_docs.push((
+                        target_scenario_path,
+                        extracted_doc,
+                        eff_scope,
+                        norm_rel_path,
+                    ));
+                } else {
+                    total_source_files += 1;
+                    pending_docs.push((target_scenario_path, extracted_doc, eff_scope));
+                }
+            }
+        }
+    }
+
+    if opts.with_dependents {
+        if let Some(ref mut changed_set) = changed_files_opt {
+            expand_changed_with_dependents(&all_extracted_docs, changed_set);
+            for (sc_path, doc, eff_scope, rel) in all_extracted_docs {
+                if changed_set.contains(&rel) {
+                    total_source_files += 1;
+                    pending_docs.push((sc_path, doc, eff_scope));
+                } else {
+                    skipped_by_reason
+                        .entry("excluded by scope filter")
+                        .or_default()
+                        .push(rel);
+                }
             }
         }
     }
 
     // Pass 2: Solve all buffered documents with cross-file ProjectIndex
-    for (target_scenario_path, mut extracted_doc) in pending_docs {
+    let mut generated_scenario_paths: Vec<PathBuf> = Vec::new();
+    for (target_scenario_path, mut extracted_doc, eff_scope) in pending_docs {
         if let Some(parent) = target_scenario_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -987,7 +1250,18 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
             None
         };
 
-        solver.solve_document_with_index(&mut extracted_doc, &project_index);
+        let solver_profile = match eff_scope.profile {
+            BudgetProfile::Smoke => SolverProfile::Smoke,
+            BudgetProfile::Exhaustive => SolverProfile::Exhaustive,
+            BudgetProfile::Standard | BudgetProfile::Disabled => SolverProfile::Standard,
+        };
+        let file_solver = SymbolicSolver::new(SolverConfig {
+            max_depth: solver_base_depth,
+            max_loop_unroll: solver_base_unroll,
+            max_scenarios_per_target: eff_scope.max_scenarios_per_target.max(1),
+            profile: solver_profile,
+        });
+        file_solver.solve_document_with_index(&mut extracted_doc, &project_index);
 
         if config.project.deduplicate_fixtures {
             FixtureDeduplicator::deduplicate(&mut extracted_doc);
@@ -1005,6 +1279,7 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
         };
 
         fs::write(&target_scenario_path, output)?;
+        generated_scenario_paths.push(target_scenario_path.clone());
         if let Ok(canonical) = target_scenario_path.canonicalize() {
             processed_scenario_files.insert(canonical);
         } else {
@@ -1012,8 +1287,22 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
         }
     }
 
-    // 2. Also re-evaluate any pre-existing scenarios in scenario_dir not processed from sources
-    if scenario_dir.exists() {
+    // 2. Also re-evaluate any pre-existing orphan IR-only scenarios not backed by a source file
+    let is_filtered_run = !opts.include.is_empty()
+        || !opts.exclude.is_empty()
+        || opts.changed_since.is_some()
+        || !config.scopes.is_empty();
+    let default_solver = SymbolicSolver::new(SolverConfig {
+        max_depth: solver_base_depth,
+        max_loop_unroll: solver_base_unroll,
+        max_scenarios_per_target: config.solver.max_scenarios_per_target.unwrap_or(28).max(1),
+        profile: match config.solver.profile.unwrap_or(BudgetProfile::Standard) {
+            BudgetProfile::Smoke => SolverProfile::Smoke,
+            BudgetProfile::Exhaustive => SolverProfile::Exhaustive,
+            BudgetProfile::Standard | BudgetProfile::Disabled => SolverProfile::Standard,
+        },
+    });
+    if !is_filtered_run && scenario_dir.exists() {
         for entry in walkdir::WalkDir::new(&scenario_dir)
             .into_iter()
             .filter_map(|e| e.ok())
@@ -1029,10 +1318,15 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
 
                     let content = fs::read_to_string(path)?;
                     if let Ok(existing_doc) = serde_json::from_str::<ScenarioDocument>(&content) {
+                        if !existing_doc.source.file.is_empty()
+                            && dir.join(&existing_doc.source.file).is_file()
+                        {
+                            continue;
+                        }
                         let mut generated_doc = existing_doc.clone();
 
                         for target in &mut generated_doc.targets {
-                            let new_scenarios = solver.solve_target(target);
+                            let new_scenarios = default_solver.solve_target(target);
                             if !new_scenarios.is_empty() {
                                 target.scenarios = new_scenarios;
                             }
@@ -1094,7 +1388,22 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
 
     // 3. If record requested, run the test runners in isolated OS sandbox to record outcomes
     if opts.record || opts.coverage_guided {
-        handle_record_execution(dir, &config)?;
+        let is_scoped_record = !opts.include.is_empty()
+            || !opts.exclude.is_empty()
+            || opts.changed_since.is_some()
+            || !config.scopes.is_empty();
+        let scoped_slice = is_scoped_record.then_some(generated_scenario_paths.as_slice());
+        let any_scope_minimizes = config.minimization.enabled
+            || config
+                .scopes
+                .iter()
+                .any(|s| s.minimize == Some(true));
+        let rec_opts = RecordOptions {
+            minimize: !opts.no_minimize && any_scope_minimizes,
+            branch_exact: opts.branch_exact
+                || config.minimization.php_driver.eq_ignore_ascii_case("hybrid"),
+        };
+        let _ = handle_record_execution_with_options(dir, &config, scoped_slice, &rec_opts)?;
     }
 
     // 4. Optional coverage-guided feedback loop
@@ -1138,7 +1447,7 @@ pub(crate) const EMBEDDED_JS_HYDRATOR_FILES: &[(&str, &str)] = &[
     ("index.js", include_str!("../../../adapters/hydrators/jest-autotest/src/index.js")),
 ];
 
-fn prepare_standalone_php_runner() -> anyhow::Result<PathBuf> {
+pub(crate) fn prepare_standalone_php_runner() -> anyhow::Result<PathBuf> {
     let runner_dir = std::env::temp_dir().join(format!("autotest-php-runner-{}", std::process::id()));
     fs::create_dir_all(&runner_dir)?;
 
@@ -1150,6 +1459,78 @@ fn prepare_standalone_php_runner() -> anyhow::Result<PathBuf> {
 declare(strict_types=1);
 
 $projectDir = getcwd();
+
+if (($argv[1] ?? '') === '--xdebug-branches' && isset($argv[2], $argv[3])) {
+    $manifestPath = $argv[2];
+    $outputPath = $argv[3];
+    $manifest = json_decode((string)file_get_contents($manifestPath), true);
+    $merged = [];
+    if (is_array($manifest) && function_exists('proc_open')) {
+        $childEnv = getenv();
+        if (!is_array($childEnv)) {
+            $childEnv = [];
+        }
+        $childEnv['XDEBUG_MODE'] = 'coverage';
+        foreach ($manifest as $item) {
+            $scFile = (string)($item['scenario_file'] ?? '');
+            $srcFile = (string)($item['source_file'] ?? '');
+            $targetsJson = json_encode($item['targets'] ?? [], JSON_UNESCAPED_SLASHES) ?: '{}';
+            if ($scFile === '' || $srcFile === '') continue;
+            $tmpOut = tempnam(sys_get_temp_dir(), 'autotest_xdbg_') . '.json';
+            $desc = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+            $proc = @proc_open(
+                [PHP_BINARY, '-d', 'pcov.enabled=0', __FILE__, '--xdebug-single', $scFile, $srcFile, $targetsJson, $tmpOut],
+                $desc,
+                $pipes,
+                $projectDir,
+                $childEnv
+            );
+            if (is_resource($proc)) {
+                fclose($pipes[0]);
+                stream_set_blocking($pipes[1], false);
+                stream_set_blocking($pipes[2], false);
+                $deadline = microtime(true) + 20.0;
+                while (microtime(true) < $deadline) {
+                    $st = proc_get_status($proc);
+                    stream_get_contents($pipes[1]);
+                    stream_get_contents($pipes[2]);
+                    if (!$st['running']) break;
+                    usleep(10000);
+                }
+                $st = proc_get_status($proc);
+                if ($st['running']) {
+                    proc_terminate($proc, 9);
+                }
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                proc_close($proc);
+            }
+            if (is_file($tmpOut)) {
+                $childMap = json_decode((string)file_get_contents($tmpOut), true);
+                if (is_array($childMap)) {
+                    foreach ($childMap as $k => $v) {
+                        $merged[$scFile . '::' . $k] = $v;
+                    }
+                }
+                @unlink($tmpOut);
+            }
+        }
+    }
+    file_put_contents($outputPath, json_encode($merged, JSON_UNESCAPED_SLASHES));
+    exit(0);
+}
+
+if (($argv[1] ?? '') === '--xdebug-single' && isset($argv[2], $argv[3], $argv[4], $argv[5])) {
+    $scFile = $argv[2];
+    $srcFileArg = $argv[3];
+    $absSrc = realpath($srcFileArg);
+    if ($absSrc === false) {
+        $absSrc = realpath($projectDir . '/' . ltrim($srcFileArg, '/'));
+    }
+    if ($absSrc !== false && function_exists('xdebug_set_filter') && defined('XDEBUG_FILTER_CODE_COVERAGE') && defined('XDEBUG_PATH_INCLUDE')) {
+        xdebug_set_filter(XDEBUG_FILTER_CODE_COVERAGE, XDEBUG_PATH_INCLUDE, [$absSrc]);
+    }
+}
 
 if (file_exists($projectDir . '/vendor/autoload.php')) {
     require_once $projectDir . '/vendor/autoload.php';
@@ -1182,6 +1563,43 @@ $hydrator = new \Autotest\Hydrator\AutotestHydrator();
 $dummyTestCase = new class {
     public function assertEquals($expected, $actual): void {}
 };
+
+if (($argv[1] ?? '') === '--xdebug-single' && isset($argv[2], $argv[3], $argv[4], $argv[5])) {
+    $scFile = $argv[2];
+    $targetsFilter = json_decode($argv[4], true);
+    $outJson = $argv[5];
+    if (is_file($scFile) && is_array($targetsFilter)) {
+        $data = json_decode((string)file_get_contents($scFile), true);
+        if (is_array($data)) {
+            $sourceFile = $data['source']['file'] ?? null;
+            if ($sourceFile) {
+                $fullSource = $projectDir . '/' . ltrim($sourceFile, '/');
+                if (file_exists($fullSource)) {
+                    require_once $fullSource;
+                }
+            }
+            foreach ($data['targets'] ?? [] as $target) {
+                $tid = (string)($target['id'] ?? '');
+                if (!isset($targetsFilter[$tid]) || !is_array($targetsFilter[$tid])) continue;
+                $wanted = array_flip($targetsFilter[$tid]);
+                foreach ($target['scenarios'] ?? [] as $scenario) {
+                    $sName = (string)($scenario['name'] ?? '');
+                    if (!isset($wanted[$sName])) continue;
+                    try {
+                        $hydrator->executeScenario($scFile, $scenario, $dummyTestCase, [
+                            'record' => true,
+                            'target_id' => $tid,
+                            'xdebug_branches' => true,
+                            'xdebug_out' => $outJson,
+                        ]);
+                    } catch (\Throwable) {
+                    }
+                }
+            }
+        }
+    }
+    exit(0);
+}
 
 $recordFile = static function (string $path, \Autotest\Hydrator\AutotestHydrator $hydrator, object $dummyTestCase, string $projectDir, int &$recordedCount, int &$errorCount): void {
     $data = json_decode((string)file_get_contents($path), true);
@@ -1218,34 +1636,75 @@ if (($argv[1] ?? '') === '--single' && isset($argv[2])) {
     $singlePath = $argv[2];
     if (is_file($singlePath)) {
         $recordFile($singlePath, $hydrator, $dummyTestCase, $projectDir, $recordedCount, $errorCount);
+        \Autotest\Hydrator\AutotestHydrator::flushStaging();
     }
     echo "Recorded {$recordedCount} scenarios ({$errorCount} errors)\n";
     exit(0);
 }
 
 $scenarioDir = $argv[1] ?? ($projectDir . '/tests/scenarios');
-if (!is_dir($scenarioDir)) {
-    fwrite(STDERR, "Scenario directory not found: {$scenarioDir}\n");
-    exit(1);
-}
-
-$iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($scenarioDir));
 $scenarioFiles = [];
-foreach ($iterator as $file) {
-    if (!$file->isFile()) continue;
-    $path = $file->getPathname();
-    if (!str_ends_with($path, '.autotest.json') || str_ends_with($path, '.staging.json')) {
-        continue;
+$filesManifest = getenv('AUTOTEST_FILES');
+$singleFileFilter = getenv('AUTOTEST_FILE');
+if ($filesManifest !== false && $filesManifest !== '' && is_file($filesManifest)) {
+    $lines = file($filesManifest, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+    $seen = [];
+    foreach ($lines as $rawLine) {
+        $line = trim($rawLine);
+        if ($line === '') continue;
+        $candidates = [$line, $projectDir . '/' . ltrim($line, '/'), $scenarioDir . '/' . ltrim($line, '/')];
+        foreach ($candidates as $cand) {
+            if (is_file($cand)) {
+                $resolved = realpath($cand) ?: $cand;
+                if (!isset($seen[$resolved])) {
+                    $seen[$resolved] = true;
+                    $scenarioFiles[] = $resolved;
+                }
+                break;
+            }
+        }
     }
-    $scenarioFiles[] = $path;
+    sort($scenarioFiles);
+} elseif ($singleFileFilter !== false && $singleFileFilter !== '') {
+    $candidates = [$singleFileFilter, $projectDir . '/' . ltrim($singleFileFilter, '/'), $scenarioDir . '/' . ltrim($singleFileFilter, '/')];
+    foreach ($candidates as $cand) {
+        if (is_file($cand)) {
+            $scenarioFiles[] = realpath($cand) ?: $cand;
+            break;
+        }
+    }
+} else {
+    if (!is_dir($scenarioDir)) {
+        fwrite(STDERR, "Scenario directory not found: {$scenarioDir}\n");
+        exit(1);
+    }
+    $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($scenarioDir));
+    foreach ($iterator as $file) {
+        if (!$file->isFile()) continue;
+        $path = $file->getPathname();
+        if (!str_ends_with($path, '.autotest.json') || str_ends_with($path, '.staging.json')) {
+            continue;
+        }
+        $scenarioFiles[] = $path;
+    }
+    sort($scenarioFiles);
 }
-sort($scenarioFiles);
 
 $canProcOpen = function_exists('proc_open');
 foreach ($scenarioFiles as $path) {
     if ($canProcOpen) {
         $desc = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
-        $proc = @proc_open([PHP_BINARY, __FILE__, '--single', $path], $desc, $pipes, $projectDir);
+        $cmd = [PHP_BINARY];
+        if (getenv('AUTOTEST_COVERAGE') === '1') {
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.enabled=1';
+            $cmd[] = '-d';
+            $cmd[] = 'xdebug.mode=off';
+        }
+        $cmd[] = __FILE__;
+        $cmd[] = '--single';
+        $cmd[] = $path;
+        $proc = @proc_open($cmd, $desc, $pipes, $projectDir);
         if (is_resource($proc)) {
             fclose($pipes[0]);
             stream_set_blocking($pipes[1], false);
@@ -1277,6 +1736,7 @@ foreach ($scenarioFiles as $path) {
     }
     $recordFile($path, $hydrator, $dummyTestCase, $projectDir, $recordedCount, $errorCount);
 }
+\Autotest\Hydrator\AutotestHydrator::flushStaging();
 
 echo "Recorded {$recordedCount} scenarios ({$errorCount} errors)\n";
 "#;
@@ -1348,12 +1808,38 @@ fn prepare_standalone_ts_runner(dir: &Path) -> anyhow::Result<PathBuf> {
     let runner_script = format!(
         r#"const fs = require('node:fs');
 const path = require('node:path');
-const {{ executeAutotestScenario, ModuleStubber }} = require({hydrator_str});
+const {{ executeAutotestScenario, flushAllRecordings, ModuleStubber }} = require({hydrator_str});
 
 const projectDir = process.cwd();
 ModuleStubber.install({{ projectRoot: projectDir, registerTs: true }});
 
 function collectFiles(dir) {{
+  const filesManifest = process.env.AUTOTEST_FILES || '';
+  if (filesManifest && fs.existsSync(filesManifest)) {{
+    const seen = new Set();
+    const out = [];
+    for (const rawLine of fs.readFileSync(filesManifest, 'utf8').split(/\r?\n/)) {{
+      const line = rawLine.trim();
+      if (!line) continue;
+      const candidates = [line, path.resolve(projectDir, line), path.resolve(dir, line)];
+      const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
+      if (found) {{
+        const resolved = path.resolve(found);
+        if (!seen.has(resolved)) {{
+          seen.add(resolved);
+          out.push(resolved);
+        }}
+      }}
+    }}
+    out.sort();
+    return out;
+  }}
+  const singleFile = process.env.AUTOTEST_FILE || '';
+  if (singleFile) {{
+    const candidates = [singleFile, path.resolve(projectDir, singleFile), path.resolve(dir, singleFile)];
+    const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
+    return found ? [path.resolve(found)] : [];
+  }}
   const out = [];
   if (!fs.existsSync(dir)) return out;
   const walk = (d) => {{
@@ -1390,6 +1876,7 @@ function collectFiles(dir) {{
       }}
     }}
   }}
+  flushAllRecordings();
   const stubbed = ModuleStubber.getStubbedModules();
   console.log(`Autotest TS runner: ${{passed}}/${{total}} passed, ${{failed}} failed (stubbed modules: ${{stubbed.length}})`);
   if (stubbed.length > 0) {{
@@ -1503,11 +1990,53 @@ export default async (env) => {{
     Ok(config_path)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RecordOptions {
+    pub minimize: bool,
+    pub branch_exact: bool,
+}
+
 pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::Result<()> {
+    let rec_opts = RecordOptions {
+        minimize: config.minimization.enabled,
+        branch_exact: config
+            .minimization
+            .php_driver
+            .eq_ignore_ascii_case("hybrid"),
+    };
+    let _ = handle_record_execution_with_options(dir, config, None, &rec_opts)?;
+    Ok(())
+}
+
+fn scenario_file_matches_language(
+    path: &Path,
+    lang_name: &str,
+    lang_cfg: &config::LanguageConfig,
+) -> bool {
+    let driver_opt = language_driver::LanguageRegistry::driver_for(lang_name);
+    if let Ok(content) = fs::read_to_string(path) {
+        if let Ok(doc) = serde_json::from_str::<ScenarioDocument>(&content) {
+            let src = &doc.source.file;
+            if !lang_cfg.extensions.is_empty() {
+                return language_driver::source_file_matches_extensions(src, &lang_cfg.extensions);
+            } else if let Some(driver) = driver_opt {
+                return driver.matches_source_file(src);
+            }
+        }
+    }
+    false
+}
+
+pub fn handle_record_execution_with_options(
+    dir: &Path,
+    config: &AutotestConfig,
+    scoped_files: Option<&[PathBuf]>,
+    opts: &RecordOptions,
+) -> anyhow::Result<Vec<PathBuf>> {
     println!("\nRecording execution outcomes in OS sandbox...");
     let sandbox_runner = autotest_sandbox::SandboxRunner::new(autotest_sandbox::SandboxConfig {
         mode: config.sandbox.mode.clone(),
-        timeout_ms: config.sandbox.timeout_ms.max(180_000),
+        timeout_ms: config.sandbox.timeout_ms.max(600_000),
         block_network: config.sandbox.block_network,
         allow_temp_fs_only: config.sandbox.allow_temp_fs_only,
     });
@@ -1519,11 +2048,36 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
     let scenario_dir = dir.join(&config.project.scenario_dir);
     let mut total_staged_entries = 0;
 
+    let manifest_path: Option<PathBuf> = if let Some(files) = scoped_files {
+        if files.is_empty() {
+            println!("No scoped scenario files to record.");
+            return Ok(Vec::new());
+        }
+        let mpath = std::env::temp_dir().join(format!("autotest-files-{}.txt", std::process::id()));
+        let mut lines = Vec::new();
+        for f in files {
+            let abs = if f.is_absolute() { f.clone() } else { dir.join(f) };
+            let resolved = abs.canonicalize().unwrap_or(abs);
+            lines.push(resolved.to_string_lossy().to_string());
+        }
+        fs::write(&mpath, lines.join("\n"))?;
+        Some(mpath)
+    } else {
+        None
+    };
+
     for (lang_name, lang_cfg) in &config.languages {
         if !should_run_language_cfg(dir, lang_name, lang_cfg) {
             continue;
         }
-        if !has_scenarios_for_language(&scenario_dir, lang_name, lang_cfg) {
+        let has_matching_scenarios = if let Some(files) = scoped_files {
+            files
+                .iter()
+                .any(|f| scenario_file_matches_language(f, lang_name, lang_cfg))
+        } else {
+            has_scenarios_for_language(&scenario_dir, lang_name, lang_cfg)
+        };
+        if !has_matching_scenarios {
             continue;
         }
 
@@ -1551,7 +2105,22 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
         let local_vitest = dir.join("node_modules/.bin/vitest");
         let local_jest = dir.join("node_modules/.bin/jest");
         let local_phpunit = dir.join("vendor/bin/phpunit");
-        let mut extra_env_owned: Vec<(String, String)> = vec![("AUTOTEST_RECORD".to_string(), "1".to_string())];
+        let mut extra_env_owned: Vec<(String, String)> = vec![
+            ("AUTOTEST_RECORD".to_string(), "1".to_string()),
+            ("AUTOTEST_BATCH_STAGING".to_string(), "1".to_string()),
+        ];
+        if opts.minimize {
+            extra_env_owned.push(("AUTOTEST_COVERAGE".to_string(), "1".to_string()));
+            if lang_name == "php" {
+                extra_env_owned.push(("XDEBUG_MODE".to_string(), "off".to_string()));
+            }
+        }
+        if let Some(ref mpath) = manifest_path {
+            extra_env_owned.push((
+                "AUTOTEST_FILES".to_string(),
+                mpath.to_string_lossy().to_string(),
+            ));
+        }
 
         let (program, args): (String, Vec<String>) = if let Some(ref rec_cmd) = lang_cfg.record_command {
             let mut words = external_extractor::split_shell_words(rec_cmd);
@@ -1641,13 +2210,18 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
                     )
                 } else {
                     let runner_path = prepare_standalone_php_runner()?;
-                    (
-                        "php".to_string(),
-                        vec![
-                            runner_path.to_string_lossy().to_string(),
-                            scenario_dir.to_string_lossy().to_string(),
-                        ],
-                    )
+                    let mut php_args = Vec::new();
+                    if opts.minimize {
+                        php_args.extend([
+                            "-d".to_string(),
+                            "pcov.enabled=1".to_string(),
+                            "-d".to_string(),
+                            "xdebug.mode=off".to_string(),
+                        ]);
+                    }
+                    php_args.push(runner_path.to_string_lossy().to_string());
+                    php_args.push(scenario_dir.to_string_lossy().to_string());
+                    ("php".to_string(), php_args)
                 }
             }
             _ => continue,
@@ -1690,13 +2264,34 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
         }
     }
 
-    // Inspect staged files
+    if let Some(ref mpath) = manifest_path {
+        let _ = fs::remove_file(mpath);
+    }
+
+    // Inspect staged files (filtered to scoped_files when scoped)
+    let scoped_staging_set: Option<HashSet<PathBuf>> = scoped_files.map(|files| {
+        files
+            .iter()
+            .map(|f| {
+                let sf = autotest_sandbox::StagingManager::staging_path_for(f);
+                sf.canonicalize().unwrap_or(sf)
+            })
+            .collect()
+    });
+    let mut returned_staging_files = Vec::new();
     if let Ok(staged_files) = autotest_sandbox::StagingManager::find_staging_files(&scenario_dir) {
-        for sf in &staged_files {
-            if let Ok(entries) = autotest_sandbox::StagingManager::read_staging(sf) {
+        for sf in staged_files {
+            if let Some(ref allow) = scoped_staging_set {
+                let canon = sf.canonicalize().unwrap_or_else(|_| sf.clone());
+                if !allow.contains(&canon) {
+                    continue;
+                }
+            }
+            if let Ok(entries) = autotest_sandbox::StagingManager::read_staging(&sf) {
                 total_staged_entries += entries.len();
                 println!("  Staged {} recorded scenarios in {}", entries.len(), sf.display());
             }
+            returned_staging_files.push(sf);
         }
     }
 
@@ -1709,7 +2304,79 @@ pub fn handle_record_execution(dir: &Path, config: &AutotestConfig) -> anyhow::R
         println!("No new outcomes were staged.");
     }
 
-    Ok(())
+    if opts.minimize && !returned_staging_files.is_empty() {
+        let mut grouped: BTreeMap<(bool, String, Option<usize>), Vec<PathBuf>> = BTreeMap::new();
+        for sf in &returned_staging_files {
+            let parent = sf.parent().unwrap_or(Path::new("."));
+            let fname = sf.file_name().unwrap_or_default().to_string_lossy();
+            let main_name = if let Some(stem) = fname.strip_suffix(".staging.json") {
+                format!("{}.json", stem)
+            } else {
+                fname.replace(".staging.json", ".json")
+            };
+            let main_path = parent.join(main_name);
+            let src_file = fs::read_to_string(&main_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<ScenarioDocument>(&s).ok())
+                .map(|d| d.source.file)
+                .unwrap_or_default();
+            let eff = config.resolve_scope_for_path(&src_file);
+            if !eff.minimize {
+                continue;
+            }
+            let drv = if opts.branch_exact {
+                "hybrid".to_string()
+            } else {
+                eff.php_driver.clone()
+            };
+            let max_cap = if config.scopes.is_empty() && config.solver.max_scenarios_per_target.is_none() {
+                None
+            } else {
+                Some(eff.max_scenarios_per_target.max(1))
+            };
+            grouped
+                .entry((eff.minimize, drv, max_cap))
+                .or_default()
+                .push(sf.clone());
+        }
+
+        let mut min_total = minimizer::MinimizeSummary::default();
+        for ((_en, drv_str, max_cap), files_batch) in grouped {
+            let min_cfg = minimizer::MinimizeConfig {
+                enabled: true,
+                php_driver: minimizer::PhpCoverageDriver::from_str_opt(&drv_str),
+                max_scenarios_per_target: max_cap,
+                inline_branch_tiebreak_cap: config.minimization.inline_branch_tiebreak_cap,
+            };
+            let sum = minimizer::minimize_staging_files(dir, config, &files_batch, &min_cfg)?;
+            min_total.merge_from(&sum);
+        }
+
+        if min_total.total_scenarios > 0 {
+            println!(
+                "Minimization: kept {}/{} scenarios (pruned {}: {} duplicate exceptions, {} redundant coverage, {} budget cap)",
+                min_total.kept_scenarios,
+                min_total.total_scenarios,
+                min_total.pruned_scenarios,
+                min_total.pruned_duplicate_exception,
+                min_total.pruned_redundant_coverage,
+                min_total.pruned_budget_cap
+            );
+            if min_total.xdebug_rechecked_scenarios > 0 {
+                println!(
+                    "  Hybrid Xdebug branch check: rechecked {}, rescued {}",
+                    min_total.xdebug_rechecked_scenarios, min_total.xdebug_rescued_scenarios
+                );
+            }
+            if min_total.fallback_no_coverage {
+                println!(
+                    "  Notice: runtime line/branch coverage unavailable for some targets; collapsed duplicate exceptions and distinct outcomes only."
+                );
+            }
+        }
+    }
+
+    Ok(returned_staging_files)
 }
 
 pub fn handle_verify(dir: &Path) -> anyhow::Result<()> {
@@ -1824,19 +2491,38 @@ pub fn handle_approve(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<(
     }
 
     let mut total_scenarios = 0;
+    let mut total_pruned = 0;
     let mut total_files = 0;
 
     for sf in staging_files {
-        let count = autotest_sandbox::StagingManager::merge_verified_staging(&sf)?;
-        println!("  Approved and merged {} scenario(s) from {}", count, sf.display());
+        let (count, pruned) =
+            autotest_sandbox::StagingManager::merge_verified_staging_with_report(&sf)?;
+        if pruned > 0 {
+            println!(
+                "  Approved and merged {} scenario(s) ({} pruned) from {}",
+                count,
+                pruned,
+                sf.display()
+            );
+        } else {
+            println!("  Approved and merged {} scenario(s) from {}", count, sf.display());
+        }
         total_files += 1;
         total_scenarios += count;
+        total_pruned += pruned;
     }
 
-    println!(
-        "\nSuccessfully approved: {} scenarios merged across {} file(s).",
-        total_scenarios, total_files
-    );
+    if total_pruned > 0 {
+        println!(
+            "\nSuccessfully approved: {} scenarios merged ({} pruned) across {} file(s).",
+            total_scenarios, total_pruned, total_files
+        );
+    } else {
+        println!(
+            "\nSuccessfully approved: {} scenarios merged across {} file(s).",
+            total_scenarios, total_files
+        );
+    }
     Ok(())
 }
 

@@ -51,6 +51,38 @@ final class RecorderHook
         ];
     }
 
+    public function extractThrowSite(\Throwable $e, ?string $sourceFile): ?string
+    {
+        $normSource = $sourceFile !== null ? ltrim(str_replace('\\', '/', $sourceFile), './') : null;
+        $sourceBase = $normSource !== null ? basename($normSource) : null;
+
+        $frames = [['file' => $e->getFile(), 'line' => $e->getLine()]];
+        foreach ($e->getTrace() as $frame) {
+            if (isset($frame['file'], $frame['line'])) {
+                $frames[] = ['file' => (string)$frame['file'], 'line' => (int)$frame['line']];
+            }
+        }
+
+        if ($normSource !== null && $normSource !== '') {
+            foreach ($frames as $frame) {
+                $normFrame = str_replace('\\', '/', $frame['file']);
+                if (str_ends_with($normFrame, '/' . $normSource) || $normFrame === $normSource) {
+                    return $normSource . ':' . $frame['line'];
+                }
+            }
+            if ($sourceBase !== null && $sourceBase !== '') {
+                foreach ($frames as $frame) {
+                    if (basename(str_replace('\\', '/', $frame['file'])) === $sourceBase) {
+                        return $sourceBase . ':' . $frame['line'];
+                    }
+                }
+            }
+        }
+
+        $topFile = str_replace('\\', '/', $e->getFile());
+        return ($topFile !== '' ? basename($topFile) : 'unknown') . ':' . $e->getLine();
+    }
+
     private function isNonDeterministicOrOpaqueReturn(mixed $val): bool
     {
         if (is_resource($val)) {

@@ -14,6 +14,7 @@ class MockBinder {
    * @returns {{ mock: object, verify: () => void }}
    */
   createMock(mockSpecs, classRegistry = {}, options = {}) {
+    const traceSink = options.traceSink && typeof options.traceSink === 'object' ? options.traceSink : null;
     const mock = (options.baseProps && typeof options.baseProps === 'object')
       ? { ...options.baseProps }
       : {};
@@ -75,6 +76,10 @@ class MockBinder {
 
       const mockFn = (...actualArgs) => {
         allCallLog.push(actualArgs);
+        if (traceSink) {
+          const traceKey = (specsForMethod[0] && specsForMethod[0].target) || methodName;
+          traceSink[traceKey] = (traceSink[traceKey] || 0) + 1;
+        }
 
         if (specsForMethod.length === 1) {
           const spec = specsForMethod[0];
@@ -124,7 +129,7 @@ class MockBinder {
     }
 
     const finalMock = options.recursive
-      ? this._createRecursiveProxy(mock, 0, 4, options.eventSink || null)
+      ? this._createRecursiveProxy(mock, 0, 4, options.eventSink || null, traceSink)
       : mock;
 
     if (Array.isArray(options.eventSink)) {
@@ -154,7 +159,7 @@ class MockBinder {
     };
   }
 
-  _createRecursiveProxy(baseTarget = {}, depth = 0, maxDepth = 4, eventSink = null) {
+  _createRecursiveProxy(baseTarget = {}, depth = 0, maxDepth = 4, eventSink = null, traceSink = null) {
     const stubCache = new Map();
     const ignoredKeys = new Set([
       'then', 'catch', 'finally', '$$typeof', 'asymmetricMatch', 'nodeType',
@@ -180,6 +185,10 @@ class MockBinder {
         }
 
         const fn = (..._args) => {
+          if (traceSink) {
+            const tk = 'proxy.' + key;
+            traceSink[tk] = (traceSink[tk] || 0) + 1;
+          }
           const kl = key.toLowerCase();
           if (key === 'get' && typeof _args[0] === 'function') {
             try {
@@ -228,7 +237,7 @@ class MockBinder {
             return '';
           }
           if (depth < maxDepth) {
-            return this._createRecursiveProxy({}, depth + 1, maxDepth, eventSink);
+            return this._createRecursiveProxy({}, depth + 1, maxDepth, eventSink, traceSink);
           }
           return {};
         };

@@ -191,6 +191,7 @@ export class Calculator {
         recorded_at: "2026-11-18T12:00:00Z".to_string(),
         mode: "recorded".to_string(),
         expected: serde_json::json!({ "value": 42 }),
+        ..Default::default()
     };
     StagingManager::write_staging(&staging_path, &[staged_entry]).unwrap();
     assert!(staging_path.exists());
@@ -260,6 +261,7 @@ fn test_approve_specific_file_filter() {
             recorded_at: "2026-11-18T12:00:00Z".to_string(),
             mode: "recorded".to_string(),
             expected: serde_json::json!({ "value": null }),
+            ..Default::default()
         }],
     )
     .unwrap();
@@ -272,6 +274,7 @@ fn test_approve_specific_file_filter() {
             recorded_at: "2026-11-18T12:00:00Z".to_string(),
             mode: "recorded".to_string(),
             expected: serde_json::json!({ "value": null }),
+            ..Default::default()
         }],
     )
     .unwrap();
@@ -910,5 +913,249 @@ extractor = "rpc:nonexistent-autotest-worker-bin"
     assert!(
         msg.contains("failed to start"),
         "expected fail-fast error message on unreachable external extractor, got: {msg}"
+    );
+}
+
+#[test]
+fn test_scopes_disabled_dto_still_indexes_for_enabled_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    fs::create_dir_all(dir.join("src/dto")).unwrap();
+    fs::create_dir_all(dir.join("src/billing")).unwrap();
+    fs::write(
+        dir.join("composer.json"),
+        r#"{"name": "demo/scoped", "autoload": {"psr-4": {"App\\": "src/"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/dto/Money.php"),
+        r#"<?php
+namespace App\dto;
+final class Money {
+    private function __construct(public int $cents) {}
+    public static function of(int $cents): self { return new self($cents); }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/billing/Pricer.php"),
+        r#"<?php
+namespace App\billing;
+use App\dto\Money;
+final class Pricer {
+    public function double(Money $m): int {
+        return $m->cents * 2;
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("autotest.toml"),
+        r#"
+[[scopes]]
+paths = ["src/dto/**"]
+profile = "disabled"
+
+[[scopes]]
+paths = ["src/billing/**"]
+profile = "smoke"
+max_scenarios = 2
+"#,
+    )
+    .unwrap();
+
+    handle_generate_with_options(
+        dir,
+        GenerateOptions {
+            force_all: true,
+            non_interactive: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        !dir.join("tests/scenarios/dto/Money.autotest.json").exists(),
+        "disabled scope must not emit scenario file"
+    );
+    let pricer_path = dir.join("tests/scenarios/billing/Pricer.autotest.json");
+    assert!(pricer_path.is_file(), "enabled scope must emit Pricer.autotest.json");
+    let doc: ScenarioDocument = serde_json::from_str(&fs::read_to_string(pricer_path).unwrap()).unwrap();
+    let scs = &doc.targets[0].scenarios;
+    assert!(!scs.is_empty() && scs.len() <= 2);
+    let money_json = serde_json::to_string(&scs[0].inputs).unwrap();
+    assert!(
+        money_json.contains("Money") && money_json.contains("$factory"),
+        "Pass 1 indexing of disabled Money.php should synthesize Money::$factory input: {}",
+        money_json
+    );
+}
+
+#[test]
+fn test_changed_since_git_filters_committed_and_uncommitted_without_clobbering() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/Untouched.ts"),
+        "export class Untouched { public ping(): number { return 1; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/Edited.ts"),
+        "export class Edited { public calc(x: number): number { return x + 1; } }\n",
+    )
+    .unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    handle_init(dir, false).unwrap();
+    handle_generate(dir, true, false, false, true).unwrap();
+
+    let untouched_sc = dir.join("tests/scenarios/Untouched.autotest.json");
+    let edited_sc = dir.join("tests/scenarios/Edited.autotest.json");
+    assert!(untouched_sc.is_file());
+    assert!(edited_sc.is_file());
+
+    // Mark a custom marker inside Untouched.autotest.json to verify Pass 2b does not clobber it
+    let mut untouched_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&untouched_sc).unwrap()).unwrap();
+    untouched_val["targets"][0]["scenarios"][0]["tags"] = serde_json::json!(["preserve_sentinel"]);
+    fs::write(&untouched_sc, serde_json::to_string_pretty(&untouched_val).unwrap()).unwrap();
+
+    // Commit an edit to Edited.ts and leave NewAdded.ts untracked
+    fs::write(
+        dir.join("src/Edited.ts"),
+        "export class Edited { public calc(x: number): number { if (x < 0) return 0; return x + 2; } }\n",
+    )
+    .unwrap();
+    run_git(&["add", "src/Edited.ts"]);
+    run_git(&["commit", "-m", "edit Edited"]);
+
+    fs::write(
+        dir.join("src/NewAdded.ts"),
+        "export class NewAdded { public greet(name: string): string { return 'hi ' + name; } }\n",
+    )
+    .unwrap();
+
+    handle_generate_with_options(
+        dir,
+        GenerateOptions {
+            force: true,
+            non_interactive: true,
+            changed_since: Some("HEAD~1".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let new_sc = dir.join("tests/scenarios/NewAdded.autotest.json");
+    assert!(new_sc.is_file(), "untracked NewAdded.ts should be generated");
+    let edited_doc: ScenarioDocument =
+        serde_json::from_str(&fs::read_to_string(&edited_sc).unwrap()).unwrap();
+    assert!(edited_doc.targets[0].scenarios.len() >= 2);
+
+    let untouched_after = fs::read_to_string(&untouched_sc).unwrap();
+    assert!(
+        untouched_after.contains("preserve_sentinel"),
+        "Untouched scenario file must not be clobbered by --changed-since"
+    );
+}
+
+#[test]
+fn test_record_minimization_and_approve_prunes_redundant_scenarios() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name": "min-demo", "type": "commonjs"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("src/Checker.js"),
+        r#"
+class Checker {
+  evaluate(x) {
+    if (x < 0) {
+      throw new Error('negative: ' + x);
+    }
+    if (x === 42) {
+      return 'answer';
+    }
+    return 'ok';
+  }
+}
+module.exports = { Checker };
+"#,
+    )
+    .unwrap();
+
+    handle_init(dir, false).unwrap();
+    handle_generate_with_options(
+        dir,
+        GenerateOptions {
+            force_all: true,
+            record: true,
+            non_interactive: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let sc_path = dir.join("tests/scenarios/Checker.autotest.json");
+    let st_path = StagingManager::staging_path_for(&sc_path);
+    assert!(st_path.is_file(), "staging file should exist after record");
+
+    let initial_doc: ScenarioDocument =
+        serde_json::from_str(&fs::read_to_string(&sc_path).unwrap()).unwrap();
+    let initial_count = initial_doc.targets[0].scenarios.len();
+    assert!(initial_count >= 3, "expected >=3 generated scenarios, got {}", initial_count);
+
+    let staged = StagingManager::read_staging(&st_path).unwrap();
+    assert!(
+        staged.iter().any(|e| e.status.as_deref() == Some("kept")),
+        "expected kept entries in staging"
+    );
+    assert!(
+        staged.iter().any(|e| e.coverage.as_ref().is_some_and(|c| !c.branches.is_empty() || !c.lines.is_empty())),
+        "expected V8 coverage metadata in staging entries: {:?}",
+        staged
+    );
+
+    handle_approve(dir, None).unwrap();
+    assert!(!st_path.exists());
+    handle_verify(dir).unwrap();
+
+    let final_doc: ScenarioDocument =
+        serde_json::from_str(&fs::read_to_string(&sc_path).unwrap()).unwrap();
+    assert!(
+        final_doc.targets[0].scenarios.len() <= initial_count,
+        "approved scenario count should not exceed initial count"
     );
 }

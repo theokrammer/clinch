@@ -8,7 +8,7 @@ use thiserror::Error;
 use tracing::warn;
 
 pub mod staging;
-pub use staging::{StagingEntry, StagingManager, StagingError};
+pub use staging::{StagingCoverage, StagingEntry, StagingError, StagingManager};
 
 #[derive(Error, Debug)]
 pub enum SandboxError {

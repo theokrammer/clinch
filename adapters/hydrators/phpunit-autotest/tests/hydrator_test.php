@@ -799,6 +799,125 @@ namespace Tests\Autotest {
             @unlink($tempStubJson);
         }
         echo "  PHP missing-class fallback autoloader test passed\n";
+
+        // 21. Mock trace, throw_site & PCOV coverage capture in record mode
+        $covSrc = sys_get_temp_dir() . '/autotest_cov_sample_' . uniqid() . '.php';
+        $covJson = sys_get_temp_dir() . '/autotest_cov_sample_' . uniqid() . '.autotest.json';
+        $covStaging = str_replace('.autotest.json', '.autotest.staging.json', $covJson);
+        try {
+            file_put_contents($covSrc, "<?php\nnamespace AutotestCovDemo;\ninterface Dep {\n    public function check(int \$v): bool;\n}\nclass Worker {\n    public function __construct(private Dep \$dep) {}\n    public function run(int \$x): int {\n        if (\$x < 0) {\n            throw new \\InvalidArgumentException('neg');\n        }\n        if (\$this->dep->check(\$x)) {\n            return \$x * 2;\n        }\n        return \$x;\n    }\n}\n");
+            require_once $covSrc;
+            file_put_contents($covJson, json_encode([
+                'schema_version' => '1.0',
+                'source' => ['file' => $covSrc, 'content_hash' => 'sha256:1', 'analyzer' => 'test'],
+                'targets' => [[
+                    'id' => 'AutotestCovDemo\\Worker::run',
+                    'kind' => 'method',
+                    'signature' => [
+                        'constructor_args' => [['name' => 'dep', 'type' => 'AutotestCovDemo\\Dep']],
+                        'parameters' => [['name' => 'x', 'type' => 'int']],
+                        'return_type' => 'int',
+                    ],
+                    'scenarios' => [
+                        [
+                            'name' => 'neg_throws',
+                            'inputs' => ['x' => -1],
+                            'mocks' => [],
+                            'expected' => ['outcome' => 'return'],
+                        ],
+                        [
+                            'name' => 'dep_true',
+                            'inputs' => ['x' => 5],
+                            'mocks' => [['target' => 'dep.check', 'when_args' => [], 'returns' => [['return' => true]]]],
+                            'expected' => ['outcome' => 'return'],
+                        ],
+                    ],
+                ]],
+            ]));
+            $hydrator->executeScenario($covJson, [
+                'name' => 'neg_throws',
+                'inputs' => ['x' => -1],
+                'mocks' => [],
+                'expected' => ['outcome' => 'return'],
+            ], $testCase, ['record' => true, 'coverage' => true]);
+            $hydrator->executeScenario($covJson, [
+                'name' => 'dep_true',
+                'inputs' => ['x' => 5],
+                'mocks' => [['target' => 'dep.check', 'when_args' => [], 'returns' => [['return' => true]]]],
+                'expected' => ['outcome' => 'return'],
+            ], $testCase, ['record' => true, 'coverage' => true]);
+            $staged = json_decode((string)file_get_contents($covStaging), true);
+            assert(is_array($staged) && count($staged) === 2);
+            assert(($staged[0]['throw_site'] ?? null) !== null && str_ends_with((string)$staged[0]['throw_site'], ':10'));
+            assert(($staged[1]['mock_trace']['AutotestCovDemo\\Dep::check'] ?? 0) === 1);
+            if (function_exists('pcov\\start') && (bool)ini_get('pcov.enabled')) {
+                assert(($staged[1]['coverage']['driver'] ?? '') === 'pcov');
+                assert(!empty($staged[1]['coverage']['lines']));
+            }
+        } finally {
+            @unlink($covSrc);
+            @unlink($covJson);
+            @unlink($covStaging);
+        }
+        echo "  PHP mock_trace, throw_site & coverage capture tests passed\n";
+
+        // 22. Superglobal ($_SERVER) snapshot/restore isolation across scenarios
+        $origHost = $_SERVER['HTTP_HOST'] ?? null;
+        $sgSrc = sys_get_temp_dir() . '/autotest_sg_' . uniqid() . '.php';
+        $sgJson = sys_get_temp_dir() . '/autotest_sg_' . uniqid() . '.autotest.json';
+        try {
+            file_put_contents($sgSrc, "<?php\nnamespace AutotestSgDemo;\nclass ReqState {\n    public function setHost(string \$h): string {\n        \$_SERVER['HTTP_HOST'] = \$h;\n        return \$_SERVER['HTTP_HOST'];\n    }\n    public function getHost(): ?string {\n        return \$_SERVER['HTTP_HOST'] ?? null;\n    }\n}\n");
+            require_once $sgSrc;
+            file_put_contents($sgJson, json_encode([
+                'schema_version' => '1.0',
+                'source' => ['file' => $sgSrc, 'content_hash' => 'sha256:sg', 'analyzer' => 'test'],
+                'targets' => [
+                    [
+                        'id' => 'AutotestSgDemo\\ReqState::setHost',
+                        'kind' => 'method',
+                        'signature' => [
+                            'constructor_args' => [],
+                            'parameters' => [['name' => 'h', 'type' => 'string']],
+                            'return_type' => 'string',
+                        ],
+                        'scenarios' => [[
+                            'name' => 'mutate_host',
+                            'inputs' => ['h' => 'leaked.example.test'],
+                            'expected' => ['outcome' => 'return', 'value' => 'leaked.example.test'],
+                        ]],
+                    ],
+                    [
+                        'id' => 'AutotestSgDemo\\ReqState::getHost',
+                        'kind' => 'method',
+                        'signature' => [
+                            'constructor_args' => [],
+                            'parameters' => [],
+                            'return_type' => '?string',
+                        ],
+                        'scenarios' => [[
+                            'name' => 'read_host',
+                            'inputs' => [],
+                            'expected' => ['outcome' => 'return', 'value' => $origHost],
+                        ]],
+                    ],
+                ],
+            ]));
+            $hydrator->executeScenario($sgJson, [
+                'name' => 'mutate_host',
+                'inputs' => ['h' => 'leaked.example.test'],
+                'expected' => ['outcome' => 'return', 'value' => 'leaked.example.test'],
+            ], $testCase, ['target_id' => 'AutotestSgDemo\\ReqState::setHost']);
+            $hydrator->executeScenario($sgJson, [
+                'name' => 'read_host',
+                'inputs' => [],
+                'expected' => ['outcome' => 'return', 'value' => $origHost],
+            ], $testCase, ['target_id' => 'AutotestSgDemo\\ReqState::getHost']);
+            assert(($_SERVER['HTTP_HOST'] ?? null) === $origHost);
+        } finally {
+            @unlink($sgSrc);
+            @unlink($sgJson);
+        }
+        echo "  PHP superglobal snapshot/restore isolation test passed\n";
     } catch (\Throwable $e) {
         $errors[] = "AutotestHydrator end-to-end failed: " . $e->getMessage();
         echo "  AutotestHydrator end-to-end FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";

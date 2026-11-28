@@ -85,7 +85,64 @@ class RecorderHook {
       });
     }
 
+    if (options.coverage && typeof options.coverage === 'object') {
+      entry.coverage = options.coverage;
+    }
+    if (options.throwSite) {
+      entry.throw_site = String(options.throwSite);
+    }
+    if (options.mockTrace && typeof options.mockTrace === 'object' && Object.keys(options.mockTrace).length > 0) {
+      const sortedTrace = {};
+      for (const tk of Object.keys(options.mockTrace).sort()) {
+        sortedTrace[tk] = options.mockTrace[tk];
+      }
+      entry.mock_trace = sortedTrace;
+    }
+
     this.stagingEntries.get(key).push(entry);
+  }
+
+  extractThrowSite(err, sourceFile) {
+    if (!err || typeof err.stack !== 'string') return null;
+    const normSource = sourceFile ? String(sourceFile).replace(/\\/g, '/').replace(/^\.\//, '') : '';
+    const sourceBase = normSource ? path.basename(normSource) : '';
+    const frames = [];
+    for (const rawLine of err.stack.split('\n')) {
+      const m = rawLine.match(/\(?((?:file:\/\/\/?)?[^():\n]+):(\d+):(\d+)\)?\s*$/);
+      if (!m) continue;
+      let file = m[1];
+      if (file.startsWith('file://')) {
+        try {
+          const { fileURLToPath } = require('url');
+          file = fileURLToPath(file);
+        } catch (_) {
+          file = file.replace(/^file:\/\//, '');
+        }
+      }
+      file = file.replace(/\\/g, '/');
+      if (file.includes('/adapters/hydrators/jest-autotest/') || file.startsWith('node:')) {
+        continue;
+      }
+      frames.push({ file, line: Number.parseInt(m[2], 10) });
+    }
+    if (normSource) {
+      for (const f of frames) {
+        if (f.file.endsWith('/' + normSource) || f.file === normSource) {
+          return `${normSource}:${f.line}`;
+        }
+      }
+      if (sourceBase) {
+        for (const f of frames) {
+          if (path.basename(f.file) === sourceBase) {
+            return `${sourceBase}:${f.line}`;
+          }
+        }
+      }
+    }
+    if (frames.length > 0) {
+      return `${path.basename(frames[0].file)}:${frames[0].line}`;
+    }
+    return null;
   }
 
   /**
@@ -150,19 +207,54 @@ class RecorderHook {
       const target = (doc.targets || []).find(t => t.id === entry.target);
       if (!target) continue;
 
+      if (entry.status === 'pruned') {
+        if (Array.isArray(target.scenarios)) {
+          target.scenarios = target.scenarios.filter(s => {
+            if (s.name !== entry.scenario) return true;
+            return Boolean(s.locked) || s.mode === 'manual';
+          });
+        }
+        continue;
+      }
+
       const existing = (target.scenarios || []).find(s => s.name === entry.scenario);
       if (existing) {
         existing.expected = entry.expected;
         existing.mode = 'recorded';
         delete existing.stale;
+        if (entry.lock_on_approve === true) {
+          existing.locked = true;
+        }
       } else {
         if (!target.scenarios) target.scenarios = [];
-        target.scenarios.push({
+        const created = {
           name: entry.scenario,
           mode: 'recorded',
           inputs: [],
           expected: entry.expected,
-        });
+        };
+        if (entry.lock_on_approve === true) {
+          created.locked = true;
+        }
+        target.scenarios.push(created);
+      }
+    }
+
+    if (doc.fixtures && typeof doc.fixtures === 'object') {
+      const usedKeys = new Set();
+      for (const target of doc.targets || []) {
+        for (const sc of target.scenarios || []) {
+          for (const m of sc.mocks || []) {
+            if (m && typeof m.$ref === 'string' && m.$ref.startsWith('#/fixtures/')) {
+              usedKeys.add(m.$ref.slice('#/fixtures/'.length));
+            }
+          }
+        }
+      }
+      for (const key of Object.keys(doc.fixtures)) {
+        if (!usedKeys.has(key)) {
+          delete doc.fixtures[key];
+        }
       }
     }
 

@@ -64,22 +64,46 @@ final class AutotestBridgeTest extends TestCase
         $envFile = getenv('AUTOTEST_FILE');
         $fileFilter = ($envFile !== false && $envFile !== '') ? $envFile : null;
 
+        $envFiles = getenv('AUTOTEST_FILES');
+        $filesManifest = ($envFiles !== false && $envFiles !== '') ? $envFiles : null;
+
         $envIndex = getenv('AUTOTEST_INDEX');
         $indexFilter = ($envIndex !== false && $envIndex !== '' && is_numeric($envIndex)) ? (int)$envIndex : null;
 
-        return self::collectScenarios($fileFilter, $indexFilter);
+        return self::collectScenarios($fileFilter, $indexFilter, $filesManifest);
     }}
 
     /**
      * Collect scenarios from all files or a single targeted file (+ optional 0-based index).
      */
-    public static function collectScenarios(?string $filePath = null, ?int $index = null): array
+    public static function collectScenarios(?string $filePath = null, ?int $index = null, ?string $filesManifest = null): array
     {{
         $projectRoot = {root_expr};
         $dir = $projectRoot . '/{scenario_dir}';
         $files = [];
 
-        if ($filePath !== null) {{
+        if ($filesManifest !== null && is_file($filesManifest)) {{
+            $lines = file($filesManifest, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+            $seen = [];
+            foreach ($lines as $rawLine) {{
+                $line = trim($rawLine);
+                if ($line === '') {{
+                    continue;
+                }}
+                $candidates = [$line, $projectRoot . '/' . ltrim($line, '/'), $dir . '/' . ltrim($line, '/')];
+                foreach ($candidates as $candidate) {{
+                    if (is_file($candidate)) {{
+                        $resolved = realpath($candidate) ?: $candidate;
+                        if (!isset($seen[$resolved])) {{
+                            $seen[$resolved] = true;
+                            $files[] = $resolved;
+                        }}
+                        break;
+                    }}
+                }}
+            }}
+            sort($files);
+        }} elseif ($filePath !== null) {{
             $candidates = [$filePath, $projectRoot . '/' . ltrim($filePath, '/'), $dir . '/' . ltrim($filePath, '/')];
             foreach ($candidates as $candidate) {{
                 if (is_file($candidate)) {{
@@ -160,11 +184,28 @@ final class AutotestBridgeTest extends TestCase
         format!(
             r#"const fs = require('node:fs');
 const path = require('node:path');
-const {{ executeAutotestScenario }} = require('@autotest/jest');
+const {{ executeAutotestScenario, flushAllRecordings }} = require('@autotest/jest');
 
-function collectScenarios(dir, fileFilter, indexFilter) {{
+function collectScenarios(dir, fileFilter, indexFilter, filesManifest) {{
   const files = [];
-  if (fileFilter) {{
+  if (filesManifest && fs.existsSync(filesManifest)) {{
+    const projectRoot = {project_root_expr};
+    const seen = new Set();
+    for (const rawLine of fs.readFileSync(filesManifest, 'utf-8').split(/\r?\n/)) {{
+      const line = rawLine.trim();
+      if (!line) continue;
+      const candidates = [line, path.resolve(projectRoot, line), path.resolve(dir, line)];
+      const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
+      if (found) {{
+        const resolved = path.resolve(found);
+        if (!seen.has(resolved)) {{
+          seen.add(resolved);
+          files.push(resolved);
+        }}
+      }}
+    }}
+    files.sort();
+  }} else if (fileFilter) {{
     const projectRoot = {project_root_expr};
     const candidates = [fileFilter, path.resolve(projectRoot, fileFilter), path.resolve(dir, fileFilter)];
     const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
@@ -209,12 +250,17 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
 
 const scenarioDir = {scenario_dir_expr};
 const fileFilter = process.env.AUTOTEST_FILE || undefined;
+const filesManifest = process.env.AUTOTEST_FILES || undefined;
 const indexFilter = process.env.AUTOTEST_INDEX !== undefined && process.env.AUTOTEST_INDEX !== ''
   ? Number.parseInt(process.env.AUTOTEST_INDEX, 10)
   : undefined;
-const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter);
+const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter, filesManifest);
 
 describe('Autotest Scenarios', () => {{
+  afterAll(() => {{
+    if (typeof flushAllRecordings === 'function') flushAllRecordings();
+  }});
+
   it.each(scenarios)('%s', async (_name, scenario, file) => {{
     await executeAutotestScenario(file, scenario, {{
       expect,
@@ -242,9 +288,9 @@ describe('Autotest Scenarios', () => {{
         let project_root_expr = js_project_root_expr(bridge_depth);
         let scenario_dir_expr = js_scenario_dir_expr(bridge_depth, scenario_dir);
         let runner_import = if is_vitest {
-            "import { describe, it, expect, vi } from 'vitest';"
+            "import { describe, it, expect, vi } from 'vitest';\nimport { afterAll } from 'vitest';"
         } else {
-            "// Jest globals\n/* global describe, it, expect */"
+            "// Jest globals\n/* global describe, it, expect, afterAll */"
         };
         let load_module_expr = if is_vitest {
             "(p: string) => vi.importActual(p)"
@@ -256,11 +302,28 @@ describe('Autotest Scenarios', () => {{
             r#"{runner_import}
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import {{ executeAutotestScenario }} from '@autotest/jest';
+import {{ executeAutotestScenario, flushAllRecordings }} from '@autotest/jest';
 
-function collectScenarios(dir: string, fileFilter?: string, indexFilter?: number): Array<[string, any, string]> {{
+function collectScenarios(dir: string, fileFilter?: string, indexFilter?: number, filesManifest?: string): Array<[string, any, string]> {{
   const files: string[] = [];
-  if (fileFilter) {{
+  if (filesManifest && fs.existsSync(filesManifest)) {{
+    const projectRoot = {project_root_expr};
+    const seen = new Set<string>();
+    for (const rawLine of fs.readFileSync(filesManifest, 'utf-8').split(/\r?\n/)) {{
+      const line = rawLine.trim();
+      if (!line) continue;
+      const candidates = [line, path.resolve(projectRoot, line), path.resolve(dir, line)];
+      const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
+      if (found) {{
+        const resolved = path.resolve(found);
+        if (!seen.has(resolved)) {{
+          seen.add(resolved);
+          files.push(resolved);
+        }}
+      }}
+    }}
+    files.sort();
+  }} else if (fileFilter) {{
     const projectRoot = {project_root_expr};
     const candidates = [fileFilter, path.resolve(projectRoot, fileFilter), path.resolve(dir, fileFilter)];
     const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
@@ -305,12 +368,17 @@ function collectScenarios(dir: string, fileFilter?: string, indexFilter?: number
 
 const scenarioDir = {scenario_dir_expr};
 const fileFilter = process.env.AUTOTEST_FILE || undefined;
+const filesManifest = process.env.AUTOTEST_FILES || undefined;
 const indexFilter = process.env.AUTOTEST_INDEX !== undefined && process.env.AUTOTEST_INDEX !== ''
   ? Number.parseInt(process.env.AUTOTEST_INDEX, 10)
   : undefined;
-const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter);
+const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter, filesManifest);
 
 describe('Autotest Scenarios', () => {{
+  afterAll(() => {{
+    if (typeof flushAllRecordings === 'function') flushAllRecordings();
+  }});
+
   it.each(scenarios)('%s', async (_name, scenario, file) => {{
     await executeAutotestScenario(file, scenario, {{
       expect,
@@ -336,7 +404,7 @@ describe('Autotest Scenarios', () => {{
         let project_root_expr = js_project_root_expr(bridge_depth);
         let scenario_dir_expr = js_scenario_dir_expr(bridge_depth, scenario_dir);
         format!(
-            r#"import {{ describe, it }} from 'node:test';
+            r#"import {{ describe, it, after }} from 'node:test';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {{ createRequire }} from 'node:module';
@@ -347,16 +415,34 @@ const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 
 let executeAutotestScenario;
+let flushAllRecordings;
 try {{
-  ({{ executeAutotestScenario }} = require('@autotest/jest'));
+  ({{ executeAutotestScenario, flushAllRecordings }} = require('@autotest/jest'));
 }} catch (_) {{
   const fallback = process.env.AUTOTEST_JS_HYDRATOR || '/tmp/autotest-js-hydrator/index.js';
-  ({{ executeAutotestScenario }} = require(fallback));
+  ({{ executeAutotestScenario, flushAllRecordings }} = require(fallback));
 }}
 
-function collectScenarios(dir, fileFilter, indexFilter) {{
+function collectScenarios(dir, fileFilter, indexFilter, filesManifest) {{
   const files = [];
-  if (fileFilter) {{
+  if (filesManifest && fs.existsSync(filesManifest)) {{
+    const projectRoot = {project_root_expr};
+    const seen = new Set();
+    for (const rawLine of fs.readFileSync(filesManifest, 'utf-8').split(/\r?\n/)) {{
+      const line = rawLine.trim();
+      if (!line) continue;
+      const candidates = [line, path.resolve(projectRoot, line), path.resolve(dir, line)];
+      const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
+      if (found) {{
+        const resolved = path.resolve(found);
+        if (!seen.has(resolved)) {{
+          seen.add(resolved);
+          files.push(resolved);
+        }}
+      }}
+    }}
+    files.sort();
+  }} else if (fileFilter) {{
     const projectRoot = {project_root_expr};
     const candidates = [fileFilter, path.resolve(projectRoot, fileFilter), path.resolve(dir, fileFilter)];
     const found = candidates.find(c => fs.existsSync(c) && fs.statSync(c).isFile());
@@ -401,12 +487,17 @@ function collectScenarios(dir, fileFilter, indexFilter) {{
 
 const scenarioDir = {scenario_dir_expr};
 const fileFilter = process.env.AUTOTEST_FILE || undefined;
+const filesManifest = process.env.AUTOTEST_FILES || undefined;
 const indexFilter = process.env.AUTOTEST_INDEX !== undefined && process.env.AUTOTEST_INDEX !== ''
   ? Number.parseInt(process.env.AUTOTEST_INDEX, 10)
   : undefined;
-const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter);
+const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter, filesManifest);
 
 describe('Autotest Scenarios', () => {{
+  after(() => {{
+    if (typeof flushAllRecordings === 'function') flushAllRecordings();
+  }});
+
   for (const [name, scenario, file] of scenarios) {{
     it(name, async () => {{
       await executeAutotestScenario(file, scenario, {{
@@ -567,5 +658,24 @@ mod tests {
 
         let node2 = EntrypointScaffolder::generate_node_bridge_with_depth("tests/scenarios", 2);
         assert!(node2.contains("const scenarioDir = path.resolve(__dirname, '../../tests/scenarios');"));
+    }
+
+    #[test]
+    fn test_bridges_support_autotest_files_manifest() {
+        let php = EntrypointScaffolder::generate_phpunit_bridge("tests/scenarios");
+        assert!(php.contains("AUTOTEST_FILES"));
+        assert!(php.contains("filesManifest"));
+
+        let jest_js = EntrypointScaffolder::generate_jest_js_bridge("tests/scenarios");
+        assert!(jest_js.contains("AUTOTEST_FILES"));
+        assert!(jest_js.contains("filesManifest"));
+
+        let ts_vitest = EntrypointScaffolder::generate_ts_bridge("tests/scenarios", true);
+        assert!(ts_vitest.contains("AUTOTEST_FILES"));
+        assert!(ts_vitest.contains("filesManifest"));
+
+        let node_esm = EntrypointScaffolder::generate_node_bridge("tests/scenarios");
+        assert!(node_esm.contains("AUTOTEST_FILES"));
+        assert!(node_esm.contains("filesManifest"));
     }
 }
