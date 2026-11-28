@@ -138,14 +138,9 @@ jobs:
           strict_files = sorted(
               glob.glob("conformance/core/*.clinch.json")
               + glob.glob("conformance/profiles/php/*.clinch.json")
+              + glob.glob("conformance/profiles/typescript/*.clinch.json")
           )
-          # Legacy TS profile draft fixtures are checked for valid JSON syntax
-          # until migrated from param_type/effect_type/array-inputs to IR v1.0.
-          json_only_files = sorted(
-              glob.glob("conformance/profiles/typescript/*.clinch.json")
-          )
-          assert strict_files, "No conformance core/php files matched"
-          assert json_only_files, "No conformance typescript profile files matched"
+          assert strict_files, "No conformance files matched"
 
           errors = []
           for path in strict_files:
@@ -157,11 +152,6 @@ jobs:
                       errors.append(f"{path}: {err.message}")
               else:
                   print(f"Schema valid: {path}")
-
-          for path in json_only_files:
-              with open(path, "r", encoding="utf-8") as fh:
-                  json.load(fh)
-              print(f"JSON valid (legacy profile syntax): {path}")
 
           if errors:
               for msg in errors:

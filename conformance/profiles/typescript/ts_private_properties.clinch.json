@@ -4,7 +4,7 @@
   "source": {
     "file": "src/models/SecureWallet.ts",
     "content_hash": "sha256:ts_private_props_001",
-    "analyzer": "oxc-parser@1.0.0",
+    "analyzer": "oxc-parser+oxc-semantic@0.160.0",
     "dependencies": {}
   },
   "fixtures": {},
@@ -14,7 +14,7 @@
       "kind": "method",
       "signature": {
         "constructor_args": [
-          { "name": "initialBalance", "param_type": "number", "constraints": ["finite", ">= 0"], "default_value": null }
+          { "name": "initialBalance", "type": "number", "constraints": ["finite", ">= 0"] }
         ],
         "parameters": [],
         "return_type": "number"
@@ -27,14 +27,16 @@
           "locked": true,
           "stale": false,
           "tags": ["ts_profile", "private_field"],
+          "constructor_overrides": {
+            "initialBalance": 1000
+          },
           "mocks": [],
-          "inputs": [],
+          "inputs": {},
           "expected": {
             "outcome": "return",
             "type": "number",
             "value": 1000
-          },
-          "setup_notes": "Constructor sets #balance = initialBalance. getBalance() returns this.#balance. The #private field is inaccessible from test code, so only the public getter can be tested."
+          }
         }
       ]
     },
@@ -43,10 +45,10 @@
       "kind": "method",
       "signature": {
         "constructor_args": [
-          { "name": "initialBalance", "param_type": "number", "constraints": ["finite", ">= 0"], "default_value": null }
+          { "name": "initialBalance", "type": "number", "constraints": ["finite", ">= 0"] }
         ],
         "parameters": [
-          { "name": "amount", "param_type": "number", "constraints": ["finite", "> 0"], "default_value": null }
+          { "name": "amount", "type": "number", "constraints": ["finite", "> 0"] }
         ],
         "return_type": "boolean"
       },
@@ -58,8 +60,13 @@
           "locked": true,
           "stale": false,
           "tags": ["ts_profile", "private_field", "boundary"],
+          "constructor_overrides": {
+            "initialBalance": 1000
+          },
           "mocks": [],
-          "inputs": [500],
+          "inputs": {
+            "amount": 500
+          },
           "expected": {
             "outcome": "return",
             "value": true
@@ -71,14 +78,17 @@
           "locked": true,
           "stale": false,
           "tags": ["ts_profile", "private_field", "boundary"],
+          "constructor_overrides": {
+            "initialBalance": 1000
+          },
           "mocks": [],
-          "inputs": [2000],
+          "inputs": {
+            "amount": 2000
+          },
           "expected": {
-            "outcome": "throw",
-            "exception": {
-              "type": "InsufficientFundsError",
-              "message": "Insufficient funds"
-            }
+            "outcome": "exception",
+            "exception_type": "InsufficientFundsError",
+            "message_contains": "Insufficient funds"
           }
         }
       ]

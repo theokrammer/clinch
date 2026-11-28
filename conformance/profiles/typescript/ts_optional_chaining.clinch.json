@@ -4,24 +4,52 @@
   "source": {
     "file": "src/services/UserService.ts",
     "content_hash": "sha256:ts_optional_chaining_001",
-    "analyzer": "oxc-parser@1.0.0",
+    "analyzer": "oxc-parser+oxc-semantic@0.160.0",
     "dependencies": {
       "UserRepository": "contract_sha256:discovered"
     }
   },
   "fixtures": {
-    "user_with_address": {
-      "id": "u-001",
-      "name": "Alice",
-      "address": {
-        "city": "Berlin",
-        "zip": "10115"
-      }
+    "mock_user_with_address": {
+      "target": "repo.findById",
+      "when_args": ["u-001"],
+      "returns": [
+        {
+          "return": {
+            "id": "u-001",
+            "name": "Alice",
+            "address": {
+              "city": "Berlin",
+              "zip": "10115"
+            }
+          }
+        }
+      ],
+      "expect_calls": 1
     },
-    "user_without_address": {
-      "id": "u-002",
-      "name": "Bob",
-      "address": null
+    "mock_user_without_address": {
+      "target": "repo.findById",
+      "when_args": ["u-002"],
+      "returns": [
+        {
+          "return": {
+            "id": "u-002",
+            "name": "Bob",
+            "address": null
+          }
+        }
+      ],
+      "expect_calls": 1
+    },
+    "mock_user_not_found": {
+      "target": "repo.findById",
+      "when_args": ["u-999"],
+      "returns": [
+        {
+          "return": null
+        }
+      ],
+      "expect_calls": 1
     }
   },
   "targets": [
@@ -30,15 +58,15 @@
       "kind": "method",
       "signature": {
         "constructor_args": [
-          { "name": "repo", "param_type": "UserRepository", "constraints": [], "default_value": null }
+          { "name": "repo", "type": "UserRepository" }
         ],
         "parameters": [
-          { "name": "userId", "param_type": "string", "constraints": ["non-empty"], "default_value": null }
+          { "name": "userId", "type": "string", "constraints": ["non-empty"] }
         ],
         "return_type": "string | undefined"
       },
       "detected_side_effects": [
-        { "effect_type": "service_call", "target": "repo.findById", "mockable": true }
+        { "type": "service_call", "target": "repo.findById", "mockable": true }
       ],
       "scenarios": [
         {
@@ -48,19 +76,15 @@
           "stale": false,
           "tags": ["ts_profile", "optional_chaining"],
           "mocks": [
-            {
-              "target": "repo.findById",
-              "when_args": ["u-001"],
-              "returns": [{ "value": { "$ref": "#/fixtures/user_with_address" } }],
-              "expect_calls": 1
-            }
+            { "$ref": "#/fixtures/mock_user_with_address" }
           ],
-          "inputs": ["u-001"],
+          "inputs": {
+            "userId": "u-001"
+          },
           "expected": {
             "outcome": "return",
             "value": "Berlin"
-          },
-          "description": "user?.address?.city resolves to 'Berlin' when address exists"
+          }
         },
         {
           "name": "returns_undefined_when_address_null",
@@ -69,19 +93,16 @@
           "stale": false,
           "tags": ["ts_profile", "optional_chaining", "nullish"],
           "mocks": [
-            {
-              "target": "repo.findById",
-              "when_args": ["u-002"],
-              "returns": [{ "value": { "$ref": "#/fixtures/user_without_address" } }],
-              "expect_calls": 1
-            }
+            { "$ref": "#/fixtures/mock_user_without_address" }
           ],
-          "inputs": ["u-002"],
+          "inputs": {
+            "userId": "u-002"
+          },
           "expected": {
             "outcome": "return",
-            "type": "null"
-          },
-          "description": "user?.address?.city is undefined when address is null"
+            "type": "undefined",
+            "value": { "$type": "Undefined" }
+          }
         },
         {
           "name": "returns_undefined_when_user_not_found",
@@ -90,17 +111,15 @@
           "stale": false,
           "tags": ["ts_profile", "optional_chaining", "nullish"],
           "mocks": [
-            {
-              "target": "repo.findById",
-              "when_args": ["u-999"],
-              "returns": [{ "value": null }],
-              "expect_calls": 1
-            }
+            { "$ref": "#/fixtures/mock_user_not_found" }
           ],
-          "inputs": ["u-999"],
+          "inputs": {
+            "userId": "u-999"
+          },
           "expected": {
             "outcome": "return",
-            "type": "null"
+            "type": "undefined",
+            "value": { "$type": "Undefined" }
           }
         }
       ]

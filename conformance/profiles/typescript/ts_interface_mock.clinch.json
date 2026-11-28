@@ -4,7 +4,7 @@
   "source": {
     "file": "src/services/NotificationService.ts",
     "content_hash": "sha256:ts_interface_mock_001",
-    "analyzer": "oxc-parser@1.0.0",
+    "analyzer": "oxc-parser+oxc-semantic@0.160.0",
     "dependencies": {
       "EmailSender": "contract_sha256:discovered",
       "Logger": "contract_sha256:discovered"
@@ -17,18 +17,18 @@
       "kind": "method",
       "signature": {
         "constructor_args": [
-          { "name": "emailSender", "param_type": "EmailSender", "constraints": [], "default_value": null },
-          { "name": "logger", "param_type": "Logger", "constraints": [], "default_value": null }
+          { "name": "emailSender", "type": "EmailSender" },
+          { "name": "logger", "type": "Logger" }
         ],
         "parameters": [
-          { "name": "userId", "param_type": "string", "constraints": ["non-empty"], "default_value": null },
-          { "name": "email", "param_type": "string", "constraints": ["non-empty"], "default_value": null }
+          { "name": "userId", "type": "string", "constraints": ["non-empty"] },
+          { "name": "email", "type": "string", "constraints": ["non-empty"] }
         ],
         "return_type": "Promise<void>"
       },
       "detected_side_effects": [
-        { "effect_type": "service_call", "target": "emailSender.send", "mockable": true },
-        { "effect_type": "service_call", "target": "logger.info", "mockable": true }
+        { "type": "service_call", "target": "emailSender.send", "mockable": true },
+        { "type": "service_call", "target": "logger.info", "mockable": true }
       ],
       "scenarios": [
         {
@@ -41,7 +41,7 @@
             {
               "target": "emailSender.send",
               "when_args": [{ "$matcher": "any" }, { "$matcher": "regex", "pattern": "^Welcome" }],
-              "returns": [{ "value": true }],
+              "returns": [{ "return": true }],
               "expect_calls": 1
             },
             {
@@ -51,7 +51,10 @@
               "expect_calls": 1
             }
           ],
-          "inputs": ["user-001", "alice@example.com"],
+          "inputs": {
+            "userId": "user-001",
+            "email": "alice@example.com"
+          },
           "expected": {
             "outcome": "return"
           }
@@ -75,13 +78,14 @@
               "expect_calls": 0
             }
           ],
-          "inputs": ["user-001", "alice@example.com"],
+          "inputs": {
+            "userId": "user-001",
+            "email": "alice@example.com"
+          },
           "expected": {
-            "outcome": "throw",
-            "exception": {
-              "type": "SmtpError",
-              "message": "Connection refused"
-            }
+            "outcome": "exception",
+            "exception_type": "SmtpError",
+            "message_contains": "Connection refused"
           }
         }
       ]

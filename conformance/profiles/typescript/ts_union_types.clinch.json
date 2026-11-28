@@ -4,21 +4,10 @@
   "source": {
     "file": "src/models/Result.ts",
     "content_hash": "sha256:ts_union_types_001",
-    "analyzer": "oxc-parser@1.0.0",
+    "analyzer": "oxc-parser+oxc-semantic@0.160.0",
     "dependencies": {}
   },
-  "fixtures": {
-    "success_result": {
-      "$type": "Result",
-      "$factory": "ok",
-      "$ctor": [42]
-    },
-    "error_result": {
-      "$type": "Result",
-      "$factory": "err",
-      "$ctor": ["not found"]
-    }
-  },
+  "fixtures": {},
   "targets": [
     {
       "id": "Result.map",
@@ -26,7 +15,7 @@
       "signature": {
         "constructor_args": [],
         "parameters": [
-          { "name": "fn", "param_type": "(value: T) => U", "constraints": [], "default_value": null }
+          { "name": "fn", "type": "(value: T) => U" }
         ],
         "return_type": "Result<U, E>"
       },
@@ -38,16 +27,21 @@
           "locked": true,
           "stale": false,
           "tags": ["ts_profile", "union_type", "discriminated"],
+          "factory": {
+            "method": "ok",
+            "args": [42]
+          },
           "mocks": [],
-          "inputs": [],
+          "inputs": {
+            "fn": { "$type": "Callback", "returns": 84 }
+          },
           "expected": {
             "outcome": "return",
-            "properties": {
+            "value": {
               "kind": "ok",
               "value": 84
             }
-          },
-          "description": "Result.ok(42).map(x => x * 2) should produce Result.ok(84)"
+          }
         },
         {
           "name": "map_preserves_err",
@@ -55,16 +49,21 @@
           "locked": true,
           "stale": false,
           "tags": ["ts_profile", "union_type", "discriminated"],
+          "factory": {
+            "method": "err",
+            "args": ["not found"]
+          },
           "mocks": [],
-          "inputs": [],
+          "inputs": {
+            "fn": { "$type": "Callback", "returns": 84 }
+          },
           "expected": {
             "outcome": "return",
-            "properties": {
+            "value": {
               "kind": "err",
               "error": "not found"
             }
-          },
-          "description": "Result.err('not found').map(x => x * 2) should preserve the error unchanged"
+          }
         }
       ]
     }

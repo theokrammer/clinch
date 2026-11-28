@@ -4,34 +4,28 @@
   "source": {
     "file": "src/services/PaymentService.ts",
     "content_hash": "sha256:ts_promise_rejection_001",
-    "analyzer": "oxc-parser@1.0.0",
+    "analyzer": "oxc-parser+oxc-semantic@0.160.0",
     "dependencies": {
       "PaymentGateway": "contract_sha256:discovered"
     }
   },
-  "fixtures": {
-    "valid_order": {
-      "orderId": "ORD-001",
-      "amount": 99.99,
-      "currency": "EUR"
-    }
-  },
+  "fixtures": {},
   "targets": [
     {
       "id": "PaymentService.processPayment",
       "kind": "method",
       "signature": {
         "constructor_args": [
-          { "name": "gateway", "param_type": "PaymentGateway", "constraints": [], "default_value": null }
+          { "name": "gateway", "type": "PaymentGateway" }
         ],
         "parameters": [
-          { "name": "orderId", "param_type": "string", "constraints": ["non-empty"], "default_value": null },
-          { "name": "amount", "param_type": "number", "constraints": ["finite", "> 0"], "default_value": null }
+          { "name": "orderId", "type": "string", "constraints": ["non-empty"] },
+          { "name": "amount", "type": "number", "constraints": ["finite", "> 0"] }
         ],
         "return_type": "Promise<PaymentResult>"
       },
       "detected_side_effects": [
-        { "effect_type": "service_call", "target": "gateway.charge", "mockable": true }
+        { "type": "service_call", "target": "gateway.charge", "mockable": true }
       ],
       "scenarios": [
         {
@@ -44,14 +38,17 @@
             {
               "target": "gateway.charge",
               "when_args": ["ORD-001", { "$matcher": "gt", "value": 0 }],
-              "returns": [{ "value": { "success": true, "txId": "TX-999" } }],
+              "returns": [{ "return": { "success": true, "txId": "TX-999" } }],
               "expect_calls": 1
             }
           ],
-          "inputs": ["ORD-001", 99.99],
+          "inputs": {
+            "orderId": "ORD-001",
+            "amount": 99.99
+          },
           "expected": {
             "outcome": "return",
-            "properties": {
+            "value": {
               "success": true,
               "txId": "TX-999"
             }
@@ -67,17 +64,18 @@
             {
               "target": "gateway.charge",
               "when_args": [{ "$matcher": "any" }, { "$matcher": "any" }],
-              "returns": [{ "reject": { "type": "GatewayError", "message": "Card declined" } }],
+              "returns": [{ "exception": { "type": "GatewayError", "message": "Card declined" } }],
               "expect_calls": 1
             }
           ],
-          "inputs": ["ORD-002", 50.00],
+          "inputs": {
+            "orderId": "ORD-002",
+            "amount": 50.0
+          },
           "expected": {
-            "outcome": "throw",
-            "exception": {
-              "type": "GatewayError",
-              "message": "Card declined"
-            }
+            "outcome": "exception",
+            "exception_type": "GatewayError",
+            "message_contains": "Card declined"
           }
         }
       ]

@@ -417,6 +417,44 @@ fn test_php_profile_conformance_scenarios_validate() {
 }
 
 #[test]
+fn test_conformance_profiles_deserialize() {
+    for profile_rel in ["conformance/profiles/php", "conformance/profiles/typescript"] {
+        let up_dir = Path::new("../..").join(profile_rel);
+        let fallback_dir = Path::new(profile_rel);
+        let target_dir = if up_dir.exists() { &up_dir } else { fallback_dir };
+        assert!(target_dir.exists(), "{} directory must exist", profile_rel);
+
+        let mut count = 0;
+        for entry in fs::read_dir(target_dir).expect("read profile dir") {
+            let path = entry.expect("valid entry").path();
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
+                let content = fs::read_to_string(&path).expect("read file");
+                let doc: ScenarioDocument = serde_json::from_str(&content)
+                    .unwrap_or_else(|e| panic!("Failed to parse {}: {}", path.display(), e));
+                assert_eq!(doc.schema_version, "1.0");
+                assert!(!doc.targets.is_empty());
+                for target in &doc.targets {
+                    for sc in &target.scenarios {
+                        for mock in &sc.mocks {
+                            if let MockReferenceOrInline::Reference { reference } = mock {
+                                assert!(
+                                    FixtureDeduplicator::resolve_ref(&doc, reference).is_some(),
+                                    "Unresolved $ref {} in {}",
+                                    reference,
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                count += 1;
+            }
+        }
+        assert!(count >= 5, "Expected at least 5 fixtures in {}", profile_rel);
+    }
+}
+
+#[test]
 fn test_bridge_scaffolding() {
     let php_bridge = EntrypointScaffolder::generate_phpunit_bridge("tests/scenarios");
     assert!(php_bridge.contains("#[DataProvider('scenarioProvider')]"));
