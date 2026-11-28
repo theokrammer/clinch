@@ -3,6 +3,9 @@
 **Clinch** is a deterministic, language-agnostic contract testing engine. It combines AST/semantic static analysis, symbolic boundary solving, non-destructive scenario merging, and OS-sandboxed recording to generate, maintain, and export test suites for **TypeScript/JavaScript** and **PHP** projects.
 
 ---
+## When to Use
+- **Established project without unit tests**: either for a subfolder or the whole project, clinch can generate a deterministic baseline. Benchmarks in various test-repos range from less than 10% branch coverage to more than
+- **Add determinism to AI-generated code**: Generate contracts without relying on AI-Agents to be prompted or configured correctly. 
 
 ## Key Features
 
@@ -15,10 +18,13 @@
 - **Coverage-Guided Minimization, Scopes & Interactive Review**: Minimizes staged contracts via in-process greedy set-cover (PCOV + optional targeted Xdebug `--branch-exact` for PHP intra-line branches; V8 Inspector for JS/TS) with duplicate-exception collapsing, per-folder `[[scopes]]` budgets (`smoke` / `standard` / `exhaustive`), git-diff scoping (`--changed-since`), compact `clinch review` tables, and `clinch approve --interactive`.
 - **Bootstrap Seeding & Missing-Module Auto-Stubbing**: Automatically harvests env vars/constants and stubs unavailable runtime dependencies (`ModuleStubber` for JS/TS, fallback autoloader for PHP) when targets run inside isolated repositories.
 - **Non-Destructive Scenario Merger**: Preserves curated developer scenarios (`locked: true`), flags contract drift (`stale: true`), and safely merges generated test cases.
-- **Isolated OS Sandbox & Staged Recording**: Executes real targets in a sandboxed subshell (blocking network, enforcing timeouts, isolating temp storage) to stage recorded outcomes in `*.clinch.staging.json` prior to approval.
+- **Isolated OS Sandbox & Staged Recording**: Executes real targets in a sandboxed subshell (blocking network, enforcing timeouts, isolating temp storage) to stage recorded outco/RPCmes in `*.clinch.staging.json` prior to approval.
 - **Runner Bridges & Native Test Suite Generation**: Scaffolds thin runner bridges (`clinch sync-tests`) **or** standalone native test files (`clinch export-tests`, `--native`, `--emit-tests`) for **PHPUnit** (10+ & legacy), **Vitest**, **Jest** (TS/JS), and **`node --test`**.
 
----
+## Future Plans
+- **Support for more languages**: Curently i have plans for e.g. Python, Java, Go and C#, though other languages are possible as well, as long as they can be integrated using RCP 
+- **Automatic Releases**: Currently this is can only be built from source
+- **Configurable Builds**: Including full static analyzers (mago, oxc) to build the AST clinch requires, increases the size of the build result unnecessary, especially if more languages are added. Specifying the target ecosystem before building allows for big optimization, since the static analyzer aswell as all the code that uses it can be reduced.
 
 ## Architecture Overview
 
