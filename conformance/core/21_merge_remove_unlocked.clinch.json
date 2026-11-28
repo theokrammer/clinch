@@ -1,0 +1,44 @@
+{
+  "$schema": "https://clinch.dev/schema/scenario.v1.schema.json",
+  "schema_version": "1.0",
+  "source": {
+    "file": "src/Legacy/LegacyFormatter.php",
+    "content_hash": "sha256:0123456789abcdef0123456789abcdef",
+    "analyzer": "conformance-harness@1.0.0"
+  },
+  "targets": [
+    {
+      "id": "App\\Legacy\\LegacyFormatter::formatOutput",
+      "kind": "method",
+      "signature": {
+        "parameters": [
+          {
+            "name": "param",
+            "type": "string"
+          }
+        ],
+        "return_type": "string"
+      },
+      "scenarios": [
+        {
+          "name": "obsolete_unlocked_scenario",
+          "mode": "symbolic_contract",
+          "locked": false,
+          "stale": false,
+          "tags": [
+            "unlocked",
+            "candidate_for_removal"
+          ],
+          "inputs": {
+            "param": "deprecated_value"
+          },
+          "expected": {
+            "outcome": "return",
+            "type": "string",
+            "value": "deprecated_result"
+          }
+        }
+      ]
+    }
+  ]
+}

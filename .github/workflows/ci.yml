@@ -41,7 +41,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Run Rust clippy checks
-        # Note: -D warnings is omitted while pre-existing lints exist in crates/autotest-sandbox
+        # Note: -D warnings is omitted while pre-existing lints exist in crates/clinch-sandbox
         # (clippy::manual_strip in staging.rs and clippy::field_reassign_with_default in lib.rs).
         run: cargo clippy --workspace --all-targets
 
@@ -94,10 +94,10 @@ jobs:
           node-version: "22"
 
       - name: Run PHPUnit hydrator tests
-        run: php adapters/hydrators/phpunit-autotest/tests/hydrator_test.php
+        run: php adapters/hydrators/phpunit-clinch/tests/hydrator_test.php
 
       - name: Run Jest/Vitest hydrator tests
-        run: npm --prefix adapters/hydrators/jest-autotest test
+        run: npm --prefix adapters/hydrators/jest-clinch test
 
       - name: Run TypeScript extractor worker tests
         run: npm --prefix adapters/extractors/ts-extractor test
@@ -136,13 +136,13 @@ jobs:
           print(f"Schema OK: {schema_path}")
 
           strict_files = sorted(
-              glob.glob("conformance/core/*.autotest.json")
-              + glob.glob("conformance/profiles/php/*.autotest.json")
+              glob.glob("conformance/core/*.clinch.json")
+              + glob.glob("conformance/profiles/php/*.clinch.json")
           )
           # Legacy TS profile draft fixtures are checked for valid JSON syntax
           # until migrated from param_type/effect_type/array-inputs to IR v1.0.
           json_only_files = sorted(
-              glob.glob("conformance/profiles/typescript/*.autotest.json")
+              glob.glob("conformance/profiles/typescript/*.clinch.json")
           )
           assert strict_files, "No conformance core/php files matched"
           assert json_only_files, "No conformance typescript profile files matched"

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://clinch.dev/schema/scenario.v1.schema.json",
+  "schema_version": "1.0",
+  "source": {
+    "file": "src/MiddlewareFactory.ts",
+    "content_hash": "sha256:0123456789abcdef0123456789abcdef",
+    "analyzer": "conformance-harness@1.0.0"
+  },
+  "targets": [
+    {
+      "id": "createValidator",
+      "kind": "function",
+      "signature": {
+        "parameters": [
+          {
+            "name": "pred",
+            "type": "(x: string) => boolean",
+            "constraints": [
+              "cb_return:bool"
+            ]
+          },
+          {
+            "name": "pattern",
+            "type": "string",
+            "constraints": [
+              "struct_sample:key=val;mode=strict"
+            ]
+          }
+        ],
+        "return_type": "MiddlewareHandler",
+        "returned_callable_params": [
+          {
+            "name": "ctx",
+            "type": "any",
+            "constraints": [
+              "prop:headers",
+              "prop_bool:isAdmin:true"
+            ]
+          },
+          {
+            "name": "next",
+            "type": "Next"
+          }
+        ]
+      },
+      "scenarios": [
+        {
+          "name": "createValidator_invoke_returned",
+          "mode": "symbolic_contract",
+          "locked": false,
+          "stale": false,
+          "tags": [
+            "higher_order",
+            "callback_alt",
+            "struct_token"
+          ],
+          "invoke_returned_args": [
+            {
+              "headers": [
+                "test"
+              ],
+              "isAdmin": true
+            },
+            {
+              "$type": "Callback",
+              "returns": null
+            }
+          ],
+          "inputs": {
+            "pattern": "key=val;mode=strict",
+            "pred": {
+              "$type": "Callback",
+              "returns": true
+            }
+          },
+          "expected": {
+            "outcome": "return"
+          }
+        }
+      ]
+    }
+  ]
+}

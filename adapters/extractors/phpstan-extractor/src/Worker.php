@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-namespace Autotest\PhpStanExtractor;
+namespace Clinch\PhpStanExtractor;
 
 final class Worker
 {

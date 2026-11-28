@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../src/Worker.php';
 
-use Autotest\PhpStanExtractor\Worker;
+use Clinch\PhpStanExtractor\Worker;
 
 $worker = new Worker();
 

@@ -1,6 +1,6 @@
 # License
 
-**Autotest** is dual-licensed under the terms of both the **MIT License** and the **Apache License (Version 2.0)** (`MIT OR Apache-2.0`).
+**Clinch** is dual-licensed under the terms of both the **MIT License** and the **Apache License (Version 2.0)** (`MIT OR Apache-2.0`).
 
 You may choose either license at your option:
 

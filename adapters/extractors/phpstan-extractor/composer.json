@@ -1,5 +1,5 @@
 {
-  "name": "autotest/phpstan-extractor",
+  "name": "clinch/phpstan-extractor",
   "description": "JSON-RPC 2.0 Worker fallback for complex PHP generics and framework extensions",
   "type": "project",
   "license": "MIT OR Apache-2.0",
@@ -8,7 +8,7 @@
   },
   "autoload": {
     "psr-4": {
-      "Autotest\\PhpStanExtractor\\": "src/"
+      "Clinch\\PhpStanExtractor\\": "src/"
     }
   },
   "bin": [

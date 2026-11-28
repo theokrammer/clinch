@@ -14,10 +14,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Split adapters/hydrators/phpunit-autotest
+      - name: Split adapters/hydrators/phpunit-clinch
         uses: automattic/action-splitsh@v1.0.0
         with:
-          prefix: adapters/hydrators/phpunit-autotest
-          remote: https://github.com/autotest/phpunit.git
+          prefix: adapters/hydrators/phpunit-clinch
+          remote: https://github.com/theokrammer/clinch-phpunit.git
           branch: main
           tags: true

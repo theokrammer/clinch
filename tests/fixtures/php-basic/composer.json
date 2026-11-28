@@ -1,5 +1,5 @@
 {
-  "name": "autotest-fixtures/php-basic",
+  "name": "clinch-fixtures/php-basic",
   "autoload": {
     "psr-4": {
       "Fixtures\\PhpBasic\\": "src/"

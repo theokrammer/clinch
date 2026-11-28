@@ -1,6 +1,6 @@
 /target
 **/*.staging.json
-.autotest/cache/
+.clinch/cache/
 node_modules/
 vendor/
 .DS_Store

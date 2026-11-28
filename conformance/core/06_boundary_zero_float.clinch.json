@@ -1,0 +1,48 @@
+{
+  "$schema": "https://clinch.dev/schema/scenario.v1.schema.json",
+  "schema_version": "1.0",
+  "source": {
+    "file": "src/Billing/DiscountService.php",
+    "content_hash": "sha256:0123456789abcdef0123456789abcdef",
+    "analyzer": "conformance-harness@1.0.0"
+  },
+  "targets": [
+    {
+      "id": "App\\Billing\\DiscountService::calculateDiscount",
+      "kind": "method",
+      "signature": {
+        "parameters": [
+          {
+            "name": "amount",
+            "type": "float",
+            "constraints": [
+              ">= 0.0",
+              "finite"
+            ]
+          }
+        ],
+        "return_type": "float"
+      },
+      "scenarios": [
+        {
+          "name": "boundary_zero_float_nominal",
+          "mode": "symbolic_contract",
+          "locked": false,
+          "stale": false,
+          "tags": [
+            "boundary",
+            "zero_float"
+          ],
+          "inputs": {
+            "amount": 0.0
+          },
+          "expected": {
+            "outcome": "return",
+            "type": "float",
+            "value": 0.0
+          }
+        }
+      ]
+    }
+  ]
+}

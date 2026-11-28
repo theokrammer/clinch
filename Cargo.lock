@@ -96,102 +96,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "autotest-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "autotest-core",
- "autotest-php-extractor",
- "autotest-proto",
- "autotest-sandbox",
- "autotest-ts-precheck",
- "clap",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
- "tracing-subscriber",
- "walkdir",
-]
-
-[[package]]
-name = "autotest-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "autotest-proto",
- "regex",
- "schemars 0.8.22",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "autotest-php-extractor"
-version = "0.1.0"
-dependencies = [
- "autotest-core",
- "mago-allocator",
- "mago-analyzer",
- "mago-codex",
- "mago-database",
- "mago-names",
- "mago-php-version",
- "mago-reporting",
- "mago-span",
- "mago-syntax",
- "serde_json",
- "sha2",
- "thiserror",
-]
-
-[[package]]
-name = "autotest-proto"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "autotest-sandbox"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tracing",
- "walkdir",
-]
-
-[[package]]
-name = "autotest-ts-precheck"
-version = "0.1.0"
-dependencies = [
- "autotest-core",
- "autotest-proto",
- "oxc_allocator",
- "oxc_ast",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "tracing",
-]
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -320,6 +224,102 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "clinch-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "clinch-core",
+ "clinch-php-extractor",
+ "clinch-proto",
+ "clinch-sandbox",
+ "clinch-ts-precheck",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "walkdir",
+]
+
+[[package]]
+name = "clinch-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clinch-proto",
+ "regex",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "clinch-php-extractor"
+version = "0.1.0"
+dependencies = [
+ "clinch-core",
+ "mago-allocator",
+ "mago-analyzer",
+ "mago-codex",
+ "mago-database",
+ "mago-names",
+ "mago-php-version",
+ "mago-reporting",
+ "mago-span",
+ "mago-syntax",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "clinch-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "clinch-sandbox"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
+name = "clinch-ts-precheck"
+version = "0.1.0"
+dependencies = [
+ "clinch-core",
+ "clinch-proto",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tracing",
+]
 
 [[package]]
 name = "codespan-reporting"

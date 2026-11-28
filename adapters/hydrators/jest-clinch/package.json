@@ -1,0 +1,11 @@
+{
+  "name": "@clinch/jest",
+  "version": "0.1.0",
+  "description": "Jest and Vitest runtime hydrator for clinch scenarios",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node test/hydrator.test.js"
+  },
+  "keywords": ["clinch", "jest", "vitest", "hydrator", "testing"],
+  "license": "MIT OR Apache-2.0"
+}

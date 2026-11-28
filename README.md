@@ -1,22 +1,22 @@
-# Autotest
+# Clinch
 
-**Autotest** is a deterministic, language-agnostic contract testing engine. It combines AST/semantic static analysis, symbolic boundary solving, non-destructive scenario merging, and OS-sandboxed recording to generate, maintain, and export test suites for **TypeScript/JavaScript** and **PHP** projects.
+**Clinch** is a deterministic, language-agnostic contract testing engine. It combines AST/semantic static analysis, symbolic boundary solving, non-destructive scenario merging, and OS-sandboxed recording to generate, maintain, and export test suites for **TypeScript/JavaScript** and **PHP** projects.
 
 ---
 
 ## Key Features
 
-- **Language-Agnostic Scenario Contracts**: Test cases are declarative JSON documents (`*.autotest.json`) conforming to [schema/scenario.v1.schema.json](schema/scenario.v1.schema.json).
+- **Language-Agnostic Scenario Contracts**: Test cases are declarative JSON documents (`*.clinch.json`) conforming to [schema/scenario.v1.schema.json](schema/scenario.v1.schema.json).
 - **Compiler-Backed AST & Semantic Extraction**:
-  - **TypeScript / JavaScript**: Built-in [`oxc_parser` + `oxc_semantic` (with CFG)](crates/autotest-ts-precheck/src/lib.rs) extractor supporting ESM, CommonJS, TSX/JSX, JSDoc fallback, reachability pruning, compound MC/DC predicates, and transitive side-effect propagation.
-  - **PHP**: Built-in [`mago-syntax` + `mago-names` + return-only `mago-analyzer`](crates/autotest-php-extractor/src/lib.rs) extractor supporting PHP 8.1+ constructor promotion, enums, `match` expressions, DNF types, Yoda guards, `match`/`preg_*` constraints, and return-type inference without clobbering `mixed` parameters.
+  - **TypeScript / JavaScript**: Built-in [`oxc_parser` + `oxc_semantic` (with CFG)](crates/clinch-ts-precheck/src/lib.rs) extractor supporting ESM, CommonJS, TSX/JSX, JSDoc fallback, reachability pruning, compound MC/DC predicates, and transitive side-effect propagation.
+  - **PHP**: Built-in [`mago-syntax` + `mago-names` + return-only `mago-analyzer`](crates/clinch-php-extractor/src/lib.rs) extractor supporting PHP 8.1+ constructor promotion, enums, `match` expressions, DNF types, Yoda guards, `match`/`preg_*` constraints, and return-type inference without clobbering `mixed` parameters.
 - **Symbolic Boundary & Contract Solver**: Synthesizes boundary values, numeric intervals/comparisons, regex & counter-example samples, enum & literal-union variants, loop unrolls, relational/MC-DC cases, static factory & producer chains, higher-order returned-callable invocations, mock fixtures, metadata seeds, and runtime I/O seams.
 - **Coverage-Guided Feedback Loop**: `--coverage-guided` measures uncovered lines/branches after initial recording and synthesizes targeted follow-up scenarios automatically.
-- **Coverage-Guided Minimization, Scopes & Interactive Review**: Minimizes staged contracts via in-process greedy set-cover (PCOV + optional targeted Xdebug `--branch-exact` for PHP intra-line branches; V8 Inspector for JS/TS) with duplicate-exception collapsing, per-folder `[[scopes]]` budgets (`smoke` / `standard` / `exhaustive`), git-diff scoping (`--changed-since`), compact `autotest review` tables, and `autotest approve --interactive`.
+- **Coverage-Guided Minimization, Scopes & Interactive Review**: Minimizes staged contracts via in-process greedy set-cover (PCOV + optional targeted Xdebug `--branch-exact` for PHP intra-line branches; V8 Inspector for JS/TS) with duplicate-exception collapsing, per-folder `[[scopes]]` budgets (`smoke` / `standard` / `exhaustive`), git-diff scoping (`--changed-since`), compact `clinch review` tables, and `clinch approve --interactive`.
 - **Bootstrap Seeding & Missing-Module Auto-Stubbing**: Automatically harvests env vars/constants and stubs unavailable runtime dependencies (`ModuleStubber` for JS/TS, fallback autoloader for PHP) when targets run inside isolated repositories.
 - **Non-Destructive Scenario Merger**: Preserves curated developer scenarios (`locked: true`), flags contract drift (`stale: true`), and safely merges generated test cases.
-- **Isolated OS Sandbox & Staged Recording**: Executes real targets in a sandboxed subshell (blocking network, enforcing timeouts, isolating temp storage) to stage recorded outcomes in `*.autotest.staging.json` prior to approval.
-- **Runner Bridges & Native Test Suite Generation**: Scaffolds thin runner bridges (`autotest sync-tests`) **or** standalone native test files (`autotest export-tests`, `--native`, `--emit-tests`) for **PHPUnit** (10+ & legacy), **Vitest**, **Jest** (TS/JS), and **`node --test`**.
+- **Isolated OS Sandbox & Staged Recording**: Executes real targets in a sandboxed subshell (blocking network, enforcing timeouts, isolating temp storage) to stage recorded outcomes in `*.clinch.staging.json` prior to approval.
+- **Runner Bridges & Native Test Suite Generation**: Scaffolds thin runner bridges (`clinch sync-tests`) **or** standalone native test files (`clinch export-tests`, `--native`, `--emit-tests`) for **PHPUnit** (10+ & legacy), **Vitest**, **Jest** (TS/JS), and **`node --test`**.
 
 ---
 
@@ -27,19 +27,19 @@
 ├── schema/
 │   └── scenario.v1.schema.json       # JSON Schema definition (v1.0)
 ├── crates/
-│   ├── autotest-core/                # IR, SymbolicSolver, ProjectIndex, ScenarioMerger, DependencyGraph, Scaffolder, TestSuiteGenerator
-│   ├── autotest-proto/               # JSON-RPC 2.0 protocol types (`ping`, `extract_file`, `IndexedMetadata`)
-│   ├── autotest-sandbox/             # OS sandbox runner & StagingManager lifecycle
-│   ├── autotest-ts-precheck/         # Built-in JS/TS extractor (oxc_parser + oxc_semantic + CFG)
-│   ├── autotest-php-extractor/       # Built-in PHP extractor (mago-syntax + mago-names + return-only mago-analyzer)
-│   └── autotest-cli/                 # Main CLI binary (`autotest`)
+│   ├── clinch-core/                # IR, SymbolicSolver, ProjectIndex, ScenarioMerger, DependencyGraph, Scaffolder, TestSuiteGenerator
+│   ├── clinch-proto/               # JSON-RPC 2.0 protocol types (`ping`, `extract_file`, `IndexedMetadata`)
+│   ├── clinch-sandbox/             # OS sandbox runner & StagingManager lifecycle
+│   ├── clinch-ts-precheck/         # Built-in JS/TS extractor (oxc_parser + oxc_semantic + CFG)
+│   ├── clinch-php-extractor/       # Built-in PHP extractor (mago-syntax + mago-names + return-only mago-analyzer)
+│   └── clinch-cli/                 # Main CLI binary (`clinch`)
 ├── adapters/
 │   ├── extractors/
 │   │   ├── ts-extractor/             # External JSON-RPC 2.0 TypeScript Compiler API worker
 │   │   └── phpstan-extractor/        # External JSON-RPC 2.0 PHP / PHPStan worker
 │   └── hydrators/
-│       ├── jest-autotest/            # Runtime hydrator, mock binder, SeamController & ModuleStubber (@autotest/jest)
-│       └── phpunit-autotest/         # Runtime hydrator, mock binder, SeamController & missing-class fallback autoloader
+│       ├── jest-clinch/            # Runtime hydrator, mock binder, SeamController & ModuleStubber (@clinch/jest)
+│       └── phpunit-clinch/         # Runtime hydrator, mock binder, SeamController & missing-class fallback autoloader
 ├── conformance/
 │   ├── core/                         # 32 reference contract specs (conformance/core/01..32)
 │   └── profiles/                     # Language-specific profile fixtures (PHP & TS)
@@ -51,22 +51,22 @@
 
 ## CLI Usage & Commands
 
-### `autotest init`
+### `clinch init`
 
-Detects project ecosystems (PHP and/or TypeScript/JavaScript), autodetects source roots and test frameworks, generates `autotest.toml`, and scaffolds `tests/scenarios`.
+Detects project ecosystems (PHP and/or TypeScript/JavaScript), autodetects source roots and test frameworks, generates `clinch.toml`, and scaffolds `tests/scenarios`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--vendor` | `false` | Sets `hydrator_install = "vendor"` and scaffolds self-contained offline hydrators under `tests/_autotest/{php,js}` (no Composer or npm dependency required). |
+| `--vendor` | `false` | Sets `hydrator_install = "vendor"` and scaffolds self-contained offline hydrators under `tests/_clinch/{php,js}` (no Composer or npm dependency required). |
 
 ```bash
-autotest init
-autotest init --vendor
+clinch init
+clinch init --vendor
 ```
 
 ---
 
-### `autotest generate`
+### `clinch generate`
 
 Runs the 2-pass extraction + symbolic solving pipeline over configured `source_roots`, merges scenarios non-destructively into `tests/scenarios/`, and optionally records, runs coverage-guided synthesis, or emits native test suites.
 
@@ -74,7 +74,7 @@ Runs the 2-pass extraction + symbolic solving pipeline over configured `source_r
 | --- | --- | --- |
 | `--force` | `false` | Overwrite unlocked generated scenarios (`locked: false`). |
 | `--force-all` | `false` | Overwrite all scenarios, including `locked: true` developer assertions. |
-| `--record` | `false` | Execute scenarios in the OS sandbox and stage real outcomes into `*.autotest.staging.json`. |
+| `--record` | `false` | Execute scenarios in the OS sandbox and stage real outcomes into `*.clinch.staging.json`. |
 | `--non-interactive` | `false` | Run without interactive prompts (recommended for CI/CD pipelines). |
 | `--include <PATH>` | *(none)* | Restrict generation to matching path prefixes or globs (repeatable). |
 | `--exclude <PATH>` | *(none)* | Exclude files matching path prefixes or globs (repeatable). |
@@ -88,19 +88,19 @@ Runs the 2-pass extraction + symbolic solving pipeline over configured `source_r
 | `--output-dir <DIR>` | `tests/generated` | Output directory for generated native test suites (used with `--emit-tests`). |
 
 ```bash
-autotest generate
-autotest generate --include "src/Domain/*" --exclude "**/*Legacy*"
-autotest generate --changed-since main --with-dependents --record
-autotest generate --force-all --record --branch-exact
-autotest generate --force-all --record --coverage-guided --max-iterations 2
-autotest generate --emit-tests --output-dir tests/generated
+clinch generate
+clinch generate --include "src/Domain/*" --exclude "**/*Legacy*"
+clinch generate --changed-since main --with-dependents --record
+clinch generate --force-all --record --branch-exact
+clinch generate --force-all --record --coverage-guided --max-iterations 2
+clinch generate --emit-tests --output-dir tests/generated
 ```
 
 ---
 
-### `autotest record`
+### `clinch record`
 
-Records execution outcomes for existing scenario files inside the OS sandbox into `*.autotest.staging.json` (shortcut for running the record/coverage phases without regenerating IR).
+Records execution outcomes for existing scenario files inside the OS sandbox into `*.clinch.staging.json` (shortcut for running the record/coverage phases without regenerating IR).
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -111,17 +111,17 @@ Records execution outcomes for existing scenario files inside the OS sandbox int
 | `--branch-exact` | `false` | Run targeted filtered Xdebug branch verification on ambiguous PCOV intra-line branch targets (PHP). |
 
 ```bash
-autotest record
-autotest record --non-interactive --coverage-guided --max-iterations 3
+clinch record
+clinch record --non-interactive --coverage-guided --max-iterations 3
 ```
 
 ---
 
-### `autotest sync-tests`
+### `clinch sync-tests`
 
-Scaffolds or updates native test runner bridge files (using `tests/_autotest/` when `hydrator_install = "vendor"`):
-- `tests/autotest.bridge.test.ts` (Vitest / Jest) or `tests/autotest.bridge.test.mjs` (`node --test`)
-- `tests/AutotestBridgeTest.php` (PHPUnit)
+Scaffolds or updates native test runner bridge files (using `tests/_clinch/` when `hydrator_install = "vendor"`):
+- `tests/clinch.bridge.test.ts` (Vitest / Jest) or `tests/clinch.bridge.test.mjs` (`node --test`)
+- `tests/ClinchBridgeTest.php` (PHPUnit)
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -129,15 +129,15 @@ Scaffolds or updates native test runner bridge files (using `tests/_autotest/` w
 | `--output-dir <DIR>` | `tests/generated` | Output directory for generated native test suites (used with `--native`). |
 
 ```bash
-autotest sync-tests
-autotest sync-tests --native --output-dir tests/generated
+clinch sync-tests
+clinch sync-tests --native --output-dir tests/generated
 ```
 
 ---
 
-### `autotest export-tests`
+### `clinch export-tests`
 
-Generates standalone, human-readable native test suite files (names, inputs, stubs/mocks, and assertions derived directly from `*.autotest.json` IR scenarios) with no dependency on the bridge runner.
+Generates standalone, human-readable native test suite files (names, inputs, stubs/mocks, and assertions derived directly from `*.clinch.json` IR scenarios) with no dependency on the bridge runner.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -146,50 +146,50 @@ Generates standalone, human-readable native test suite files (names, inputs, stu
 | `--include <PATH>` | *(none)* | Restrict export to matching path prefixes or globs (repeatable). |
 
 ```bash
-autotest export-tests
-autotest export-tests --framework vitest --output-dir tests/generated --include "src/auth/*"
+clinch export-tests
+clinch export-tests --framework vitest --output-dir tests/generated --include "src/auth/*"
 ```
 
 ---
 
-### `autotest verify`
+### `clinch verify`
 
-Verifies scenario integrity in CI/CD pipelines. Exits with a non-zero status code if pending `.autotest.staging.json` files or unresolved `stale: true` assertions exist. Takes no options.
+Verifies scenario integrity in CI/CD pipelines. Exits with a non-zero status code if pending `.clinch.staging.json` files or unresolved `stale: true` assertions exist. Takes no options.
 
 ```bash
-autotest verify
+clinch verify
 ```
 
 ---
 
-### `autotest review`
+### `clinch review`
 
-Displays a compact, read-only per-target summary table of pending `*.autotest.staging.json` scenarios (status, inputs → expected outcome, marginal `+L/+B` coverage, and tags).
+Displays a compact, read-only per-target summary table of pending `*.clinch.staging.json` scenarios (status, inputs → expected outcome, marginal `+L/+B` coverage, and tags).
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--file <PATH>` | *(all staged files)* | Optional path to a specific `.autotest.staging.json` or `.autotest.json` file to review. |
+| `--file <PATH>` | *(all staged files)* | Optional path to a specific `.clinch.staging.json` or `.clinch.json` file to review. |
 
 ```bash
-autotest review
-autotest review --file tests/scenarios/OrderService.autotest.json
+clinch review
+clinch review --file tests/scenarios/OrderService.clinch.json
 ```
 
 ---
 
-### `autotest approve`
+### `clinch approve`
 
-Merges verified staged recordings (`*.autotest.staging.json`) back into primary `*.autotest.json` files (`mode: "recorded"`), drops pruned redundant scenarios alongside unused fixtures, and removes processed staging files.
+Merges verified staged recordings (`*.clinch.staging.json`) back into primary `*.clinch.json` files (`mode: "recorded"`), drops pruned redundant scenarios alongside unused fixtures, and removes processed staging files.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--file <PATH>` | *(all staged files)* | Optional path to a specific `.autotest.staging.json` or `.autotest.json` file to approve. |
+| `--file <PATH>` | *(all staged files)* | Optional path to a specific `.clinch.staging.json` or `.clinch.json` file to approve. |
 | `-i`, `--interactive` | `false` | Interactive per-target review (`a`pprove, `d`rop, `r`estore, `l`ock, `i`nspect, `s`kip, `q`uit). |
 
 ```bash
-autotest approve
-autotest approve --interactive
-autotest approve --file tests/scenarios/OrderService.autotest.json
+clinch approve
+clinch approve --interactive
+clinch approve --file tests/scenarios/OrderService.clinch.json
 ```
 
 ---
@@ -198,14 +198,14 @@ autotest approve --file tests/scenarios/OrderService.autotest.json
 
 | Variable | Description |
 | --- | --- |
-| `AUTOTEST_PHP_ANALYZER=0` | Disables return-type inference via `mago-analyzer` during PHP extraction (enabled by default). |
-| `AUTOTEST_FILE=<PATH>` | Filters PHPUnit or `node --test` bridge execution to a single `*.autotest.json` scenario file. |
-| `AUTOTEST_INDEX=<N>` | Filters bridge execution to a single 0-based scenario index (for targeted debugging). |
-| `AUTOTEST_JS_HYDRATOR=<PATH>` | Overrides the `@autotest/jest` hydrator entrypoint path loaded by bridge runners. |
+| `CLINCH_PHP_ANALYZER=0` | Disables return-type inference via `mago-analyzer` during PHP extraction (enabled by default). |
+| `CLINCH_FILE=<PATH>` | Filters PHPUnit or `node --test` bridge execution to a single `*.clinch.json` scenario file. |
+| `CLINCH_INDEX=<N>` | Filters bridge execution to a single 0-based scenario index (for targeted debugging). |
+| `CLINCH_JS_HYDRATOR=<PATH>` | Overrides the `@clinch/jest` hydrator entrypoint path loaded by bridge runners. |
 
 ---
 
-## Configuration (`autotest.toml`)
+## Configuration (`clinch.toml`)
 
 ```toml
 [project]
@@ -235,7 +235,7 @@ source_roots = ["src"]
 extractor = "builtin:mago"
 fallback_extractor = "php:phpstan"
 test_framework = "phpunit"
-bridge_file = "tests/AutotestBridgeTest.php"
+bridge_file = "tests/ClinchBridgeTest.php"
 # Optional overrides:
 # include_paths = []
 # exclude_paths = []
@@ -249,7 +249,7 @@ source_roots = ["src"]
 tsconfig = "tsconfig.json"
 extractor = "node:ts-compiler-api" # or "builtin:oxc" / "rpc:..."
 test_framework = "vitest"          # vitest | jest | node
-bridge_file = "tests/autotest.bridge.test.ts"
+bridge_file = "tests/clinch.bridge.test.ts"
 
 # Optional per-directory solver & minimization overrides (last-match-wins):
 # [[scopes]]
@@ -295,15 +295,15 @@ Run all Rust test suites (unit, conformance, CLI pipeline, and offline polyglot 
 cargo test --workspace
 ```
 
-Build the release CLI binary (`./target/release/autotest`):
+Build the release CLI binary (`./target/release/clinch`):
 ```bash
 cargo build --release
 ```
 
 Run PHP and JavaScript runtime adapter & JSON-RPC 2.0 worker tests:
 ```bash
-php adapters/hydrators/phpunit-autotest/tests/hydrator_test.php
-npm --prefix adapters/hydrators/jest-autotest test
+php adapters/hydrators/phpunit-clinch/tests/hydrator_test.php
+npm --prefix adapters/hydrators/jest-clinch test
 npm --prefix adapters/extractors/ts-extractor test
 php adapters/extractors/phpstan-extractor/tests/worker_test.php
 ```

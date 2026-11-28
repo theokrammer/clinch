@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://autotest.dev/schema/scenario.v1.schema.json",
-  "title": "Autotest Scenario Schema v1.0",
+  "$id": "https://clinch.dev/schema/scenario.v1.schema.json",
+  "title": "Clinch Scenario Schema v1.0",
   "type": "object",
   "required": ["schema_version", "source", "targets"],
   "properties": {

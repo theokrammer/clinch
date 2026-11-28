@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/autotest-core",
-    "crates/autotest-proto",
-    "crates/autotest-sandbox",
-    "crates/autotest-cli",
-    "crates/autotest-php-extractor",
-    "crates/autotest-ts-precheck",
+    "crates/clinch-core",
+    "crates/clinch-proto",
+    "crates/clinch-sandbox",
+    "crates/clinch-cli",
+    "crates/clinch-php-extractor",
+    "crates/clinch-ts-precheck",
 ]
 
 [workspace.package]
