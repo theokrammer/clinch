@@ -6,10 +6,15 @@ license.workspace = true
 
 [dependencies]
 autotest-core = { path = "../autotest-core" }
-autotest-proto = { path = "../autotest-proto" }
-serde = { workspace = true }
 serde_json = { workspace = true }
-regex = { workspace = true }
 sha2 = { workspace = true }
-tracing = { workspace = true }
 thiserror = { workspace = true }
+mago-allocator = { workspace = true }
+mago-syntax = { workspace = true }
+mago-span = { workspace = true }
+mago-names = { workspace = true }
+mago-codex = { workspace = true }
+mago-database = { workspace = true }
+mago-analyzer = { workspace = true }
+mago-php-version = { workspace = true }
+mago-reporting = { workspace = true }

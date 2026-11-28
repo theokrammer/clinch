@@ -209,6 +209,14 @@ final class AutotestHydrator
             $pos = strrpos($clean, '\\');
             $ns = substr($clean, 0, $pos);
             $short = substr($clean, $pos + 1);
+            $reserved = [
+                'self', 'static', 'parent', 'mixed', 'object', 'never', 'void',
+                'callable', 'iterable', 'null', 'true', 'false', 'bool', 'int',
+                'float', 'string', 'array', 'resource',
+            ];
+            if (in_array(strtolower($short), $reserved, true)) {
+                return;
+            }
             @eval("namespace {$ns}; class {$short} { public function __construct(...\$args) {} public function __call(string \$n, array \$a): mixed { return null; } public static function __callStatic(string \$n, array \$a): mixed { return null; } public function __get(string \$k): mixed { return null; } public function __set(string \$k, mixed \$v): void {} }");
         };
         SeamController::apply($seams);

@@ -809,7 +809,30 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                 };
 
                 // Always index interfaces/constants/lookup-tables even if excluded from target generation
-                project_index.index_source_metadata_for_profile(Some(dir), &rel_path_str, &content, &profile);
+                if matches!(
+                    profile.id,
+                    autotest_core::LangId::TypeScript | autotest_core::LangId::JavaScript
+                ) {
+                    autotest_ts_precheck::TsPrecheckExtractor::index_project_metadata(
+                        &mut project_index,
+                        &rel_path_str,
+                        &content,
+                    );
+                } else if profile.id == autotest_core::LangId::Php {
+                    autotest_php_extractor::PhpExtractor::index_project_metadata(
+                        &mut project_index,
+                        Some(dir),
+                        &rel_path_str,
+                        &content,
+                    );
+                } else {
+                    project_index.index_source_metadata_for_profile(
+                        Some(dir),
+                        &rel_path_str,
+                        &content,
+                        &profile,
+                    );
+                }
 
                 // Scope filtering
                 let out_of_scope = (!effective_includes.is_empty()
@@ -879,7 +902,10 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
                 } else {
                     match &extraction_result {
                         Err(_) => true,
-                        Ok(doc) => doc.targets.is_empty() && (content.contains("class ") || content.contains("function ")),
+                        Ok(doc) => {
+                            (doc.targets.is_empty() && (content.contains("class ") || content.contains("function ")))
+                                || doc.source.analyzer.contains("+fallback")
+                        }
                     }
                 };
                 if primary_rpc_client.is_none() && needs_fallback {

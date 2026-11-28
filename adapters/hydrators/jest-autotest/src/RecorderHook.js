@@ -249,7 +249,9 @@ class RecorderHook {
     if (value === globalThis) {
       return true;
     }
-    if (utilTypes.isProxy(value)) {
+    if (utilTypes.isProxy(value)
+      || utilTypes.isGeneratorObject(value)
+      || (typeof value.next === 'function' && typeof value[Symbol.iterator] === 'function')) {
       return true;
     }
     seen.add(value);

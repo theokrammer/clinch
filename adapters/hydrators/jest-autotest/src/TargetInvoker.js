@@ -106,7 +106,10 @@ class TargetInvoker {
               const callArgs = Array.isArray(call.args)
                 ? call.args.map(a => this.dtoHydrator.hydrate(a, classRegistry))
                 : [];
-              const setupRes = await instance[call.method](...callArgs);
+              let setupRes = instance[call.method](...callArgs);
+              if (setupRes && typeof setupRes.then === 'function') {
+                setupRes = await this._awaitWithTimeout(setupRes, 1500);
+              }
               if (setupRes instanceof InstClass || setupRes instanceof TargetClass) {
                 instance = setupRes;
               }

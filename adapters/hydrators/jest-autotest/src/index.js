@@ -52,40 +52,40 @@ class AutotestHydrator {
     const mockInstances = {};
     const ctorOverrides = scenarioSpec.constructor_overrides || {};
     const primitiveTypes = new Set(['string', 'number', 'boolean', 'any', 'unknown', 'object', 'void', 'null', 'undefined']);
-    for (const param of ctorArgs) {
-      if (Object.prototype.hasOwnProperty.call(ctorOverrides, param.name)) {
-        mockInstances[param.name] = this.dtoHydrator.hydrate(ctorOverrides[param.name], classRegistry);
-        continue;
-      }
-
-      const matchingMocks = mocks.filter(m => {
-        const target = m.target || '';
-        return target.startsWith(param.name + '.');
-      });
-
-      const paramType = (param.type || param.param_type || '').trim();
-      const needsAutoMock = matchingMocks.length === 0
-        && (param.default_value === null || param.default_value === undefined)
-        && paramType !== ''
-        && !primitiveTypes.has(paramType.toLowerCase());
-
-      if (matchingMocks.length > 0 || needsAutoMock) {
-        const { mock, verify } = this.mockBinder.createMock(matchingMocks, classRegistry, {
-          recursive: true,
-          eventSink: capturedEvents,
-        });
-        mockInstances[param.name] = mock;
-        // Store verifier for post-invocation
-        mockInstances[`__verify_${param.name}`] = verify;
-      }
-    }
-
-    // Invoke target inside active runtime seams
+    // Invoke target inside active runtime seams (hydrating constructor args inside try/catch so constructor errors are captured)
     const staticSnapshots = this._captureStaticState(classRegistry);
     const seams = scenarioSpec.seams || {};
     const restoreSeams = SeamController.apply(seams);
     let outcome;
     try {
+      for (const param of ctorArgs) {
+        if (Object.prototype.hasOwnProperty.call(ctorOverrides, param.name)) {
+          mockInstances[param.name] = this.dtoHydrator.hydrate(ctorOverrides[param.name], classRegistry);
+          continue;
+        }
+
+        const matchingMocks = mocks.filter(m => {
+          const target = m.target || '';
+          return target.startsWith(param.name + '.');
+        });
+
+        const paramType = (param.type || param.param_type || '').trim();
+        const needsAutoMock = matchingMocks.length === 0
+          && (param.default_value === null || param.default_value === undefined)
+          && paramType !== ''
+          && !primitiveTypes.has(paramType.toLowerCase());
+
+        if (matchingMocks.length > 0 || needsAutoMock) {
+          const { mock, verify } = this.mockBinder.createMock(matchingMocks, classRegistry, {
+            recursive: true,
+            eventSink: capturedEvents,
+          });
+          mockInstances[param.name] = mock;
+          // Store verifier for post-invocation
+          mockInstances[`__verify_${param.name}`] = verify;
+        }
+      }
+
       outcome = await this.targetInvoker.invoke(targetDef, scenarioSpec, mockInstances, classRegistry, {
         eventSink: capturedEvents,
       });
