@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+pub const SCENARIO_SCHEMA_URL: &str =
+    "https://raw.githubusercontent.com/theokrammer/clinch/main/schema/scenario.v1.schema.json";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ScenarioDocument {
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
@@ -16,7 +19,7 @@ pub struct ScenarioDocument {
 impl Default for ScenarioDocument {
     fn default() -> Self {
         Self {
-            schema: Some("https://clinch.dev/schema/scenario.v1.schema.json".to_string()),
+            schema: Some(SCENARIO_SCHEMA_URL.to_string()),
             schema_version: "1.0".to_string(),
             source: SourceMetadata::default(),
             fixtures: BTreeMap::new(),

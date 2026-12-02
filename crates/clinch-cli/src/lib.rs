@@ -26,9 +26,12 @@ pub struct Cli {
 pub enum Commands {
     /// Initialize clinch configuration and scaffold directories
     Init {
-        /// Use offline vendored single-file hydrator instead of package manager
+        /// Use offline vendored single-file hydrator (default)
         #[arg(long)]
         vendor: bool,
+        /// Use external package-manager hydrators (@clinch/jest / clinch/phpunit) instead of vendoring
+        #[arg(long)]
+        package_manager: bool,
     },
     /// Perform static analysis, symbolic evaluation, and merge scenarios
     Generate {
@@ -136,8 +139,11 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
     let current_dir = std::env::current_dir()?;
 
     match cli.command {
-        Commands::Init { vendor } => {
-            handle_init(&current_dir, vendor)?;
+        Commands::Init {
+            vendor,
+            package_manager,
+        } => {
+            handle_init_with_options(&current_dir, vendor, package_manager)?;
         }
         Commands::Generate {
             force,
@@ -445,12 +451,22 @@ pub fn detect_source_roots(dir: &Path) -> Vec<String> {
 }
 
 pub fn handle_init(dir: &Path, vendor: bool) -> anyhow::Result<()> {
+    handle_init_with_options(dir, vendor, false)
+}
+
+pub fn handle_init_with_options(
+    dir: &Path,
+    vendor: bool,
+    package_manager: bool,
+) -> anyhow::Result<()> {
     let mut config = if dir.join("clinch.toml").exists() {
         ClinchConfig::load_from_dir(dir)?
     } else {
         ClinchConfig::default()
     };
-    if vendor {
+    if package_manager && !vendor {
+        config.project.hydrator_install = "package_manager".to_string();
+    } else if vendor {
         config.project.hydrator_install = "vendor".to_string();
     }
 

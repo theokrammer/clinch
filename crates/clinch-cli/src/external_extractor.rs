@@ -191,7 +191,7 @@ impl ExternalExtractorClient {
         }
 
         let doc = ScenarioDocument {
-            schema: Some("https://clinch.dev/schema/scenario.v1.schema.json".to_string()),
+            schema: Some(clinch_core::SCENARIO_SCHEMA_URL.to_string()),
             schema_version: "1.0".to_string(),
             source: SourceMetadata {
                 file: if payload.file.is_empty() {

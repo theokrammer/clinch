@@ -55,6 +55,23 @@
 
 ---
 
+## Installation
+
+Download a pre-built binary for Linux, macOS, or Windows from [GitHub Releases](https://github.com/theokrammer/clinch/releases), or install from source with Cargo:
+
+```bash
+cargo install --git https://github.com/theokrammer/clinch clinch-cli
+```
+
+To build locally from a cloned checkout:
+
+```bash
+cargo build --release
+# Binary is at ./target/release/clinch
+```
+
+---
+
 ## CLI Usage & Commands
 
 ### `clinch init`
@@ -63,11 +80,12 @@ Detects project ecosystems (PHP and/or TypeScript/JavaScript), autodetects sourc
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--vendor` | `false` | Sets `hydrator_install = "vendor"` and scaffolds self-contained offline hydrators under `tests/_clinch/{php,js}` (no Composer or npm dependency required). |
+| `--vendor` | `true` | Uses self-contained offline hydrators scaffolded under `tests/_clinch/{php,js}` (default; no Composer or npm registry dependency required). |
+| `--package-manager` | `false` | Sets `hydrator_install = "package_manager"` so bridges import `@clinch/jest` or `clinch/phpunit` instead of vendored files. |
 
 ```bash
 clinch init
-clinch init --vendor
+clinch init --package-manager
 ```
 
 ---
@@ -216,7 +234,7 @@ clinch approve --file tests/scenarios/OrderService.clinch.json
 ```toml
 [project]
 scenario_dir = "tests/scenarios"
-hydrator_install = "package_manager" # or "vendor"
+hydrator_install = "vendor" # or "package_manager"
 deduplicate_fixtures = true
 canonical_sort = true
 

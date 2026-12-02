@@ -1,5 +1,5 @@
 {
-  "$schema": "https://clinch.dev/schema/scenario.v1.schema.json",
+  "$schema": "https://raw.githubusercontent.com/theokrammer/clinch/main/schema/scenario.v1.schema.json",
   "schema_version": "1.0",
   "source": {
     "file": "src/WindowValidator.ts",

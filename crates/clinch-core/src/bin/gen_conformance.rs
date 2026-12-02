@@ -36,7 +36,7 @@ fn create_doc(
     dependencies: BTreeMap<String, String>,
 ) -> ScenarioDocument {
     ScenarioDocument {
-        schema: Some("https://clinch.dev/schema/scenario.v1.schema.json".to_string()),
+        schema: Some(clinch_core::SCENARIO_SCHEMA_URL.to_string()),
         schema_version: "1.0".to_string(),
         source: SourceMetadata {
             file: file_path.to_string(),

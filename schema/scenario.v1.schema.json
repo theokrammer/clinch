@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://clinch.dev/schema/scenario.v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/theokrammer/clinch/main/schema/scenario.v1.schema.json",
   "title": "Clinch Scenario Schema v1.0",
   "type": "object",
   "required": ["schema_version", "source", "targets"],

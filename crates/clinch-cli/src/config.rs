@@ -76,7 +76,7 @@ impl Default for ProjectConfig {
     fn default() -> Self {
         Self {
             scenario_dir: "tests/scenarios".to_string(),
-            hydrator_install: "package_manager".to_string(),
+            hydrator_install: "vendor".to_string(),
             deduplicate_fixtures: true,
             canonical_sort: true,
         }
@@ -210,7 +210,7 @@ impl Default for ClinchConfig {
         Self {
             project: ProjectConfig {
                 scenario_dir: "tests/scenarios".to_string(),
-                hydrator_install: "package_manager".to_string(),
+                hydrator_install: "vendor".to_string(),
                 deduplicate_fixtures: true,
                 canonical_sort: true,
             },

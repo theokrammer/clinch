@@ -4,8 +4,8 @@
 
 You may choose either license at your option:
 
-- **Apache License, Version 2.0** — <https://www.apache.org/licenses/LICENSE-2.0>
-- **MIT License** — <https://opensource.org/licenses/MIT>
+- **Apache License, Version 2.0** — [LICENSE-APACHE](LICENSE-APACHE) (<https://www.apache.org/licenses/LICENSE-2.0>)
+- **MIT License** — [LICENSE-MIT](LICENSE-MIT) (<https://opensource.org/licenses/MIT>)
 
 ## Contribution
 

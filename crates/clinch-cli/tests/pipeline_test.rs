@@ -18,6 +18,9 @@ fn test_init_creates_config_and_scenario_dir() {
 
     let config = ClinchConfig::load_from_dir(dir).expect("should load config");
     assert_eq!(config.project.scenario_dir, "tests/scenarios");
+    assert_eq!(config.project.hydrator_install, "vendor");
+    assert!(dir.join("tests/_clinch/php/ClinchHydrator.php").is_file());
+    assert!(dir.join("tests/_clinch/js/index.js").is_file());
     assert!(config.languages.contains_key("php"));
     assert!(config.languages.contains_key("typescript"));
 }

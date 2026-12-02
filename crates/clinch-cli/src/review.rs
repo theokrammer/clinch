@@ -286,6 +286,7 @@ pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()
         return Ok(());
     }
 
+    let mut stdout = io::stdout().lock();
     let mut grand_kept = 0usize;
     let mut grand_pruned = 0usize;
     for sf in &staging_files {
@@ -295,8 +296,14 @@ pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()
         let doc: Option<ScenarioDocument> = fs::read_to_string(&main_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
-        println!("=== {} ===", sf.display());
-        print!("{}", format_review_table(doc.as_ref(), &entries));
+        if let Err(e) = writeln!(stdout, "=== {} ===", sf.display())
+            .and_then(|_| write!(stdout, "{}", format_review_table(doc.as_ref(), &entries)))
+        {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(e.into());
+        }
         for e in &entries {
             if e.status.as_deref() == Some("pruned") {
                 grand_pruned += 1;
@@ -305,12 +312,18 @@ pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()
             }
         }
     }
-    println!(
+    if let Err(e) = writeln!(
+        stdout,
         "\nTotal across {} staging file(s): {} kept, {} pruned.",
         staging_files.len(),
         grand_kept,
         grand_pruned
-    );
+    ) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(e.into());
+    }
     Ok(())
 }
 

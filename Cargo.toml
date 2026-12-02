@@ -13,6 +13,12 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
+description = "Deterministic, language-agnostic contract testing engine for PHP, TypeScript, and JavaScript"
+repository = "https://github.com/theokrammer/clinch"
+homepage = "https://github.com/theokrammer/clinch"
+readme = "README.md"
+keywords = ["testing", "contract-testing", "symbolic-execution", "php", "typescript"]
+categories = ["development-tools::testing", "command-line-utilities"]
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
@@ -43,3 +49,9 @@ mago-database = "1.61.0"
 mago-analyzer = "1.61.0"
 mago-php-version = "1.61.0"
 mago-reporting = "1.61.0"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
