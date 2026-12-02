@@ -178,7 +178,7 @@ impl Default for ClinchConfig {
                 source_roots: vec!["src".to_string()],
                 tsconfig: None,
                 extractor: "builtin:mago".to_string(),
-                fallback_extractor: Some("php:phpstan".to_string()),
+                fallback_extractor: None,
                 test_framework: "phpunit".to_string(),
                 bridge_file: "tests/ClinchBridgeTest.php".to_string(),
                 include_paths: Vec::new(),
@@ -194,7 +194,7 @@ impl Default for ClinchConfig {
             LanguageConfig {
                 source_roots: vec!["src".to_string()],
                 tsconfig: Some("tsconfig.json".to_string()),
-                extractor: "node:ts-compiler-api".to_string(),
+                extractor: "builtin:oxc".to_string(),
                 fallback_extractor: None,
                 test_framework: "vitest".to_string(),
                 bridge_file: "tests/clinch.bridge.test.ts".to_string(),
@@ -342,5 +342,14 @@ profile = "exhaustive"
         let s4 = cfg.resolve_scope_for_path("src/exhaustive/Core.php");
         assert_eq!(s4.profile, BudgetProfile::Exhaustive);
         assert!(!s4.minimize);
+    }
+
+    #[test]
+    fn test_default_extractors_use_builtins_without_fallbacks() {
+        let cfg = ClinchConfig::default();
+        assert_eq!(cfg.languages["php"].extractor, "builtin:mago");
+        assert!(cfg.languages["php"].fallback_extractor.is_none());
+        assert_eq!(cfg.languages["typescript"].extractor, "builtin:oxc");
+        assert!(cfg.languages["typescript"].fallback_extractor.is_none());
     }
 }

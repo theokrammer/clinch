@@ -1,10 +1,10 @@
 # Clinch
 
-**Clinch** is a deterministic, language-agnostic contract testing engine. It combines AST/semantic static analysis, symbolic boundary solving, non-destructive scenario merging, and OS-sandboxed recording to generate, maintain, and export test suites for **TypeScript/JavaScript** and **PHP** projects.
+**Clinch** is a deterministic, language-agnostic contract testing engine. It combines AST/semantic static analysis, symbolic boundary solving, non-destructive scenario merging, and sandboxed recording to generate, maintain, and export test suites for **TypeScript/JavaScript** and **PHP** projects.
 
 ---
 ## When to Use
-- **Established project without unit tests**: Whether for a subfolder or a whole repository, `clinch` generates a deterministic baseline. Benchmarks across open-source and application repos range from ~28% to >88% branch coverage (and up to 98% line coverage).
+- **Established project without unit tests**: Whether for a subfolder or a whole repository, `clinch` generates a deterministic baseline. Benchmarks across 13 open-source repos range from ~28% to >88% branch coverage (and up to 98% line coverage).
 - **Add determinism to AI-generated code**: Generate contracts without relying on AI agents to be prompted or configured correctly.
 
 ## Key Features
@@ -12,13 +12,13 @@
 - **Language-Agnostic Scenario Contracts**: Test cases are declarative JSON documents (`*.clinch.json`) conforming to [schema/scenario.v1.schema.json](schema/scenario.v1.schema.json).
 - **Compiler-Backed AST & Semantic Extraction**:
   - **TypeScript / JavaScript**: Built-in [`oxc_parser` + `oxc_semantic` (with CFG)](crates/clinch-ts-precheck/src/lib.rs) extractor supporting ESM, CommonJS, TSX/JSX, JSDoc fallback, reachability pruning, compound MC/DC predicates, and transitive side-effect propagation.
-  - **PHP**: Built-in [`mago-syntax` + `mago-names` + return-only `mago-analyzer`](crates/clinch-php-extractor/src/lib.rs) extractor supporting PHP 8.1+ constructor promotion, enums, `match` expressions, DNF types, Yoda guards, `match`/`preg_*` constraints, and return-type inference without clobbering `mixed` parameters.
+  - **PHP**: Built-in [`mago-syntax` + `mago-names` + return-only `mago-analyzer`](crates/clinch-php-extractor/src/lib.rs) extractor supporting modern PHP (8.0+ constructor promotion & `match` expressions, 8.1+ enums, 8.2+ DNF types), Yoda guards, `preg_*` constraints, and return-type inference without clobbering `mixed` parameters.
 - **Symbolic Boundary & Contract Solver**: Synthesizes boundary values, numeric intervals/comparisons, regex & counter-example samples, enum & literal-union variants, loop unrolls, relational/MC-DC cases, static factory & producer chains, higher-order returned-callable invocations, mock fixtures, metadata seeds, and runtime I/O seams.
 - **Coverage-Guided Feedback Loop**: `--coverage-guided` measures uncovered lines/branches after initial recording and synthesizes targeted follow-up scenarios automatically.
-- **Coverage-Guided Minimization, Scopes & Interactive Review**: Minimizes staged contracts via in-process greedy set-cover (PCOV + optional targeted Xdebug `--branch-exact` for PHP intra-line branches; V8 Inspector for JS/TS) with duplicate-exception collapsing, per-folder `[[scopes]]` budgets (`smoke` / `standard` / `exhaustive`), git-diff scoping (`--changed-since`), compact `clinch review` tables, and `clinch approve --interactive`.
+- **Coverage-Guided Minimization, Scopes & Interactive Review**: Minimizes staged contracts via in-process greedy set-cover (PCOV + optional targeted Xdebug `--branch-exact` for PHP intra-line branches; V8 Inspector for JS/TS) with duplicate-exception collapsing, per-folder `[[scopes]]` budgets (`smoke` / `standard` / `exhaustive` / `disabled`), git-diff scoping (`--changed-since`), compact `clinch review` tables, and `clinch approve --interactive`.
 - **Bootstrap Seeding & Missing-Module Auto-Stubbing**: Automatically harvests env vars/constants and stubs unavailable runtime dependencies (`ModuleStubber` for JS/TS, fallback autoloader for PHP) when targets run inside isolated repositories.
 - **Non-Destructive Scenario Merger**: Preserves curated developer scenarios (`locked: true`), flags contract drift (`stale: true`), and safely merges generated test cases.
-- **Isolated OS Sandbox & Staged Recording**: Executes real targets in a sandboxed subshell (blocking network, enforcing timeouts, isolating temp storage) to stage recorded outcomes in `*.clinch.staging.json` prior to approval.
+- **Isolated Sandbox & Staged Recording**: Executes real targets in an isolated subprocess (redirecting `TMPDIR` to a fresh temp directory, blocking proxy env vars, and enforcing execution timeouts) to stage recorded outcomes in `*.clinch.staging.json` prior to approval.
 - **Runner Bridges & Native Test Suite Generation**: Scaffolds thin runner bridges (`clinch sync-tests`) **or** standalone native test files (`clinch export-tests`, `--native`, `--emit-tests`) for **PHPUnit** (10+ & legacy), **Vitest**, **Jest** (TS/JS), and **`node --test`**.
 
 ## Future Plans
@@ -98,8 +98,8 @@ Runs the 2-pass extraction + symbolic solving pipeline over configured `source_r
 | --- | --- | --- |
 | `--force` | `false` | Overwrite unlocked generated scenarios (`locked: false`). |
 | `--force-all` | `false` | Overwrite all scenarios, including `locked: true` developer assertions. |
-| `--record` | `false` | Execute scenarios in the OS sandbox and stage real outcomes into `*.clinch.staging.json`. |
-| `--non-interactive` | `false` | Run without interactive prompts (recommended for CI/CD pipelines). |
+| `--record` | `false` | Execute scenarios in the isolated sandbox and stage real outcomes into `*.clinch.staging.json`. |
+| `--non-interactive` | `false` | Accepted for CI/CD scripting compatibility (currently a no-op; `generate` never prompts interactively). |
 | `--include <PATH>` | *(none)* | Restrict generation to matching path prefixes or globs (repeatable). |
 | `--exclude <PATH>` | *(none)* | Exclude files matching path prefixes or globs (repeatable). |
 | `--coverage-guided` | `false` | Run iterative coverage-guided scenario synthesis after recording (implies `--record`). |
@@ -124,11 +124,11 @@ clinch generate --emit-tests --output-dir tests/generated
 
 ### `clinch record`
 
-Records execution outcomes for existing scenario files inside the OS sandbox into `*.clinch.staging.json` (shortcut for running the record/coverage phases without regenerating IR).
+Shortcut for non-destructive `clinch generate --record`: refreshes extraction and non-destructively merges IR before recording execution outcomes into `*.clinch.staging.json`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--non-interactive` | `false` | Run without interactive prompts (for CI/CD pipelines). |
+| `--non-interactive` | `false` | Accepted for CI/CD scripting compatibility (currently a no-op; `record` never prompts interactively). |
 | `--coverage-guided` | `false` | Run iterative coverage-guided scenario synthesis after recording. |
 | `--max-iterations <N>` | `2` | Maximum coverage-guided feedback iterations. |
 | `--no-minimize` | `false` | Disable coverage-based greedy set-cover minimization during recording. |
@@ -143,8 +143,8 @@ clinch record --non-interactive --coverage-guided --max-iterations 3
 
 ### `clinch sync-tests`
 
-Scaffolds or updates native test runner bridge files (using `tests/_clinch/` when `hydrator_install = "vendor"`):
-- `tests/clinch.bridge.test.ts` (Vitest / Jest) or `tests/clinch.bridge.test.mjs` (`node --test`)
+Scaffolds or updates native test runner bridge files at each language's configured `bridge_file` path (using `tests/_clinch/` when `hydrator_install = "vendor"`), for example:
+- `tests/clinch.bridge.test.ts` / `tests/clinch.bridge.test.js` (Vitest / Jest) or `tests/clinch.bridge.test.mjs` (`node --test`)
 - `tests/ClinchBridgeTest.php` (PHPUnit)
 
 | Option | Default | Description |
@@ -178,7 +178,7 @@ clinch export-tests --framework vitest --output-dir tests/generated --include "s
 
 ### `clinch verify`
 
-Verifies scenario integrity in CI/CD pipelines. Exits with a non-zero status code if pending `.clinch.staging.json` files or unresolved `stale: true` assertions exist. Takes no options.
+Verifies scenario integrity across `project.scenario_dir` (and `conformance/` if present) in CI/CD pipelines. Exits with a non-zero status code if pending `.clinch.staging.json` files or unresolved `stale: true` assertions exist. Takes no options.
 
 ```bash
 clinch verify
@@ -208,7 +208,7 @@ Merges verified staged recordings (`*.clinch.staging.json`) back into primary `*
 | Option | Default | Description |
 | --- | --- | --- |
 | `--file <PATH>` | *(all staged files)* | Optional path to a specific `.clinch.staging.json` or `.clinch.json` file to approve. |
-| `-i`, `--interactive` | `false` | Interactive per-target review (`a`pprove, `d`rop, `r`estore, `l`ock, `i`nspect, `s`kip, `q`uit). |
+| `-i`, `--interactive` | `false` | Interactive staging-file review (`a`pprove/`s`kip the file, `d`rop/`r`estore/`l`ock/`i`nspect scenarios by row ID, `q`uit). |
 
 ```bash
 clinch approve
@@ -223,9 +223,13 @@ clinch approve --file tests/scenarios/OrderService.clinch.json
 | Variable | Description |
 | --- | --- |
 | `CLINCH_PHP_ANALYZER=0` | Disables return-type inference via `mago-analyzer` during PHP extraction (enabled by default). |
-| `CLINCH_FILE=<PATH>` | Filters PHPUnit or `node --test` bridge execution to a single `*.clinch.json` scenario file. |
+| `CLINCH_FILE=<PATH>` | Filters bridge runners (PHPUnit, Vitest, Jest, `node --test`) and standalone runners to a single `*.clinch.json` scenario file. |
+| `CLINCH_FILES=<PATH>` | Path to a newline-delimited manifest of scenario files to run (takes precedence over `CLINCH_FILE`). |
 | `CLINCH_INDEX=<N>` | Filters bridge execution to a single 0-based scenario index (for targeted debugging). |
-| `CLINCH_JS_HYDRATOR=<PATH>` | Overrides the `@clinch/jest` hydrator entrypoint path loaded by bridge runners. |
+| `CLINCH_RECORD=1` | Enables staging/recording mode (`*.clinch.staging.json`) when invoking a bridge runner directly outside `clinch record`. |
+| `CLINCH_JS_HYDRATOR=<PATH>` | Fallback hydrator entrypoint path used by the `node --test` bridge if resolving `tests/_clinch/js` or `@clinch/jest` fails. |
+| `CLINCH_NO_MODULE_STUBS=1` | Disables automatic missing-module stubbing (`ModuleStubber`) in the JS/TS runtime hydrator. |
+| `CLINCH_EXTRACTORS_DIR=<PATH>` | Search directory for external JSON-RPC extractor workers (`rpc:<name>`). |
 
 ---
 
@@ -241,23 +245,23 @@ canonical_sort = true
 [solver]
 max_depth = 8
 max_loop_unroll = 2
-# profile = "standard"             # smoke | standard | exhaustive
+# profile = "standard"             # smoke | standard | exhaustive | disabled
 # max_scenarios_per_target = 28
 
-# [minimization]
-# enabled = true
-# php_driver = "pcov"              # pcov | hybrid | none
+[minimization]
+enabled = true
+php_driver = "pcov"                # pcov | hybrid | none
+inline_branch_tiebreak_cap = 3
 
 [sandbox]
 mode = "os_native"
-timeout_ms = 10000
-block_network = true
-allow_temp_fs_only = true
+timeout_ms = 10000                 # floored at 600000 during `record` / 180000 during `--coverage-guided`
+block_network = true               # blocks network access via proxy env vars
+allow_temp_fs_only = true          # redirects TMPDIR/TEMP/TMP to an isolated temp directory
 
 [languages.php]
 source_roots = ["src"]
-extractor = "builtin:mago"
-fallback_extractor = "php:phpstan"
+extractor = "builtin:mago"         # or "rpc:..." / "external:..."
 test_framework = "phpunit"
 bridge_file = "tests/ClinchBridgeTest.php"
 # Optional overrides:
@@ -266,21 +270,21 @@ bridge_file = "tests/ClinchBridgeTest.php"
 # extensions = []
 # record_command = "..."
 # coverage_command = "..."
-# coverage_format = "clover"
+# coverage_format = "clover"       # clover | lcov | istanbul | json
 
 [languages.typescript]
 source_roots = ["src"]
 tsconfig = "tsconfig.json"
-extractor = "node:ts-compiler-api" # or "builtin:oxc" / "rpc:..."
+extractor = "builtin:oxc"          # or "rpc:..." / "external:..."
 test_framework = "vitest"          # vitest | jest | node
 bridge_file = "tests/clinch.bridge.test.ts"
 
 # Optional per-directory solver & minimization overrides (last-match-wins):
 # [[scopes]]
 # paths = ["src/Domain/**"]
-# profile = "exhaustive"
+# profile = "exhaustive"           # smoke | standard | exhaustive | disabled
 # max_scenarios = 40
-# minimize = true
+# minimize = true                  # required to keep minimization enabled with "exhaustive" (defaults to false)
 # php_driver = "hybrid"
 #
 # [[scopes]]
@@ -292,7 +296,7 @@ bridge_file = "tests/clinch.bridge.test.ts"
 
 ## Benchmarks
 
-Verified across 13 open-source PHP and JS/TS repositories comparing unminimized generation (`--no-minimize`) against minimized contract suites (PHP: `--branch-exact` hybrid PCOV + targeted Xdebug; JS/TS: default V8 Inspector `--minimize`). PHP coverage is measured with Xdebug `--path-coverage` (`Lines`, `Branches`, `Paths`); JS/TS coverage is measured with V8 or Istanbul (`Lines`, `Branches`, `Funcs`).
+Verified across 13 open-source PHP and JS/TS repositories comparing unminimized generation (`--no-minimize`) against minimized contract suites (PHP: `--branch-exact` hybrid PCOV + targeted Xdebug; JS/TS: default V8 Inspector minimization). PHP coverage is measured with Xdebug `--path-coverage` (`Lines`, `Branches`, `Paths`); JS/TS coverage is measured with V8 or Istanbul (`Lines`, `Branches`, `Funcs`).
 
 | Project | Lang / Coverage | Scenarios (Kept / Total) | Lines *(Δ)* | Branches *(Δ)* | Paths / Funcs |
 | --- | --- | --- | --- | --- | --- |
