@@ -279,14 +279,22 @@ fn main_path_for_staging(staging_path: &Path) -> PathBuf {
     parent.join(main_name)
 }
 
+fn write_stdout_or_stop_on_pipe(out: &mut impl Write, text: &str) -> anyhow::Result<bool> {
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()> {
     let staging_files = resolve_staging_files(dir, file_filter)?;
+    let mut stdout = io::stdout().lock();
     if staging_files.is_empty() {
-        println!("No pending staging files found.");
+        let _ = write_stdout_or_stop_on_pipe(&mut stdout, "No pending staging files found.\n")?;
         return Ok(());
     }
 
-    let mut stdout = io::stdout().lock();
     let mut grand_kept = 0usize;
     let mut grand_pruned = 0usize;
     for sf in &staging_files {
@@ -296,13 +304,9 @@ pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()
         let doc: Option<ScenarioDocument> = fs::read_to_string(&main_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok());
-        if let Err(e) = writeln!(stdout, "=== {} ===", sf.display())
-            .and_then(|_| write!(stdout, "{}", format_review_table(doc.as_ref(), &entries)))
-        {
-            if e.kind() == io::ErrorKind::BrokenPipe {
-                return Ok(());
-            }
-            return Err(e.into());
+        let chunk = format!("=== {} ===\n{}", sf.display(), format_review_table(doc.as_ref(), &entries));
+        if !write_stdout_or_stop_on_pipe(&mut stdout, &chunk)? {
+            return Ok(());
         }
         for e in &entries {
             if e.status.as_deref() == Some("pruned") {
@@ -312,18 +316,15 @@ pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()
             }
         }
     }
-    if let Err(e) = writeln!(
-        stdout,
-        "\nTotal across {} staging file(s): {} kept, {} pruned.",
-        staging_files.len(),
-        grand_kept,
-        grand_pruned
-    ) {
-        if e.kind() == io::ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        return Err(e.into());
-    }
+    let _ = write_stdout_or_stop_on_pipe(
+        &mut stdout,
+        &format!(
+            "\nTotal across {} staging file(s): {} kept, {} pruned.\n",
+            staging_files.len(),
+            grand_kept,
+            grand_pruned
+        ),
+    )?;
     Ok(())
 }
 

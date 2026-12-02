@@ -67,11 +67,11 @@ jobs:
 
       - name: Build release binary with cargo
         if: "!matrix.use_cross"
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked -p clinch-cli --bin clinch --target ${{ matrix.target }}
 
       - name: Build release binary with cross
         if: matrix.use_cross
-        run: cross build --release --locked --target ${{ matrix.target }}
+        run: cross build --release --locked -p clinch-cli --bin clinch --target ${{ matrix.target }}
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -79,7 +79,8 @@ jobs:
         run: |
           mkdir -p dist
           tar -czf "dist/clinch-${{ matrix.target }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+            -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}" \
+            -C "${{ github.workspace }}" LICENSE-APACHE LICENSE-MIT
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
@@ -87,7 +88,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Compress-Archive `
-            -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" `
+            -Path @("target/${{ matrix.target }}/release/${{ matrix.bin }}", "LICENSE-APACHE", "LICENSE-MIT") `
             -DestinationPath "dist/clinch-${{ matrix.target }}.zip"
 
       - name: Upload build artifact

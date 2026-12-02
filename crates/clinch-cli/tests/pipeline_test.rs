@@ -1,7 +1,7 @@
 use std::fs;
 use clinch_cli::{
-    handle_approve, handle_generate, handle_generate_with_options, handle_init, handle_sync_tests,
-    handle_verify, ClinchConfig, GenerateOptions,
+    handle_approve, handle_generate, handle_generate_with_options, handle_init,
+    handle_init_with_options, handle_sync_tests, handle_verify, ClinchConfig, GenerateOptions,
 };
 use clinch_core::ScenarioDocument;
 use clinch_sandbox::{StagingEntry, StagingManager};
@@ -1161,4 +1161,29 @@ module.exports = { Checker };
         final_doc.targets[0].scenarios.len() <= initial_count,
         "approved scenario count should not exceed initial count"
     );
+}
+
+#[test]
+fn test_init_package_manager_and_reinit_preserves_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    // Fresh init with --package-manager sets package_manager without vendoring tests/_clinch
+    handle_init_with_options(dir, false, true).expect("init --package-manager should succeed");
+    let cfg = ClinchConfig::load_from_dir(dir).unwrap();
+    assert_eq!(cfg.project.hydrator_install, "package_manager");
+    assert!(!dir.join("tests/_clinch").exists());
+
+    // Bare re-init preserves existing package_manager setting
+    handle_init(dir, false).expect("bare re-init should succeed");
+    let cfg2 = ClinchConfig::load_from_dir(dir).unwrap();
+    assert_eq!(cfg2.project.hydrator_install, "package_manager");
+    assert!(!dir.join("tests/_clinch").exists());
+
+    // Passing --vendor switches back to vendor mode and scaffolds offline hydrators
+    handle_init(dir, true).expect("init --vendor should switch back to vendor mode");
+    let cfg3 = ClinchConfig::load_from_dir(dir).unwrap();
+    assert_eq!(cfg3.project.hydrator_install, "vendor");
+    assert!(dir.join("tests/_clinch/php/ClinchHydrator.php").is_file());
+    assert!(dir.join("tests/_clinch/js/index.js").is_file());
 }

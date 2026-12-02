@@ -27,7 +27,7 @@ pub enum Commands {
     /// Initialize clinch configuration and scaffold directories
     Init {
         /// Use offline vendored single-file hydrator (default)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "package_manager")]
         vendor: bool,
         /// Use external package-manager hydrators (@clinch/jest / clinch/phpunit) instead of vendoring
         #[arg(long)]
@@ -2216,7 +2216,8 @@ pub fn handle_record_execution_with_options(
                 }
             }
             "php" => {
-                let has_hydrator_pkg = dir.join("vendor/clinch/phpunit-clinch").exists()
+                let has_hydrator_pkg = dir.join("vendor/clinch/phpunit").exists()
+                    || dir.join("vendor/clinch/phpunit-clinch").exists()
                     || (config.project.hydrator_install == "vendor"
                         && dir.join("tests/_clinch/php/autoload.php").is_file());
                 if local_phpunit.exists() && has_hydrator_pkg {

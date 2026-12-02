@@ -393,30 +393,6 @@ fn test_all_32_conformance_core_files_exist_and_validate() {
 }
 
 #[test]
-fn test_php_profile_conformance_scenarios_validate() {
-    let dir = Path::new("../../conformance/profiles/php");
-    let fallback_dir = Path::new("conformance/profiles/php");
-    let target_dir = if dir.exists() { dir } else { fallback_dir };
-    assert!(target_dir.exists(), "conformance/profiles/php directory must exist");
-
-    let entries = fs::read_dir(target_dir).expect("read php profile dir");
-    let mut count = 0;
-    for entry in entries {
-        let entry = entry.expect("valid entry");
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
-            let content = fs::read_to_string(&path).expect("read file");
-            let doc: ScenarioDocument = serde_json::from_str(&content)
-                .unwrap_or_else(|e| panic!("Failed to parse {}: {}", path.display(), e));
-            assert_eq!(doc.schema_version, "1.0");
-            assert!(!doc.targets.is_empty());
-            count += 1;
-        }
-    }
-    assert!(count >= 5, "Expected at least 5 PHP profile scenarios");
-}
-
-#[test]
 fn test_conformance_profiles_deserialize() {
     for profile_rel in ["conformance/profiles/php", "conformance/profiles/typescript"] {
         let up_dir = Path::new("../..").join(profile_rel);

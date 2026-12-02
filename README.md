@@ -4,8 +4,8 @@
 
 ---
 ## When to Use
-- **Established project without unit tests**: either for a subfolder or the whole project, clinch can generate a deterministic baseline. Benchmarks in various test-repos range from less than 10% branch coverage to more than
-- **Add determinism to AI-generated code**: Generate contracts without relying on AI-Agents to be prompted or configured correctly. 
+- **Established project without unit tests**: Whether for a subfolder or a whole repository, `clinch` generates a deterministic baseline. Benchmarks across open-source and application repos range from ~28% to >88% branch coverage (and up to 98% line coverage).
+- **Add determinism to AI-generated code**: Generate contracts without relying on AI agents to be prompted or configured correctly.
 
 ## Key Features
 
@@ -18,13 +18,13 @@
 - **Coverage-Guided Minimization, Scopes & Interactive Review**: Minimizes staged contracts via in-process greedy set-cover (PCOV + optional targeted Xdebug `--branch-exact` for PHP intra-line branches; V8 Inspector for JS/TS) with duplicate-exception collapsing, per-folder `[[scopes]]` budgets (`smoke` / `standard` / `exhaustive`), git-diff scoping (`--changed-since`), compact `clinch review` tables, and `clinch approve --interactive`.
 - **Bootstrap Seeding & Missing-Module Auto-Stubbing**: Automatically harvests env vars/constants and stubs unavailable runtime dependencies (`ModuleStubber` for JS/TS, fallback autoloader for PHP) when targets run inside isolated repositories.
 - **Non-Destructive Scenario Merger**: Preserves curated developer scenarios (`locked: true`), flags contract drift (`stale: true`), and safely merges generated test cases.
-- **Isolated OS Sandbox & Staged Recording**: Executes real targets in a sandboxed subshell (blocking network, enforcing timeouts, isolating temp storage) to stage recorded outco/RPCmes in `*.clinch.staging.json` prior to approval.
+- **Isolated OS Sandbox & Staged Recording**: Executes real targets in a sandboxed subshell (blocking network, enforcing timeouts, isolating temp storage) to stage recorded outcomes in `*.clinch.staging.json` prior to approval.
 - **Runner Bridges & Native Test Suite Generation**: Scaffolds thin runner bridges (`clinch sync-tests`) **or** standalone native test files (`clinch export-tests`, `--native`, `--emit-tests`) for **PHPUnit** (10+ & legacy), **Vitest**, **Jest** (TS/JS), and **`node --test`**.
 
 ## Future Plans
-- **Support for more languages**: Curently i have plans for e.g. Python, Java, Go and C#, though other languages are possible as well, as long as they can be integrated using RCP 
-- **Automatic Releases**: Currently this is can only be built from source
-- **Configurable Builds**: Including full static analyzers (mago, oxc) to build the AST clinch requires, increases the size of the build result unnecessary, especially if more languages are added. Specifying the target ecosystem before building allows for big optimization, since the static analyzer aswell as all the code that uses it can be reduced.
+- **Support for more languages**: Currently I have plans for e.g. Python, Java, Go, and C#, though other languages are possible as well as long as they can be integrated using RPC.
+- **Package Registry Distribution**: Publish `@clinch/jest` to npm, `clinch/phpunit` to Packagist, and `clinch-cli` to crates.io alongside pre-built GitHub Release binaries.
+- **Configurable Builds**: Including full static analyzers (`mago`, `oxc`) to build the ASTs Clinch requires increases the binary size unnecessarily, especially as more languages are added. Gating target ecosystems behind Cargo feature flags before building allows big size and compile-time reductions by omitting unused analyzers.
 
 ## Architecture Overview
 
@@ -60,7 +60,7 @@
 Download a pre-built binary for Linux, macOS, or Windows from [GitHub Releases](https://github.com/theokrammer/clinch/releases), or install from source with Cargo:
 
 ```bash
-cargo install --git https://github.com/theokrammer/clinch clinch-cli
+cargo install --locked --git https://github.com/theokrammer/clinch clinch-cli
 ```
 
 To build locally from a cloned checkout:
@@ -80,7 +80,7 @@ Detects project ecosystems (PHP and/or TypeScript/JavaScript), autodetects sourc
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--vendor` | `true` | Uses self-contained offline hydrators scaffolded under `tests/_clinch/{php,js}` (default; no Composer or npm registry dependency required). |
+| `--vendor` | *(default mode)* | Uses self-contained offline hydrators scaffolded under `tests/_clinch/{php,js}` (no Composer or npm registry dependency required). Re-running bare `clinch init` preserves an existing `package_manager` setting unless `--vendor` is passed. |
 | `--package-manager` | `false` | Sets `hydrator_install = "package_manager"` so bridges import `@clinch/jest` or `clinch/phpunit` instead of vendored files. |
 
 ```bash
@@ -337,3 +337,5 @@ php adapters/extractors/phpstan-extractor/tests/worker_test.php
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.
