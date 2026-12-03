@@ -11,6 +11,9 @@ use crate::language::LanguageProfile;
 use crate::project_index::{invalid_sample_from_regex, ClassIndexEntry, ClassPropMethodEntry, ProjectIndex};
 
 const DEFAULT_MAX_SCENARIOS: usize = 28;
+pub const DEFAULT_MAX_DEPTH: usize = 4;
+pub const MIN_MAX_DEPTH: usize = 1;
+pub const MAX_MAX_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SolverProfile {
@@ -31,7 +34,7 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            max_depth: 8,
+            max_depth: DEFAULT_MAX_DEPTH,
             max_loop_unroll: 2,
             max_scenarios_per_target: DEFAULT_MAX_SCENARIOS,
             profile: SolverProfile::Standard,
@@ -71,7 +74,7 @@ impl SymbolicSolver {
         }
 
         let profile = LanguageProfile::infer(source_file, &target.id);
-        let max_depth = self.config.max_depth.min(4);
+        let max_depth = self.config.max_depth.clamp(MIN_MAX_DEPTH, MAX_MAX_DEPTH);
         let max_scenarios = self.config.max_scenarios_per_target.max(1);
         let mut scenarios = Vec::new();
         let mut seen_fps: HashSet<String> = HashSet::new();
@@ -2419,7 +2422,7 @@ impl SymbolicSolver {
     pub fn solve_document_with_index(&self, doc: &mut ScenarioDocument, index: &ProjectIndex) {
         let source_file = doc.source.file.clone();
         let profile = LanguageProfile::infer(&source_file, "");
-        let max_depth = self.config.max_depth.min(4);
+        let max_depth = self.config.max_depth.clamp(MIN_MAX_DEPTH, MAX_MAX_DEPTH);
         let max_scenarios = self.config.max_scenarios_per_target.max(1);
 
         // Resolve inter-procedural forwarded and scoped lookup-table constraints before solving targets
@@ -2717,7 +2720,7 @@ impl SymbolicSolver {
         source_file: &str,
         profile: &LanguageProfile,
     ) -> (Map<String, Value>, String) {
-        let max_depth = self.config.max_depth.min(4);
+        let max_depth = self.config.max_depth.clamp(MIN_MAX_DEPTH, MAX_MAX_DEPTH);
         let mut map = Map::new();
         for p in params {
             let val = synthesize_value_for_param(p, index, source_file, alt, profile, 0, max_depth);
@@ -3471,6 +3474,20 @@ fn synthesize_value_for_param(
     depth: usize,
     max_depth: usize,
 ) -> Value {
+    let mut visited = HashSet::new();
+    synthesize_value_for_param_inner(param, index, source_file, alt, profile, depth, max_depth, &mut visited)
+}
+
+fn synthesize_value_for_param_inner(
+    param: &ParameterDefinition,
+    index: &ProjectIndex,
+    source_file: &str,
+    alt: bool,
+    profile: &LanguageProfile,
+    depth: usize,
+    max_depth: usize,
+    visited: &mut HashSet<String>,
+) -> Value {
     if !alt {
         if let Some(ref def) = param.default_value {
             return def.clone();
@@ -3493,13 +3510,13 @@ fn synthesize_value_for_param(
                     pl != "null" && pl != "undefined"
                 })
                 .take(2)
-                .map(|part| synthesize_value_for_type(part.trim(), &param.name, index, source_file, true, profile, depth + 1, max_depth))
+                .map(|part| synthesize_value_for_type_inner(part.trim(), &param.name, index, source_file, true, profile, depth + 1, max_depth, visited))
                 .collect();
             if !items.is_empty() {
                 return Value::Array(items);
             }
         }
-        let elem = synthesize_value_for_type(t, &param.name, index, source_file, true, profile, depth + 1, max_depth);
+        let elem = synthesize_value_for_type_inner(t, &param.name, index, source_file, true, profile, depth + 1, max_depth, visited);
         return json!([elem]);
     }
 
@@ -3507,7 +3524,7 @@ fn synthesize_value_for_param(
     if !is_collection_type(t) {
         if let Some(ret_ty) = resolved_constraints.iter().find_map(|c| c.strip_prefix("cb_return:")) {
             let unwrapped = unwrap_promise_type(ret_ty.trim());
-            let ret_val = synthesize_value_for_type(
+            let ret_val = synthesize_value_for_type_inner(
                 unwrapped,
                 &param.name,
                 index,
@@ -3516,6 +3533,7 @@ fn synthesize_value_for_param(
                 profile,
                 depth + 1,
                 max_depth,
+                visited,
             );
             return json!({ "$type": "Callback", "returns": ret_val });
         }
@@ -3591,7 +3609,7 @@ fn synthesize_value_for_param(
                 match kind {
                     "number" | "int" | "float" => return if alt { json!(0) } else { json!(1) },
                     "string" => {
-                        return synthesize_value_for_type("string", &param.name, index, source_file, alt, profile, depth, max_depth);
+                        return synthesize_value_for_type_inner("string", &param.name, index, source_file, alt, profile, depth, max_depth, visited);
                     }
                     "boolean" | "bool" => return json!(!alt),
                     "array" => return if alt { json!([]) } else { json!(["test"]) },
@@ -3601,12 +3619,12 @@ fn synthesize_value_for_param(
                 if !profile.supports_date_immutable && cls.eq_ignore_ascii_case("Date") {
                     return json!({ "$type": "Date", "value": "2025-01-15T12:00:00Z" });
                 }
-                return synthesize_value_for_type(cls, &param.name, index, source_file, alt, profile, depth, max_depth);
+                return synthesize_value_for_type_inner(cls, &param.name, index, source_file, alt, profile, depth, max_depth, visited);
             }
         }
     }
 
-    synthesize_value_for_type(t, &param.name, index, source_file, alt, profile, depth, max_depth)
+    synthesize_value_for_type_inner(t, &param.name, index, source_file, alt, profile, depth, max_depth, visited)
 }
 
 fn synthesize_value_for_type(
@@ -3618,6 +3636,21 @@ fn synthesize_value_for_type(
     profile: &LanguageProfile,
     depth: usize,
     max_depth: usize,
+) -> Value {
+    let mut visited = HashSet::new();
+    synthesize_value_for_type_inner(raw_type, param_name, index, source_file, alt, profile, depth, max_depth, &mut visited)
+}
+
+fn synthesize_value_for_type_inner(
+    raw_type: &str,
+    param_name: &str,
+    index: &ProjectIndex,
+    source_file: &str,
+    alt: bool,
+    profile: &LanguageProfile,
+    depth: usize,
+    max_depth: usize,
+    visited: &mut HashSet<String>,
 ) -> Value {
     let t = raw_type.trim();
     let tl = t.to_lowercase();
@@ -3699,7 +3732,7 @@ fn synthesize_value_for_type(
         if !alt && (inner.contains('\\') || index.resolve_class(inner).is_some()) {
             return json!(null);
         }
-        return synthesize_value_for_type(inner, param_name, index, source_file, alt, profile, depth, max_depth);
+        return synthesize_value_for_type_inner(inner, param_name, index, source_file, alt, profile, depth, max_depth, visited);
     }
 
     // Union of array element types (e.g. `Group[]|Route[]`, `array[]|callable[]|string[]`)
@@ -3711,7 +3744,7 @@ fn synthesize_value_for_type(
         for part in t.split('|').take(2) {
             let p = part.trim().trim_end_matches("[]").trim();
             if !p.is_empty() && p != "null" {
-                items.push(synthesize_value_for_type(p, param_name, index, source_file, true, profile, depth + 1, max_depth));
+                items.push(synthesize_value_for_type_inner(p, param_name, index, source_file, true, profile, depth + 1, max_depth, visited));
             }
         }
         return Value::Array(items);
@@ -3758,7 +3791,7 @@ fn synthesize_value_for_type(
         } else {
             "string"
         };
-        let elem = synthesize_value_for_type(elem_type, param_name, index, source_file, true, profile, depth + 1, max_depth);
+        let elem = synthesize_value_for_type_inner(elem_type, param_name, index, source_file, true, profile, depth + 1, max_depth, visited);
         return json!([elem]);
     }
 
@@ -3794,7 +3827,7 @@ fn synthesize_value_for_type(
             });
         } else if let Some(ret_ty) = extract_arrow_return_type(t) {
             let unwrapped = unwrap_promise_type(ret_ty);
-            let ret_val = synthesize_value_for_type(
+            let ret_val = synthesize_value_for_type_inner(
                 unwrapped,
                 param_name,
                 index,
@@ -3803,6 +3836,7 @@ fn synthesize_value_for_type(
                 profile,
                 depth + 1,
                 max_depth,
+                visited,
             );
             return json!({ "$type": "Callback", "returns": ret_val });
         } else if nl == "predicate" {
@@ -3840,20 +3874,24 @@ fn synthesize_value_for_type(
                 .find(|c| is_known_or_primitive(c))
                 .or_else(|| candidates.first().copied())
         } {
-            return synthesize_value_for_type(chosen, param_name, index, source_file, alt, profile, depth, max_depth);
+            return synthesize_value_for_type_inner(chosen, param_name, index, source_file, alt, profile, depth, max_depth, visited);
         }
     }
 
     // Known concrete class in ProjectIndex
     if let Some(cls) = index.resolve_class(t) {
+        if visited.contains(&cls.name) {
+            return json!(null);
+        }
         if cls.private_constructor && cls.static_factories.is_empty() {
             return json!({ "$type": "AutoMock", "class": cls.name });
         }
+        visited.insert(cls.name.clone());
         let mut dto = if let Some(factory) = choose_best_static_factory(&cls.static_factories, &cls.short_name) {
             let fargs: Vec<Value> = factory
                 .parameters
                 .iter()
-                .map(|p| synthesize_value_for_param(p, index, source_file, false, profile, depth + 1, max_depth))
+                .map(|p| synthesize_value_for_param_inner(p, index, source_file, false, profile, depth + 1, max_depth, visited))
                 .collect();
             json!({
                 "$type": cls.name,
@@ -3864,19 +3902,20 @@ fn synthesize_value_for_type(
             let cargs: Vec<Value> = cls
                 .constructor_params
                 .iter()
-                .map(|p| synthesize_value_for_param(p, index, source_file, false, profile, depth + 1, max_depth))
+                .map(|p| synthesize_value_for_param_inner(p, index, source_file, false, profile, depth + 1, max_depth, visited))
                 .collect();
             json!({
                 "$type": cls.name,
                 "$ctor": cargs
             })
         };
+        visited.remove(&cls.name);
         if alt && depth + 1 < max_depth && !cls.mutators.is_empty() {
             let mut setup_calls = Vec::new();
             for (m_name, m_params) in cls.mutators.iter().take(3) {
                 let args: Vec<Value> = m_params
                     .iter()
-                    .map(|p| synthesize_value_for_param(p, index, source_file, false, profile, depth + 1, max_depth))
+                    .map(|p| synthesize_value_for_param_inner(p, index, source_file, false, profile, depth + 1, max_depth, visited))
                     .collect();
                 setup_calls.push(json!({ "method": m_name, "args": args }));
             }
@@ -3893,7 +3932,9 @@ fn synthesize_value_for_type(
     // Known interface in ProjectIndex
     if alt {
         if let Some(impl_cls) = index.resolve_implementer(t) {
-            return synthesize_value_for_type(&impl_cls.name, param_name, index, source_file, false, profile, depth + 1, max_depth);
+            if !visited.contains(&impl_cls.name) {
+                return synthesize_value_for_type_inner(&impl_cls.name, param_name, index, source_file, false, profile, depth + 1, max_depth, visited);
+            }
         }
     }
     if index.interface_methods.contains_key(t.trim_start_matches('\\')) || t.ends_with("Interface") {
@@ -6434,6 +6475,162 @@ mod tests {
         });
         let capped_scs = capped_solver.solve_target_with_index(&target, "src/Billing.php", &ProjectIndex::default());
         assert_eq!(capped_scs.len(), 2);
+    }
+
+    fn register_class(
+        idx: &mut ProjectIndex,
+        name: &str,
+        ctor_params: Vec<(&str, &str)>,
+        mutators: Vec<(&str, Vec<(&str, &str)>)>,
+    ) {
+        idx.classes.insert(
+            name.to_string(),
+            ClassIndexEntry {
+                name: name.to_string(),
+                short_name: name.to_string(),
+                source_file: "src/domain.ts".to_string(),
+                constructor_params: ctor_params
+                    .into_iter()
+                    .map(|(p_name, p_type)| ParameterDefinition {
+                        name: p_name.to_string(),
+                        param_type: p_type.to_string(),
+                        constraints: vec![],
+                        default_value: None,
+                    })
+                    .collect(),
+                mutators: mutators
+                    .into_iter()
+                    .map(|(m_name, params)| {
+                        (
+                            m_name.to_string(),
+                            params
+                                .into_iter()
+                                .map(|(p_name, p_type)| ParameterDefinition {
+                                    name: p_name.to_string(),
+                                    param_type: p_type.to_string(),
+                                    constraints: vec![],
+                                    default_value: None,
+                                })
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        idx.short_name_map.insert(name.to_string(), name.to_string());
+    }
+
+    #[test]
+    fn test_solver_cycle_detection_and_sibling_reuse() {
+        let mut idx = ProjectIndex::new();
+        register_class(&mut idx, "Node", vec![("left", "Node"), ("right", "Node")], vec![]);
+        register_class(&mut idx, "Parent", vec![("child", "Child")], vec![]);
+        register_class(&mut idx, "Child", vec![("parent", "Parent")], vec![]);
+        register_class(&mut idx, "Money", vec![("amount", "int")], vec![]);
+        register_class(&mut idx, "Pair", vec![("a", "Money"), ("b", "Money")], vec![]);
+        register_class(
+            &mut idx,
+            "Group",
+            vec![("prefix", "string")],
+            vec![("addGroup", vec![("group", "Group")])],
+        );
+
+        let profile = LanguageProfile::infer("src/domain.ts", "fn");
+
+        let node_val = synthesize_value_for_type("Node", "node", &idx, "src/domain.ts", false, &profile, 0, 12);
+        assert_eq!(node_val["$type"], "Node");
+        assert_eq!(node_val["$ctor"], json!([null, null]));
+
+        let parent_val = synthesize_value_for_type("Parent", "p", &idx, "src/domain.ts", false, &profile, 0, 12);
+        assert_eq!(parent_val["$type"], "Parent");
+        assert_eq!(parent_val["$ctor"][0]["$type"], "Child");
+        assert_eq!(parent_val["$ctor"][0]["$ctor"], json!([null]));
+
+        let pair_val = synthesize_value_for_type("Pair", "pair", &idx, "src/domain.ts", false, &profile, 0, 4);
+        assert_eq!(pair_val["$type"], "Pair");
+        assert_eq!(pair_val["$ctor"][0]["$type"], "Money");
+        assert_eq!(pair_val["$ctor"][0]["$ctor"], json!([1]));
+        assert_eq!(pair_val["$ctor"][1]["$type"], "Money");
+        assert_eq!(pair_val["$ctor"][1]["$ctor"], json!([1]));
+
+        let group_val = synthesize_value_for_type("Group", "group", &idx, "src/domain.ts", true, &profile, 0, 4);
+        assert_eq!(group_val["$type"], "Group");
+        let setup_calls = group_val["$setup_calls"].as_array().expect("expected $setup_calls");
+        assert_eq!(setup_calls[0]["method"], "addGroup");
+        assert_eq!(setup_calls[0]["args"][0]["$type"], "Group");
+        assert_eq!(setup_calls[0]["args"][0]["$ctor"], json!(["/test"]));
+    }
+
+    #[test]
+    fn test_solver_max_depth_bounds_and_deep_oo_chain() {
+        let mut idx = ProjectIndex::new();
+        for i in 1..18 {
+            let cls = format!("L{}", i);
+            let next = format!("L{}", i + 1);
+            register_class(&mut idx, &cls, vec![("next", &next)], vec![]);
+        }
+        register_class(&mut idx, "L18", vec![("val", "int")], vec![]);
+
+        let target = make_target(
+            "ChainService.run",
+            vec![ParameterDefinition {
+                name: "head".to_string(),
+                param_type: "L1".to_string(),
+                constraints: vec![],
+                default_value: None,
+            }],
+        );
+
+        let depth_of = |v: &Value| -> usize {
+            let mut cur = v;
+            let mut count = 0;
+            while cur.is_object() && cur.get("$type").is_some() {
+                count += 1;
+                if let Some(next) = cur.get("$ctor").and_then(|c| c.get(0)) {
+                    cur = next;
+                } else {
+                    break;
+                }
+            }
+            count
+        };
+
+        // Default config uses max_depth = 4 (L1 -> L2 -> L3 -> L4 -> null)
+        let default_solver = SymbolicSolver::new(SolverConfig::default());
+        assert_eq!(default_solver.config.max_depth, 4);
+        let default_scs = default_solver.solve_target_with_index(&target, "src/domain.ts", &idx);
+        let default_nom = default_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(depth_of(&default_nom.inputs["head"]), 4);
+
+        // Raised max_depth = 8 reaches beyond the old clamp of 4
+        let deep_solver = SymbolicSolver::new(SolverConfig {
+            max_depth: 8,
+            ..Default::default()
+        });
+        let deep_scs = deep_solver.solve_target_with_index(&target, "src/domain.ts", &idx);
+        let deep_nom = deep_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(depth_of(&deep_nom.inputs["head"]), 8);
+
+        // max_depth = 0 is floored to 1 so top-level objects still synthesize
+        let zero_solver = SymbolicSolver::new(SolverConfig {
+            max_depth: 0,
+            ..Default::default()
+        });
+        let zero_scs = zero_solver.solve_target_with_index(&target, "src/domain.ts", &idx);
+        let zero_nom = zero_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(depth_of(&zero_nom.inputs["head"]), 1);
+        assert_eq!(zero_nom.inputs["head"]["$type"], "L1");
+        assert_eq!(zero_nom.inputs["head"]["$ctor"], json!([null]));
+
+        // Excessive max_depth = 100 is clamped to MAX_MAX_DEPTH (16)
+        let capped_solver = SymbolicSolver::new(SolverConfig {
+            max_depth: 100,
+            ..Default::default()
+        });
+        let capped_scs = capped_solver.solve_target_with_index(&target, "src/domain.ts", &idx);
+        let capped_nom = capped_scs.iter().find(|s| s.name.ends_with("_boundary_nominal")).unwrap();
+        assert_eq!(depth_of(&capped_nom.inputs["head"]), 16);
     }
 }
 

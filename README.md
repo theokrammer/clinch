@@ -243,7 +243,7 @@ deduplicate_fixtures = true
 canonical_sort = true
 
 [solver]
-max_depth = 8
+max_depth = 4
 max_loop_unroll = 2
 # profile = "standard"             # smoke | standard | exhaustive | disabled
 # max_scenarios_per_target = 28
@@ -291,6 +291,39 @@ bridge_file = "tests/clinch.bridge.test.ts"
 # paths = ["src/DTO/**"]
 # profile = "smoke"
 ```
+
+### `[solver]` Parameters
+
+`max_depth` and `max_loop_unroll` apply globally across targets (they are not overridden per `[[scopes]]`).
+
+| Parameter | Default | Effective Range | Summary |
+| --- | --- | --- | --- |
+| `max_depth` | `4` | `1`–`16` *(clamped)* | Caps recursive synthesis depth for nested objects, collections, and callbacks (with cycle detection). |
+| `max_loop_unroll` | `2` | `0`–`3` *(clamped)* | Controls empty and multi-element collection scenarios for loop coverage. |
+
+#### `max_depth`
+
+Limits how many levels deep the symbolic solver recurses when constructing nested composite inputs.
+
+- **What counts as a nesting level**:
+  - Constructor or static-factory arguments of a concrete class (`$ctor` / `$factory`)
+  - Mutator setup call arguments (`$setup_calls`) on alternative DTOs (only emitted when `depth + 1 < max_depth`)
+  - Concrete implementers resolved for an interface
+  - Element types inside typed arrays/collections (`T[]`, `Array<T>`, `list<T>`, `ReadonlyArray<T>`, union arrays) and variadic parameters
+  - Return values synthesized for typed callbacks/closures
+- **Cycle detection & depth fallback**: Active-path cycle detection stops self-referential and mutually recursive classes immediately (returning `null`, or `AutoMock` for cyclic interface implementers) without blocking sibling reuse of the same class. Once `max_depth` is reached on non-cyclic graphs, further composite synthesis falls back to `null`, while primitives (`int`/`number`, `float`, `string`, `bool`, `null`/`void`/`mixed`), literal unions, enums, and discriminated unions are always resolved regardless of depth.
+- **Clamping & tuning**: Values are clamped to `1`–`16` (`0` still allows top-level object synthesis, and `16` acts as a safety ceiling). Keep `4` for most object-oriented codebases; raise it (e.g. `6`–`8`) for deeply layered domain models or wrapper chains, or lower it (`1`–`3`) for flatter fixtures.
+
+#### `max_loop_unroll`
+
+Controls whether and how many elements the solver generates for loop-coverage scenarios (`*_loop_empty` and `*_loop_multi`, tagged `["loop_unroll", "branch_coverage"]`).
+
+- **When it applies**: Triggers on the first parameter of a target that either has a collection type (`T[]`, `Array<T>`, `list<T>`, `ReadonlyArray<T>`, `array`, `iterable`, `Set<T>`, `Map<K, V>`) or was tagged with a `loop_iter` constraint by the extractor (e.g. iterated via `foreach`, `for...of`, `< param.length`, or `.forEach`/`.map`/`.filter`/`.reduce`, excluding strings). Skipped under `profile = "smoke"`.
+- **Values & behavior**:
+  - `0` or `1`: Disables loop-unroll scenario generation.
+  - `2` *(default)*: Emits an empty collection scenario (`0` elements) and a 2-element collection scenario (`[]` + 2 distinct elements where possible) to cover zero-iteration and multi-iteration paths.
+  - `3` *(or higher, clamped to `3`)*: Emits an empty collection scenario and a 3-element collection scenario (note: `Map<K, V>` currently caps at 2 entries).
+- **Tuning**: Keep `2` for most codebases; set `3` if loops have distinct behavior on a third iteration (e.g., first/middle/last logic), or `0`/`1` to reduce generated scenario count on collection-heavy APIs.
 
 ---
 

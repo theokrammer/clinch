@@ -5,7 +5,7 @@ deduplicate_fixtures = true
 canonical_sort = true
 
 [solver]
-max_depth = 8
+max_depth = 4
 max_loop_unroll = 2
 
 [languages.php]

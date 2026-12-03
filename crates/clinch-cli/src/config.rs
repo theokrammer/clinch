@@ -97,7 +97,7 @@ pub struct SolverSection {
 impl Default for SolverSection {
     fn default() -> Self {
         Self {
-            max_depth: 8,
+            max_depth: clinch_core::solver::DEFAULT_MAX_DEPTH,
             max_loop_unroll: 2,
             max_scenarios_per_target: None,
             profile: None,
