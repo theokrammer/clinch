@@ -229,7 +229,7 @@ fn detect_php_test_dir(dir: &Path) -> String {
 
 /// Detects the installed PHPUnit major version from `vendor/composer/installed.json`,
 /// falling back to `composer.json` constraints when vendor is not yet installed.
-fn detect_phpunit_major(dir: &Path) -> Option<u32> {
+pub(crate) fn detect_phpunit_major(dir: &Path) -> Option<u32> {
     if let Some(v) = parse_json_file(&dir.join("vendor/composer/installed.json")) {
         if let Some(pkgs) = v.get("packages").and_then(|p| p.as_array()).or_else(|| v.as_array()) {
             for p in pkgs {

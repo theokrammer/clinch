@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clinch_cli::{
-    handle_approve, handle_export_tests, handle_generate, handle_sync_tests, handle_verify,
-    ClinchConfig,
+    handle_approve, handle_export_tests, handle_generate, handle_sync_tests, handle_test,
+    handle_verify, ClinchConfig, TestOptions,
 };
 use clinch_core::ScenarioDocument;
 
@@ -317,4 +317,48 @@ fn e2e_fixture_ts_advanced_generation_and_rpc() {
     assert!(jest_src.contains("describe("));
     assert!(jest_src.contains("it("));
     assert!(jest_src.contains("jest.fn()") || jest_src.contains("expect("));
+}
+
+#[test]
+fn e2e_fixture_js_esm_clinch_test_command() {
+    let tmp = copy_fixture_to_temp("js-esm");
+    let dir = tmp.path();
+
+    handle_sync_tests(dir).expect("sync-tests on js-esm");
+    handle_generate(dir, false, false, true, true).expect("generate --record on js-esm");
+    handle_approve(dir, None).expect("approve on js-esm");
+
+    let pkg_before = fs::read_to_string(dir.join("package.json")).unwrap();
+
+    // 1. Bridge mode with coverage enabled (default)
+    handle_test(dir, &TestOptions::default()).expect("handle_test bridge with coverage");
+
+    // 2. Bridge mode with --no-coverage
+    handle_test(
+        dir,
+        &TestOptions {
+            coverage: false,
+            ..TestOptions::default()
+        },
+    )
+    .expect("handle_test bridge without coverage");
+
+    // 3. Exported native suites with coverage enabled
+    handle_export_tests(dir, Some(Path::new("tests/generated")), None, &[])
+        .expect("export-tests on js-esm");
+    handle_test(
+        dir,
+        &TestOptions {
+            native: true,
+            coverage: true,
+            ..TestOptions::default()
+        },
+    )
+    .expect("handle_test native with coverage");
+
+    assert_eq!(
+        fs::read_to_string(dir.join("package.json")).unwrap(),
+        pkg_before,
+        "clinch test must not modify project config files"
+    );
 }

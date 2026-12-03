@@ -22,7 +22,7 @@ For step-by-step instructions on adding a new language or adapter, see [LANGUAGE
 | `crates/clinch-sandbox/` | `SandboxRunner` (Landlock/network isolation + timeouts) and `StagingManager` (`*.clinch.staging.json`) |
 | `crates/clinch-php-extractor/src/` | Built-in Mago PHP extractor (`lib.rs`, `mago_parse.rs`, `ast_extract.rs`, `constraints.rs`, `metadata.rs`, `analyzer.rs`): `mago-syntax` + `mago-names` + return-only `mago-analyzer` |
 | `crates/clinch-ts-precheck/src/` | Built-in Oxc JS/TS extractor (`lib.rs`, `oxc_parse.rs`, `ast_extract.rs`, `semantic_constraints.rs`, `metadata.rs`): `oxc_parser` + `oxc_semantic` (with CFG), ESM/CJS/JSDoc, compound MC/DC, RNG/`net.listen` detection, transitive `called_this_methods` |
-| `crates/clinch-cli/src/` | CLI binary (`clinch`): `config.rs`, `language_driver.rs` (`LanguageDriver`, `LanguageRegistry`), 2-pass `lib.rs` (`init --vendor`, `generate`, `record`, `sync-tests --native`, `export-tests`, `verify`, `approve`, source-root autodetection, bootstrap env/const harvesting), `external_extractor.rs` (`rpc:`/`external:`), `coverage_feedback.rs` (`--coverage-guided`) |
+| `crates/clinch-cli/src/` | CLI binary (`clinch`): `config.rs`, `language_driver.rs` (`LanguageDriver`, `LanguageRegistry`), 2-pass `lib.rs` (`init --vendor`, `generate`, `record`, `sync-tests --native`, `export-tests`, `test`, `verify`, `approve`, source-root autodetection, bootstrap env/const harvesting), `test_runner.rs` (zero-config ephemeral PHPUnit/Vitest/Jest/Node coverage runner), `external_extractor.rs` (`rpc:`/`external:`), `coverage_feedback.rs` (`--coverage-guided`) |
 | `adapters/extractors/` | External JSON-RPC 2.0 workers (`ts-extractor/`, `phpstan-extractor/`) |
 | `adapters/hydrators/phpunit-clinch/` | 8-module PHP runtime hydrator (`Loader`, `DtoHydrator`, `MockBinder`, `TargetInvoker`, `OutcomeAsserter`, `RecorderHook`, `SeamController`, `ClinchHydrator`) + missing-class fallback autoloader |
 | `adapters/hydrators/jest-clinch/` | 9-module JS/TS runtime hydrator (`@clinch/jest`: `Loader`, `DtoHydrator`, `MockBinder`, `ModuleStubber`, `TargetInvoker`, `OutcomeAsserter`, `RecorderHook`, `SeamController`, `index`) |
@@ -65,9 +65,17 @@ __WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch sync-tests
 __WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch generate --force-all --record --coverage-guided
 __WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch approve
 __WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch verify
+__WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch test
 ```
 
-Targeted debugging of a single file or scenario index:
+Run only the generated Clinch suite with terminal coverage output without modifying project runner configs (replaces manual `/tmp/bench_configs/` setups, which are ephemeral across reboots):
+```bash
+__WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch test --file tests/scenarios/Route.clinch.json --index 0
+__WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch test --branch-coverage
+__WORKSPACE_CLINCH_DIR_PLACEHOLDER__/target/release/clinch test --native --no-coverage
+```
+
+Direct runner invocation when debugging a single file or scenario index:
 ```bash
 CLINCH_FILE=tests/scenarios/Route.clinch.json CLINCH_INDEX=0 vendor/bin/phpunit tests/ClinchBridgeTest.php
 CLINCH_FILE=tests/scenarios/index.clinch.json CLINCH_INDEX=10 node --test tests/clinch.bridge.test.mjs
@@ -118,6 +126,8 @@ PHP baselines use **Xdebug `--path-coverage`** (`XDEBUG_MODE=coverage php -d pco
    - When adding struct fields to `ScenarioDefinition`, `SignatureDefinition`, or `TargetDefinition`, update `crates/clinch-core/src/bin/gen_conformance.rs` and `crates/clinch-core/tests/conformance_test.rs`.
 3. **Public CLI Wrapper**:
    - Keep `clinch_cli::handle_generate(dir, force, force_all, record, non_interactive)` intact for `crates/clinch-cli/tests/pipeline_test.rs`; delegate to `handle_generate_with_options`.
+4. **Config Fallback Without `clinch.toml`**:
+   - `ClinchConfig::load_from_dir` returns `ClinchConfig::default()` when `clinch.toml` is missing without auto-detecting test frameworks or source roots. Commands meant to work without prior `clinch init` (such as `clinch test`) must run `LanguageDriver::configure_init` in-memory for detected ecosystems.
 
 ---
 
@@ -145,5 +155,10 @@ PHP baselines use **Xdebug `--path-coverage`** (`XDEBUG_MODE=coverage php -d pco
   - `RecorderHook._isOpaqueRuntimeObject` treats Generator objects (`util.types.isGeneratorObject`), random-hex mixin class names (`/^[0-9a-f]{12,}$/i`), and objects with nested function properties as opaque `'object'` (type-only). `jest-clinch/src/index.js` wraps `ctorArgs` hydration inside `try/catch`.
 - **Symbolic Solver**:
   - In `synthesize_value_for_type`, resolve primitives (`string`, `int`, `float`, `bool`) *before* checking `depth > 3`, and check array/collection types (`callable[]`) *before* `Callback`.
+- **Test Runner Ephemeral Configs (`crates/clinch-cli/src/test_runner.rs`)**:
+  - **PHPUnit `-c <tmp.xml>`**: PHPUnit resolves relative `bootstrap`, `<directory>`, and `<file>` paths relative to the XML file's directory (not CWD), so ephemeral XMLs in `std::env::temp_dir()` must canonicalize/absolutize all paths. PHPUnit `< 10` rejects `<source>` and `requireCoverageMetadata`/`beStrictAboutCoverageMetadata` (emit `<coverage processUncoveredFiles="true">` + `beStrictAboutCoversAnnotation="false"`), whereas PHPUnit `>= 10` uses `<source>` + `beStrictAboutCoverageMetadata="false" requireCoverageMetadata="false"`. Extract existing coverage filters only inside `<source>`, `<coverage>`, or `<filter><whitelist>` so `<groups><exclude>` is never treated as a coverage exclusion.
+  - **PHP `vendor/` symlink pitfall**: Symlinking a PHP project's `vendor/` into a temp copy causes Composer's `vendor/composer/autoload_psr4.php` to resolve `__DIR__ . '/../..'` back to the original repo, triggering `Cannot redeclare class` when `ClinchHydrator` loads source files from the copy; use full copies or run in place.
+  - **Vitest**: Ephemeral configs in `std::env::temp_dir()` must set both `root: <abs_dir>` in the config and `--root <abs_dir>` on the CLI so relative aliases resolve against the project root; explicitly force `coverage.enabled = false` on `--no-coverage` to override user configs that hardcode `coverage.enabled: true`.
+  - **Jest**: Exporting `module.exports = async () => { ... }` from an ephemeral `.cjs` wrapper works in both CJS and `"type": "module"` repos and can load `.js`/`.cjs` (`require`) and `.mjs` (`import(pathToFileURL(...))`), whereas `jest.config.ts`-only projects fall back to `--config <user_cfg>` + CLI overrides (`--runTestsByPath`, `--testMatch`, `--coverageReporters=text`). Multi-project `projects: [...]` configs must be unwrapped (preferring `node`), `testRegex` must be deleted whenever `testMatch` is set, and `rootDir`/`roots` must be reset to the project root so narrow `roots` do not hide the bridge or `tests/generated/`.
 - **Sandbox Execution**:
   - `.git` is read-only inside the default command sandbox; `git add` / `git commit` require `BypassSandbox: true`. All `cargo`, `php`, `node`, and `vitest` commands run inside the sandbox.

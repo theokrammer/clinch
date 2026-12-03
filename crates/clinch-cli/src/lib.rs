@@ -4,6 +4,7 @@ pub mod external_extractor;
 pub mod language_driver;
 pub mod minimizer;
 pub mod review;
+pub mod test_runner;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -14,6 +15,7 @@ use clinch_core::{
     SolverConfig, SolverProfile, SymbolicSolver, TestFramework, TestSuiteGenerator,
 };
 pub use config::{ClinchConfig, BudgetProfile, EffectiveScope};
+pub use test_runner::{handle_test, PhpDriverChoice, TestOptions};
 
 #[derive(Parser, Debug)]
 #[command(name = "clinch", version, about = "Deterministic, language-agnostic contract testing engine")]
@@ -133,6 +135,33 @@ pub enum Commands {
         #[arg(long, short = 'i')]
         interactive: bool,
     },
+    /// Run only the Clinch-generated test suite with terminal coverage output
+    Test {
+        /// Disable code coverage collection
+        #[arg(long)]
+        no_coverage: bool,
+        /// Run exported standalone native test suites instead of the bridge test
+        #[arg(long)]
+        native: bool,
+        /// Directory containing exported native test suites (with --native)
+        #[arg(long, default_value = "tests/generated")]
+        native_dir: String,
+        /// Restrict execution to a specific language (e.g. php, typescript)
+        #[arg(long)]
+        lang: Option<String>,
+        /// PHP coverage driver: auto (pcov then xdebug), pcov, or xdebug
+        #[arg(long, default_value = "auto")]
+        php_driver: String,
+        /// Enable PHP branch/path coverage (uses Xdebug --path-coverage)
+        #[arg(long)]
+        branch_coverage: bool,
+        /// Run only scenarios from a specific scenario file (sets CLINCH_FILE)
+        #[arg(long)]
+        file: Option<String>,
+        /// Run only a specific scenario index within --file (sets CLINCH_INDEX)
+        #[arg(long)]
+        index: Option<usize>,
+    },
 }
 
 pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
@@ -235,6 +264,29 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             } else {
                 handle_approve(&current_dir, file.as_deref())?;
             }
+        }
+        Commands::Test {
+            no_coverage,
+            native,
+            native_dir,
+            lang,
+            php_driver,
+            branch_coverage,
+            file,
+            index,
+        } => {
+            let parsed_driver = PhpDriverChoice::from_str_checked(&php_driver)?;
+            let opts = TestOptions {
+                coverage: !no_coverage,
+                native,
+                native_dir: PathBuf::from(native_dir),
+                lang,
+                php_driver: parsed_driver,
+                branch_coverage,
+                file,
+                index,
+            };
+            test_runner::handle_test(&current_dir, &opts)?;
         }
     }
 
@@ -614,7 +666,7 @@ pub fn scaffold_vendored_hydrators(dir: &Path, config: &ClinchConfig) -> anyhow:
 }
 
 /// Picks the right bridge template for the language / runner / installed runner version.
-fn bridge_code_for(
+pub(crate) fn bridge_code_for(
     dir: &Path,
     lang_name: &str,
     lang_cfg: &config::LanguageConfig,
