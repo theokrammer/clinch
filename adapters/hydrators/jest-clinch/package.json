@@ -1,6 +1,6 @@
 {
   "name": "@clinch/jest",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Jest and Vitest runtime hydrator for clinch scenarios",
   "main": "src/index.js",
   "types": "src/index.d.ts",
