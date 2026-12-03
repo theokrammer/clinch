@@ -2098,6 +2098,7 @@ impl SymbolicSolver {
             }
         }
         if !seams.is_empty() {
+            let has_http_seam = !seams.http_responses.is_empty();
             push_unique_scenario(
                 &mut scenarios,
                 &mut seen_fps,
@@ -2116,7 +2117,7 @@ impl SymbolicSolver {
                     concrete_source_file: None,
                     constructor_overrides: BTreeMap::new(),
                     metadata_seeds: Vec::new(),
-                    seams,
+                    seams: seams.clone(),
                     inputs: Value::Object(boundary_inputs.clone()),
                     expected: ExpectedOutcome {
                         outcome: OutcomeKind::Return,
@@ -2129,6 +2130,44 @@ impl SymbolicSolver {
                 },
                 max_scenarios,
             );
+            if has_http_seam && self.config.profile != SolverProfile::Smoke {
+                let mut err_seams = seams;
+                err_seams.http_responses.insert(
+                    "default".to_string(),
+                    json!({ "status": 500, "body": "error" }),
+                );
+                push_unique_scenario(
+                    &mut scenarios,
+                    &mut seen_fps,
+                    ScenarioDefinition {
+                        name: format!("{}_with_seams_http_error", target_prefix),
+                        mode: ScenarioMode::SymbolicContract,
+                        locked: false,
+                        stale: false,
+                        tags: vec!["io_seam".to_string(), "branch_coverage".to_string()],
+                        mocks: Vec::new(),
+                        setup_calls: Vec::new(),
+                        post_calls: Vec::new(),
+                        invoke_returned_args: None,
+                        factory: default_factory.clone(),
+                        concrete_class: None,
+                        concrete_source_file: None,
+                        constructor_overrides: BTreeMap::new(),
+                        metadata_seeds: Vec::new(),
+                        seams: err_seams,
+                        inputs: Value::Object(boundary_inputs.clone()),
+                        expected: ExpectedOutcome {
+                            outcome: OutcomeKind::Return,
+                            expected_type: target.signature.return_type.clone(),
+                            value: target.signature.return_type.as_deref().map(default_return_for_type),
+                            exception_type: None,
+                            message_contains: None,
+                            expected_events: Vec::new(),
+                        },
+                    },
+                    max_scenarios,
+                );
+            }
         }
 
         if !target.emitted_events.is_empty() {
@@ -2391,6 +2430,11 @@ impl SymbolicSolver {
             }
         }
 
+        let has_http_call = target
+            .detected_side_effects
+            .iter()
+            .any(|e| e.mockable && e.effect_type == "http_call");
+
         for sc in &mut scenarios {
             if sc.seams.clock_iso.is_none() {
                 if let Some(ref f) = sc.factory {
@@ -2399,6 +2443,12 @@ impl SymbolicSolver {
                         sc.seams.clock_iso = Some("2024-01-15T12:00:00.000Z".to_string());
                     }
                 }
+            }
+            if has_http_call && sc.seams.http_responses.is_empty() {
+                sc.seams.http_responses.insert(
+                    "default".to_string(),
+                    json!({ "status": 200, "body": {} }),
+                );
             }
             for (k, v) in &base_env_vars {
                 sc.seams.env_vars.entry(k.clone()).or_insert_with(|| v.clone());
@@ -6475,6 +6525,37 @@ mod tests {
         });
         let capped_scs = capped_solver.solve_target_with_index(&target, "src/Billing.php", &ProjectIndex::default());
         assert_eq!(capped_scs.len(), 2);
+    }
+
+    #[test]
+    fn test_http_call_seeds_http_responses_across_scenarios_and_error_variant() {
+        let mut target = make_target(
+            "httpGet",
+            vec![ParameterDefinition {
+                name: "url".to_string(),
+                param_type: "string".to_string(),
+                constraints: vec!["non-empty".to_string()],
+                default_value: None,
+            }],
+        );
+        target.kind = TargetKind::Function;
+        target.signature.return_type = Some("Promise<any>".to_string());
+        target.has_catch_block = true;
+        target.detected_side_effects = vec![DetectedSideEffect {
+            effect_type: "http_call".to_string(),
+            target: "fetch".to_string(),
+            mockable: true,
+        }];
+        let scs = SymbolicSolver::new(SolverConfig::default()).solve_target_with_index(
+            &target,
+            "src/httpGet.ts",
+            &ProjectIndex::default(),
+        );
+        let nominal = scs.iter().find(|s| s.name == "httpGet_boundary_nominal").unwrap();
+        assert!(!nominal.seams.http_responses.is_empty());
+        assert_eq!(nominal.seams.http_responses["default"]["status"], json!(200));
+        let err_sc = scs.iter().find(|s| s.name == "httpGet_with_seams_http_error").unwrap();
+        assert_eq!(err_sc.seams.http_responses["default"]["status"], json!(500));
     }
 
     fn register_class(

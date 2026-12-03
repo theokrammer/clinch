@@ -18,6 +18,7 @@ class SeamController {
 
     const OriginalDate = globalThis.Date;
     const origRandom = Math.random;
+    const hadFetch = Object.prototype.hasOwnProperty.call(globalThis, 'fetch');
     const origFetch = globalThis.fetch;
     const origGetRandomValues = globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function'
       ? globalThis.crypto.getRandomValues
@@ -237,7 +238,11 @@ class SeamController {
         nodeCrypto.randomUUID = origRandomUUID;
       }
       if (fetchPatched) {
-        globalThis.fetch = origFetch;
+        if (hadFetch) {
+          globalThis.fetch = origFetch;
+        } else {
+          delete globalThis.fetch;
+        }
       }
       if (nodeFsPatched) {
         fs.readFileSync = origReadFileSync;

@@ -253,17 +253,21 @@ fn collect_uncovered_lines(dir: &Path, config: &ClinchConfig) -> anyhow::Result<
                     let jest_str = local_jest.to_string_lossy().to_string();
                     let cov_dir_flag = format!("--coverageDirectory={}", cov_dir.display());
                     let match_flag = format!("<rootDir>/{}", lang_cfg.bridge_file.trim_start_matches('/'));
+                    let mut jest_args = vec![
+                        "--coverage".to_string(),
+                        "--coverageReporters=json".to_string(),
+                        cov_dir_flag,
+                    ];
+                    if !crate::jest_config_has_projects(dir) {
+                        jest_args.push("--testMatch".to_string());
+                        jest_args.push(match_flag);
+                    }
+                    jest_args.push("--runTestsByPath".to_string());
+                    jest_args.push(lang_cfg.bridge_file.clone());
+                    let jest_arg_refs: Vec<&str> = jest_args.iter().map(|s| s.as_str()).collect();
                     let _ = sandbox_runner.run_command_with_env(
                         &jest_str,
-                        &[
-                            "--coverage",
-                            "--coverageReporters=json",
-                            &cov_dir_flag,
-                            "--testMatch",
-                            &match_flag,
-                            "--runTestsByPath",
-                            &lang_cfg.bridge_file,
-                        ],
+                        &jest_arg_refs,
                         dir,
                         &[],
                     );

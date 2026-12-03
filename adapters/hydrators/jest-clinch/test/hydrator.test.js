@@ -338,6 +338,20 @@ console.log('  Loader $ref resolution tests passed');
   assert.strictEqual(Math.random, origRandom);
   assert.strictEqual(globalThis.__CLINCH_FS__, undefined);
 
+  // Verify SeamController deletes globalThis.fetch on restore when it was absent initially
+  const savedHadFetch = Object.prototype.hasOwnProperty.call(globalThis, 'fetch');
+  const savedFetch = globalThis.fetch;
+  delete globalThis.fetch;
+  const restoreMissingFetch = SeamController.apply({
+    http_responses: { default: { status: 200, body: {} } },
+  });
+  assert.strictEqual(typeof globalThis.fetch, 'function');
+  restoreMissingFetch();
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(globalThis, 'fetch'), false);
+  if (savedHadFetch) {
+    globalThis.fetch = savedFetch;
+  }
+
   // Test expected_events record & assertion
   const evtOutcome = { result: 'done', error: null, events: [{ name: 'order.placed' }] };
   outcomeAsserter.assert(evtOutcome, { outcome: 'return', value: 'done', expected_events: [{ name: 'order.placed' }] }, {}, null);

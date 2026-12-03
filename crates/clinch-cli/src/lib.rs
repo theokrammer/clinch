@@ -2195,13 +2195,15 @@ pub fn handle_record_execution_with_options(
                 } else {
                     let jest_match = format!("<rootDir>/{}", lang_cfg.bridge_file.trim_start_matches('/'));
                     if local_jest.exists() {
+                        let mut jest_args = Vec::new();
+                        if !jest_config_has_projects(dir) {
+                            jest_args.push("--testMatch".to_string());
+                            jest_args.push(jest_match);
+                        }
+                        jest_args.push(lang_cfg.bridge_file.clone());
                         (
                             local_jest.to_string_lossy().to_string(),
-                            vec![
-                                "--testMatch".to_string(),
-                                jest_match,
-                                lang_cfg.bridge_file.clone(),
-                            ],
+                            jest_args,
                         )
                     } else {
                         let runner_path = prepare_standalone_ts_runner(dir)?;
@@ -2716,6 +2718,34 @@ pub fn handle_export_tests(
     Ok(written_files)
 }
 
+pub(crate) fn jest_config_has_projects(dir: &Path) -> bool {
+    let re = regex::Regex::new(r#"(?m)(?:^|[{,\s])["']?projects["']?\s*:"#).unwrap();
+    for name in [
+        "jest.config.js",
+        "jest.config.ts",
+        "jest.config.mjs",
+        "jest.config.cjs",
+    ] {
+        if let Ok(content) = fs::read_to_string(dir.join(name)) {
+            if re.is_match(&content) {
+                return true;
+            }
+        }
+    }
+    if let Ok(pkg) = fs::read_to_string(dir.join("package.json")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pkg) {
+            if v.get("jest")
+                .and_then(|j| j.get("projects"))
+                .and_then(|p| p.as_array())
+                .is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2751,5 +2781,24 @@ mod tests {
         fs::write(d3.join("gulpfile.mjs"), "export default {};").unwrap();
         let roots_cfg = detect_source_roots(d3);
         assert_eq!(roots_cfg, vec!["src"]);
+    }
+
+    #[test]
+    fn jest_config_has_projects_detects_multi_project_configs() {
+        let tmp_single = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp_single.path().join("jest.config.js"),
+            "module.exports = { testEnvironment: 'node' };",
+        )
+        .unwrap();
+        assert!(!jest_config_has_projects(tmp_single.path()));
+
+        let tmp_multi = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp_multi.path().join("jest.config.js"),
+            "module.exports = { projects: [{ displayName: 'dom-tests' }, { displayName: 'node-tests' }] };",
+        )
+        .unwrap();
+        assert!(jest_config_has_projects(tmp_multi.path()));
     }
 }
