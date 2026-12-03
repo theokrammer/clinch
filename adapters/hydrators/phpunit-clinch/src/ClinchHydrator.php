@@ -27,6 +27,13 @@ final class ClinchHydrator
 
     public function executeScenario(string $scenarioFilePath, array $scenarioSpec, object $testCase, array $options = []): void
     {
+        $isRecordMode = getenv('CLINCH_RECORD') !== false || !empty($options['record']);
+        if (!$isRecordMode && !empty($scenarioSpec['skipped'])) {
+            if (method_exists($testCase, 'markTestSkipped')) {
+                $testCase->markTestSkipped((string)($scenarioSpec['skip_reason'] ?? 'Skipped by Clinch'));
+            }
+            return;
+        }
         $this->dtoHydrator->setMockContext($this->mockBinder, $testCase);
 
         // 1. Resolve references if needed
@@ -121,49 +128,57 @@ final class ClinchHydrator
             }
         }
 
-        // Fallback: load case-mismatched PSR-4 source files (e.g. FeedProxy.php declaring class Feedproxy)
-        if ($targetClass !== '' && !class_exists($targetClass) && !empty($data['source']['file'])) {
-            $relSrc = ltrim((string)$data['source']['file'], '/');
-            $candidates = [
-                getcwd() . '/' . $relSrc,
-                dirname($scenarioFilePath, 2) . '/' . $relSrc,
-                dirname($scenarioFilePath, 3) . '/' . $relSrc,
-                dirname($scenarioFilePath, 4) . '/' . $relSrc,
-            ];
-            foreach ($candidates as $cand) {
-                if (is_file($cand)) {
-                    require_once $cand;
-                    break;
+        try {
+            // Fallback: load case-mismatched PSR-4 source files (e.g. FeedProxy.php declaring class Feedproxy)
+            if ($targetClass !== '' && !class_exists($targetClass) && !empty($data['source']['file'])) {
+                $relSrc = ltrim((string)$data['source']['file'], '/');
+                $candidates = [
+                    getcwd() . '/' . $relSrc,
+                    dirname($scenarioFilePath, 2) . '/' . $relSrc,
+                    dirname($scenarioFilePath, 3) . '/' . $relSrc,
+                    dirname($scenarioFilePath, 4) . '/' . $relSrc,
+                ];
+                foreach ($candidates as $cand) {
+                    if (is_file($cand)) {
+                        require_once $cand;
+                        break;
+                    }
                 }
             }
-        }
 
-        // Prefer live PHP reflection types for constructor params so FQCNs match
-        $refCtorParams = [];
-        $ctorClass = $targetClass;
-        if ($concreteClass !== null && $concreteClass !== '') {
-            $resolvedConcrete = $this->dtoHydrator->resolveTypeName($concreteClass);
-            if ($resolvedConcrete !== '' && class_exists($resolvedConcrete)) {
-                $targetNeedsConcrete = $targetClass === '' || !class_exists($targetClass);
-                if (!$targetNeedsConcrete) {
-                    $targetRef = new \ReflectionClass($targetClass);
-                    $targetNeedsConcrete = $targetRef->isAbstract() || $targetRef->getConstructor() === null;
-                }
-                if ($targetNeedsConcrete) {
-                    $ctorClass = $resolvedConcrete;
-                }
-            }
-        }
-        if ($ctorClass !== '' && class_exists($ctorClass)) {
-            $refCls = new \ReflectionClass($ctorClass);
-            $refCtor = $refCls->getConstructor();
-            if ($refCtor !== null) {
-                foreach ($refCtor->getParameters() as $rp) {
-                    $rt = $rp->getType();
-                    $rtName = $rt instanceof \ReflectionNamedType ? $rt->getName() : null;
-                    $refCtorParams[$rp->getName()] = $rtName;
+            // Prefer live PHP reflection types for constructor params so FQCNs match
+            $refCtorParams = [];
+            $ctorClass = $targetClass;
+            if ($concreteClass !== null && $concreteClass !== '') {
+                $resolvedConcrete = $this->dtoHydrator->resolveTypeName($concreteClass);
+                if ($resolvedConcrete !== '' && class_exists($resolvedConcrete)) {
+                    $targetNeedsConcrete = $targetClass === '' || !class_exists($targetClass);
+                    if (!$targetNeedsConcrete) {
+                        $targetRef = new \ReflectionClass($targetClass);
+                        $targetNeedsConcrete = $targetRef->isAbstract() || $targetRef->getConstructor() === null;
+                    }
+                    if ($targetNeedsConcrete) {
+                        $ctorClass = $resolvedConcrete;
+                    }
                 }
             }
+            if ($ctorClass !== '' && class_exists($ctorClass)) {
+                $refCls = new \ReflectionClass($ctorClass);
+                $refCtor = $refCls->getConstructor();
+                if ($refCtor !== null) {
+                    foreach ($refCtor->getParameters() as $rp) {
+                        $rt = $rp->getType();
+                        $rtName = $rt instanceof \ReflectionNamedType ? $rt->getName() : null;
+                        $refCtorParams[$rp->getName()] = $rtName;
+                    }
+                }
+            }
+        } catch (\Throwable $loadErr) {
+            if ($isRecordMode) {
+                $this->stageUnrecordableEntry($scenarioFilePath, $targetId, (string)($scenarioSpec['name'] ?? 'unnamed'), 'load_error: ' . $loadErr->getMessage(), $options);
+                return;
+            }
+            throw $loadErr;
         }
 
         $actualReturn = null;
@@ -171,7 +186,6 @@ final class ClinchHydrator
         $seams = is_array($scenarioSpec['seams'] ?? null) ? $scenarioSpec['seams'] : [];
         $this->mockBinder->resetCapturedEvents();
         $this->mockBinder->resetMockCallTrace();
-        $isRecordMode = getenv('CLINCH_RECORD') !== false || !empty($options['record']);
         $wantCoverage = $isRecordMode && (
             getenv('CLINCH_COVERAGE') === '1'
             || !empty($options['coverage'])
@@ -493,6 +507,32 @@ final class ClinchHydrator
 
         // 5. Outcome assertion
         $this->outcomeAsserter->assertOutcome($actualReturn, $actualException, $expected, $testCase, $capturedEvents);
+    }
+
+    private function stageUnrecordableEntry(string $scenarioFilePath, string $targetId, string $scenarioName, string $reason, array $options = []): void
+    {
+        $stagingPath = str_replace('.clinch.json', '.clinch.staging.json', $scenarioFilePath);
+        if ($stagingPath === $scenarioFilePath) {
+            $stagingPath = $scenarioFilePath . '.staging.json';
+        }
+        $entry = [
+            'target' => $targetId,
+            'scenario' => $scenarioName,
+            'recorded_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            'mode' => 'unrecordable',
+            'status' => 'unrecordable',
+            'skip_reason' => substr($reason, 0, 240),
+            'expected' => ['outcome' => 'no_crash'],
+        ];
+        if (getenv('CLINCH_BATCH_STAGING') === '1' || !empty($options['batch_staging'])) {
+            self::$pendingStaging[$stagingPath][$targetId . "\0" . $scenarioName] = $entry;
+            if (!self::$shutdownRegistered) {
+                self::$shutdownRegistered = true;
+                register_shutdown_function([self::class, 'flushStaging']);
+            }
+        } else {
+            self::writeStagingEntries($stagingPath, [$targetId . "\0" . $scenarioName => $entry]);
+        }
     }
 
     public static function flushStaging(?string $onlyPath = null): void

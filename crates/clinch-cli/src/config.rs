@@ -63,6 +63,10 @@ pub struct ClinchConfig {
     pub sandbox: SandboxSection,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectConfig {
@@ -70,6 +74,8 @@ pub struct ProjectConfig {
     pub hydrator_install: String,
     pub deduplicate_fixtures: bool,
     pub canonical_sort: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_unrecorded: bool,
 }
 
 impl Default for ProjectConfig {
@@ -79,6 +85,7 @@ impl Default for ProjectConfig {
             hydrator_install: "vendor".to_string(),
             deduplicate_fixtures: true,
             canonical_sort: true,
+            skip_unrecorded: false,
         }
     }
 }
@@ -128,6 +135,12 @@ pub struct LanguageConfig {
     pub coverage_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage_format: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub process_isolation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jest_diagnostics: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stub_modules: Vec<String>,
 }
 
 impl Default for LanguageConfig {
@@ -145,6 +158,9 @@ impl Default for LanguageConfig {
             record_command: None,
             coverage_command: None,
             coverage_format: None,
+            process_isolation: false,
+            jest_diagnostics: None,
+            stub_modules: Vec::new(),
         }
     }
 }
@@ -187,6 +203,9 @@ impl Default for ClinchConfig {
                 record_command: None,
                 coverage_command: None,
                 coverage_format: None,
+                process_isolation: false,
+                jest_diagnostics: None,
+                stub_modules: Vec::new(),
             },
         );
         languages.insert(
@@ -204,16 +223,14 @@ impl Default for ClinchConfig {
                 record_command: None,
                 coverage_command: None,
                 coverage_format: None,
+                process_isolation: false,
+                jest_diagnostics: None,
+                stub_modules: Vec::new(),
             },
         );
 
         Self {
-            project: ProjectConfig {
-                scenario_dir: "tests/scenarios".to_string(),
-                hydrator_install: "vendor".to_string(),
-                deduplicate_fixtures: true,
-                canonical_sort: true,
-            },
+            project: ProjectConfig::default(),
             solver: SolverSection::default(),
             minimization: MinimizationSection::default(),
             scopes: Vec::new(),

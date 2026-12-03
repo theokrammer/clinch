@@ -803,6 +803,17 @@ fn render_phpunit_scenario(
     uses_read_prop: &mut bool,
     uses_make_stub: &mut bool,
 ) -> String {
+    if scenario.skipped {
+        let reason = scenario
+            .skip_reason
+            .as_deref()
+            .unwrap_or("Skipped by Clinch");
+        return format!(
+            "    public function {}(): void\n    {{\n        $this->markTestSkipped({});\n    }}\n",
+            fn_name,
+            php_quote_str(reason)
+        );
+    }
     let mut body = String::new();
     let (cls_opt, member_name) = split_target_id(&target.id);
     let target_ns = cls_opt
@@ -1694,6 +1705,19 @@ fn render_js_scenario(
     dialect: JsDialect,
     imported_symbols: &BTreeSet<String>,
 ) -> String {
+    if scenario.skipped {
+        let name_q = js_quote_str(&scenario.name);
+        return if dialect == JsDialect::NodeTest {
+            let reason = scenario
+                .skip_reason
+                .as_deref()
+                .map(js_quote_str)
+                .unwrap_or_else(|| "true".to_string());
+            format!("  it({}, {{ skip: {} }}, () => {{}});\n", name_q, reason)
+        } else {
+            format!("  it.skip({}, () => {{}});\n", name_q)
+        };
+    }
     let mut setup_lines = Vec::new();
     let mut finally_lines = Vec::new();
 
@@ -2425,12 +2449,15 @@ mod tests {
                 line_range: None,
                 required_env_vars: vec![],
                 required_constants: vec![],
+                process_isolation: false,
                 scenarios: vec![
                     ScenarioDefinition {
                         name: "bill_happy_path".to_string(),
                         mode: ScenarioMode::Recorded,
                         locked: false,
                         stale: false,
+                        skipped: false,
+                        skip_reason: None,
                         tags: vec![],
                         mocks: vec![MockReferenceOrInline::Reference {
                             reference: "#/fixtures/gateway_charge".to_string(),
@@ -2463,6 +2490,8 @@ mod tests {
                         mode: ScenarioMode::Recorded,
                         locked: false,
                         stale: false,
+                        skipped: false,
+                        skip_reason: None,
                         tags: vec![],
                         mocks: vec![],
                         setup_calls: vec![SetupCall {
@@ -2534,11 +2563,14 @@ mod tests {
                 line_range: None,
                 required_env_vars: vec![],
                 required_constants: vec![],
+                process_isolation: false,
                 scenarios: vec![ScenarioDefinition {
                     name: "quote_weekend".to_string(),
                     mode: ScenarioMode::Recorded,
                     locked: false,
                     stale: false,
+                    skipped: false,
+                    skip_reason: None,
                     tags: vec![],
                     mocks: vec![MockReferenceOrInline::Inline(FixtureDefinition {
                         target: "clock.now".to_string(),

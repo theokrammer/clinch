@@ -162,6 +162,7 @@ impl TsPrecheckExtractor {
                     line_range: method.line_range,
                     required_env_vars: method.required_env_vars.clone(),
                     required_constants: Vec::new(),
+                    process_isolation: false,
                     scenarios: Vec::new(),
                 });
             }
@@ -197,6 +198,7 @@ impl TsPrecheckExtractor {
                 line_range: func.line_range,
                 required_env_vars: func.required_env_vars.clone(),
                 required_constants: Vec::new(),
+                process_isolation: false,
                 scenarios: Vec::new(),
             });
         }

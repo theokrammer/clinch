@@ -8,7 +8,7 @@ const { TargetInvoker } = require('./TargetInvoker');
 const { OutcomeAsserter } = require('./OutcomeAsserter');
 const { RecorderHook } = require('./RecorderHook');
 const { SeamController } = require('./SeamController');
-const { ModuleStubber } = require('./ModuleStubber');
+const { ModuleStubber, createSafeModuleStub } = require('./ModuleStubber');
 
 class V8CoverageCollector {
   constructor() {
@@ -525,6 +525,10 @@ function registerModuleConstructors(mod) {
  * @param {object} [options] - Optional settings: { expect, classRegistry, record, loadModule, targetId }
  */
 async function executeClinchScenario(scenarioFilePath, scenarioSpec, options = {}) {
+  const record = options.record !== undefined ? options.record : Boolean(process.env.CLINCH_RECORD);
+  if (!record && scenarioSpec && scenarioSpec.skipped) {
+    return;
+  }
   const batchStaging = options.batchStaging !== undefined
     ? Boolean(options.batchStaging)
     : process.env.CLINCH_BATCH_STAGING === '1';
@@ -733,6 +737,19 @@ async function executeClinchScenario(scenarioFilePath, scenarioSpec, options = {
       }
     }
     if (!classRegistry[className] && lastLoadError) {
+      if (record) {
+        const msg = lastLoadError && lastLoadError.message ? lastLoadError.message : String(lastLoadError);
+        hydrator.recorderHook.recordUnrecordable(
+          resolvedPath,
+          matchedTarget.id,
+          scenarioSpec.name,
+          `load_error: ${msg}`
+        );
+        if (!batchStaging) {
+          hydrator.flushRecordings();
+        }
+        return;
+      }
       throw new Error(
         `Failed to load target "${className}" from ${doc.source.file}: ${lastLoadError.message}`
       );
@@ -740,7 +757,6 @@ async function executeClinchScenario(scenarioFilePath, scenarioSpec, options = {
   }
 
   const expectFn = options.expect || (typeof expect === 'function' ? expect : null);
-  const record = options.record !== undefined ? options.record : Boolean(process.env.CLINCH_RECORD);
   const relSourceFile = (doc.source && doc.source.file) ? String(doc.source.file) : '';
   const absSourceFile = relSourceFile ? path.resolve(process.cwd(), relSourceFile) : '';
 
@@ -783,4 +799,5 @@ module.exports = {
   RecorderHook,
   SeamController,
   ModuleStubber,
+  createSafeModuleStub,
 };

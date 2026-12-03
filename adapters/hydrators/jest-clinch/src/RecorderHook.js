@@ -102,6 +102,30 @@ class RecorderHook {
     this.stagingEntries.get(key).push(entry);
   }
 
+  /**
+   * Stage an unrecordable scenario entry when loading or constructing the target fails before invocation.
+   * @param {string} scenarioFile
+   * @param {string} targetId
+   * @param {string} scenarioName
+   * @param {string} skipReason
+   */
+  recordUnrecordable(scenarioFile, targetId, scenarioName, skipReason) {
+    const key = scenarioFile;
+    if (!this.stagingEntries.has(key)) {
+      this.stagingEntries.set(key, []);
+    }
+    const reason = String(skipReason || 'unrecordable').slice(0, 240);
+    this.stagingEntries.get(key).push({
+      target: targetId,
+      scenario: scenarioName,
+      recorded_at: new Date().toISOString(),
+      mode: 'unrecordable',
+      status: 'unrecordable',
+      skip_reason: reason,
+      expected: { outcome: 'no_crash' },
+    });
+  }
+
   extractThrowSite(err, sourceFile) {
     if (!err || typeof err.stack !== 'string') return null;
     const normSource = sourceFile ? String(sourceFile).replace(/\\/g, '/').replace(/^\.\//, '') : '';

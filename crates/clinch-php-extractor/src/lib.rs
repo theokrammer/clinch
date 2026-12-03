@@ -33,6 +33,7 @@ pub struct PhpClassMetadata {
     pub static_factories: Vec<FactorySignature>,
     pub public_properties: Vec<String>,
     pub methods: Vec<PhpMethodMetadata>,
+    pub ctor_calls_exit: bool,
     pub requires_fallback: bool,
 }
 
@@ -49,6 +50,7 @@ pub struct PhpMethodMetadata {
     pub relational_constraints: Vec<String>,
     pub sequential_mock_targets: Vec<String>,
     pub has_catch_block: bool,
+    pub calls_exit: bool,
     pub emitted_events: Vec<String>,
     pub ctor_constraints: BTreeMap<String, Vec<String>>,
     pub reads_props: Vec<String>,
@@ -636,5 +638,61 @@ class Demo {
         assert!(lines.contains(&14), "??= line 14 expected: {:?}", lines);
         assert!(lines.contains(&15), "single-line if line 15 expected: {:?}", lines);
         assert!(lines.contains(&16), "match line 16 expected: {:?}", lines);
+    }
+
+    #[test]
+    fn test_php_exit_and_die_set_process_isolation() {
+        let code = r#"<?php
+namespace App\Http;
+
+class ExitingController {
+    private function halt(): void {
+        die('stop');
+    }
+    public function show(): void {
+        exit(0);
+    }
+    public function viaHelper(): void {
+        $this->halt();
+    }
+    public function safe(): int {
+        return 42;
+    }
+}
+
+class GuardedInCtor {
+    public function __construct() {
+        $this->deny();
+    }
+    private function deny(): void {
+        exit;
+    }
+    public function index(): string {
+        return 'ok';
+    }
+    public static function ping(): string {
+        return 'pong';
+    }
+}
+
+function exitFn(): void {
+    exit(1);
+}
+"#;
+        let doc = PhpExtractor::extract_source("app/controller/Test.php", code).unwrap();
+        let show = doc.targets.iter().find(|t| t.id == "App\\Http\\ExitingController::show").unwrap();
+        assert!(show.process_isolation, "direct exit must set process_isolation");
+        let via_helper = doc.targets.iter().find(|t| t.id == "App\\Http\\ExitingController::viaHelper").unwrap();
+        assert!(via_helper.process_isolation, "helper die() must propagate process_isolation");
+        let safe = doc.targets.iter().find(|t| t.id == "App\\Http\\ExitingController::safe").unwrap();
+        assert!(!safe.process_isolation, "safe method must not set process_isolation");
+
+        let index = doc.targets.iter().find(|t| t.id == "App\\Http\\GuardedInCtor::index").unwrap();
+        assert!(index.process_isolation, "ctor helper exit must propagate to instance methods");
+        let ping = doc.targets.iter().find(|t| t.id == "App\\Http\\GuardedInCtor::ping").unwrap();
+        assert!(!ping.process_isolation, "static method without ctor need not be isolated");
+
+        let func = doc.targets.iter().find(|t| t.id == "App\\Http\\exitFn").unwrap();
+        assert!(func.process_isolation, "standalone function exit must set process_isolation");
     }
 }

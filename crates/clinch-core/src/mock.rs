@@ -139,11 +139,14 @@ mod tests {
                 line_range: None,
                 required_env_vars: vec![],
                 required_constants: vec![],
+                process_isolation: false,
                 scenarios: vec![ScenarioDefinition {
                     name: "kept".to_string(),
                     mode: ScenarioMode::SymbolicContract,
                     locked: false,
                     stale: false,
+                    skipped: false,
+                    skip_reason: None,
                     tags: vec![],
                     mocks: vec![MockReferenceOrInline::Reference {
                         reference: "#/fixtures/mock_live".to_string(),

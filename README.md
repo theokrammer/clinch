@@ -72,6 +72,43 @@ cargo build --release
 
 ---
 
+## Workflows
+
+```mermaid
+flowchart TD
+    Init["1. Setup: clinch init\n(creates clinch.toml & vendored hydrators)"]
+    Sync["clinch sync-tests\n(scaffolds runner bridge)"]
+    GenRec["2. Generate & Record:\nclinch generate --record\n(or --coverage-guided / --changed-since main)"]
+
+    Init --> Sync --> GenRec
+
+    FastApprove["Fast baseline:\nclinch approve"]
+    Review["Curated review:\nclinch review\n(inspect *.clinch.staging.json)"]
+    EditApprove["clinch approve --interactive\n(drop / restore / lock) or edit *.clinch.json"]
+
+    GenRec -->|"Fast path"| FastApprove
+    GenRec -->|"Manual review path"| Review --> EditApprove
+
+    Verify["3. Verify contracts:\nclinch verify\n(CI gate: no pending staging or stale drift)"]
+    Test["4. Run & measure coverage:\nclinch test\n(--branch-coverage / --no-coverage)"]
+
+    FastApprove --> Verify
+    EditApprove --> Verify
+    Verify --> Test
+
+    Export["Optional standalone suites:\nclinch export-tests\n(or sync-tests --native)"]
+    NativeTest["clinch test --native\n(or run PHPUnit / Vitest / Jest directly)"]
+
+    Verify -.->|"No bridge needed"| Export --> NativeTest
+```
+
+1. **Fast baseline & coverage**: `clinch init` → `clinch sync-tests` → `clinch generate --record` → `clinch approve` → `clinch verify` → `clinch test`
+2. **Review, edit & lock**: `clinch generate --record` → `clinch review` → `clinch approve --interactive` (or manually edit `*.clinch.json` / set `locked: true`) → `clinch verify` → `clinch test`
+3. **Incremental updates**: Replace step 2 with `clinch generate --changed-since main --with-dependents --record` (or `clinch record` for a non-destructive refresh).
+4. **Standalone native suites (optional)**: `clinch export-tests` → `clinch test --native`.
+
+---
+
 ## CLI Usage & Commands
 
 ### `clinch init`
@@ -214,6 +251,30 @@ Merges verified staged recordings (`*.clinch.staging.json`) back into primary `*
 clinch approve
 clinch approve --interactive
 clinch approve --file tests/scenarios/OrderService.clinch.json
+```
+
+---
+
+### `clinch test`
+
+Runs only the Clinch-generated test suite (bridge or exported native suites) via the project's detected or configured test runner with ephemeral coverage configuration and terminal coverage output, leaving project runner configs untouched. Works with or without a `clinch.toml` file.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--no-coverage` | `false` | Disable code coverage collection. |
+| `--native` | `false` | Run exported standalone native test suites instead of the bridge test. |
+| `--native-dir <DIR>` | `tests/generated` | Directory containing exported native test suites (used with `--native`). |
+| `--lang <LANG>` | *(auto-detected)* | Restrict execution to a specific language (`php`, `typescript`). |
+| `--php-driver <DRIVER>` | `auto` | PHP coverage driver: `auto` (`pcov` then `xdebug`), `pcov`, or `xdebug`. |
+| `--branch-coverage` | `false` | Enable PHP branch/path coverage (uses Xdebug `--path-coverage`). |
+| `--file <PATH>` | *(all files)* | Run only scenarios from a specific scenario file (sets `CLINCH_FILE`). |
+| `--index <N>` | *(all indices)* | Run only a specific 0-based scenario index within `--file` (sets `CLINCH_INDEX`). |
+
+```bash
+clinch test
+clinch test --branch-coverage
+clinch test --file tests/scenarios/Route.clinch.json --index 0
+clinch test --native --no-coverage
 ```
 
 ---

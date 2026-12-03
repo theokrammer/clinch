@@ -1,5 +1,6 @@
 pub mod config;
 pub mod coverage_feedback;
+pub mod doctor;
 pub mod external_extractor;
 pub mod language_driver;
 pub mod minimizer;
@@ -79,6 +80,12 @@ pub enum Commands {
         /// Also regenerate transitive dependents of --changed-since files
         #[arg(long)]
         with_dependents: bool,
+        /// Force --process-isolation for PHPUnit recording
+        #[arg(long)]
+        process_isolation: bool,
+        /// Mark unlocked un-recordable scenarios as skipped in staging/approval
+        #[arg(long)]
+        skip_unrecorded: bool,
     },
     /// Shortcut to record outcomes in OS sandbox
     Record {
@@ -96,6 +103,12 @@ pub enum Commands {
         /// Use hybrid PCOV + targeted Xdebug branch check for PHP minimization
         #[arg(long)]
         branch_exact: bool,
+        /// Force --process-isolation for PHPUnit recording
+        #[arg(long)]
+        process_isolation: bool,
+        /// Mark unlocked un-recordable scenarios as skipped in staging/approval
+        #[arg(long)]
+        skip_unrecorded: bool,
     },
     /// Generate native test runner bridge files (and optionally native test suites with --native)
     SyncTests {
@@ -134,6 +147,9 @@ pub enum Commands {
         /// Interactively review, drop, restore, or lock scenarios before approving
         #[arg(long, short = 'i')]
         interactive: bool,
+        /// Mark unrecordable or unrecorded symbolic scenarios as skipped
+        #[arg(long)]
+        skip_unrecorded: bool,
     },
     /// Run only the Clinch-generated test suite with terminal coverage output
     Test {
@@ -155,12 +171,24 @@ pub enum Commands {
         /// Enable PHP branch/path coverage (uses Xdebug --path-coverage)
         #[arg(long)]
         branch_coverage: bool,
+        /// Defer JS/TS coverage include globs to the project's own runner config instead of clinch.toml source_roots
+        #[arg(long)]
+        project_coverage_scope: bool,
+        /// Force PHPUnit --process-isolation
+        #[arg(long)]
+        process_isolation: bool,
         /// Run only scenarios from a specific scenario file (sets CLINCH_FILE)
         #[arg(long)]
         file: Option<String>,
         /// Run only a specific scenario index within --file (sets CLINCH_INDEX)
         #[arg(long)]
         index: Option<usize>,
+    },
+    /// Check local toolchain, coverage plugins, hydrators, and project readiness
+    Doctor {
+        /// Output machine-readable JSON report
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -189,6 +217,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             branch_exact,
             changed_since,
             with_dependents,
+            process_isolation,
+            skip_unrecorded,
         } => {
             handle_generate_with_options(
                 &current_dir,
@@ -207,6 +237,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     branch_exact,
                     changed_since,
                     with_dependents,
+                    process_isolation,
+                    skip_unrecorded,
                 },
             )?;
         }
@@ -216,6 +248,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             max_iterations,
             no_minimize,
             branch_exact,
+            process_isolation,
+            skip_unrecorded,
         } => {
             handle_generate_with_options(
                 &current_dir,
@@ -234,6 +268,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     branch_exact,
                     changed_since: None,
                     with_dependents: false,
+                    process_isolation,
+                    skip_unrecorded,
                 },
             )?;
         }
@@ -258,11 +294,15 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Review { file } => {
             review::handle_review(&current_dir, file.as_deref())?;
         }
-        Commands::Approve { file, interactive } => {
+        Commands::Approve {
+            file,
+            interactive,
+            skip_unrecorded,
+        } => {
             if interactive {
                 review::handle_approve_interactive(&current_dir, file.as_deref())?;
             } else {
-                handle_approve(&current_dir, file.as_deref())?;
+                handle_approve_with_options(&current_dir, file.as_deref(), skip_unrecorded)?;
             }
         }
         Commands::Test {
@@ -272,6 +312,8 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             lang,
             php_driver,
             branch_coverage,
+            project_coverage_scope,
+            process_isolation,
             file,
             index,
         } => {
@@ -285,8 +327,13 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 branch_coverage,
                 file,
                 index,
+                project_coverage_scope,
+                process_isolation,
             };
             test_runner::handle_test(&current_dir, &opts)?;
+        }
+        Commands::Doctor { json } => {
+            doctor::handle_doctor(&current_dir, json)?;
         }
     }
 
@@ -699,6 +746,8 @@ pub struct GenerateOptions {
     pub branch_exact: bool,
     pub changed_since: Option<String>,
     pub with_dependents: bool,
+    pub process_isolation: bool,
+    pub skip_unrecorded: bool,
 }
 
 pub fn resolve_changed_files(dir: &Path, git_ref: &str) -> anyhow::Result<HashSet<String>> {
@@ -1470,6 +1519,8 @@ pub fn handle_generate_with_options(dir: &Path, opts: GenerateOptions) -> anyhow
             minimize: !opts.no_minimize && any_scope_minimizes,
             branch_exact: opts.branch_exact
                 || config.minimization.php_driver.eq_ignore_ascii_case("hybrid"),
+            process_isolation: opts.process_isolation,
+            skip_unrecorded: opts.skip_unrecorded || config.project.skip_unrecorded,
         };
         let _ = handle_record_execution_with_options(dir, &config, scoped_slice, &rec_opts)?;
     }
@@ -1513,6 +1564,8 @@ pub(crate) const EMBEDDED_JS_HYDRATOR_FILES: &[(&str, &str)] = &[
     ("SeamController.js", include_str!("../../../adapters/hydrators/jest-clinch/src/SeamController.js")),
     ("ModuleStubber.js", include_str!("../../../adapters/hydrators/jest-clinch/src/ModuleStubber.js")),
     ("index.js", include_str!("../../../adapters/hydrators/jest-clinch/src/index.js")),
+    ("index.d.ts", include_str!("../../../adapters/hydrators/jest-clinch/src/index.d.ts")),
+    ("module-stub.cjs", include_str!("../../../adapters/hydrators/jest-clinch/src/module-stub.cjs")),
 ];
 
 pub(crate) fn prepare_standalone_php_runner() -> anyhow::Result<PathBuf> {
@@ -1986,12 +2039,20 @@ pub(crate) fn build_vitest_alias_entries(dir: &Path) -> anyhow::Result<(String, 
     }
 }
 
-fn prepare_vitest_bridge_config(dir: &Path, bridge_file: &str) -> anyhow::Result<PathBuf> {
+fn prepare_vitest_bridge_config(
+    dir: &Path,
+    lang_cfg: &config::LanguageConfig,
+) -> anyhow::Result<PathBuf> {
     let config_path = std::env::temp_dir().join(format!("clinch.vitest.{}.config.mjs", std::process::id()));
-    let escaped_bridge = serde_json::to_string(bridge_file)?;
+    let escaped_bridge = serde_json::to_string(&lang_cfg.bridge_file)?;
 
     // Ensure @clinch/jest resolves even if not installed (prefer vendored copy if present)
-    let (alias_entry, array_alias) = build_vitest_alias_entries(dir)?;
+    let (alias_entry, mut array_alias) = build_vitest_alias_entries(dir)?;
+    let stub_alias_items = test_runner::build_vitest_stub_alias_items(dir, &lang_cfg.stub_modules)?;
+    for item in &stub_alias_items {
+        array_alias.push_str(", ");
+        array_alias.push_str(item);
+    }
 
     let existing_candidates = [
         "vitest.config.ts",
@@ -2008,6 +2069,21 @@ fn prepare_vitest_bridge_config(dir: &Path, bridge_file: &str) -> anyhow::Result
         .map(|name| dir.join(name))
         .find(|p| p.is_file());
 
+    let alias_merge_js = if stub_alias_items.is_empty() {
+        format!(
+            r#"  const mergedAlias = Array.isArray(baseAlias)
+    ? [...baseAlias{array_alias}]
+    : {{ ...baseAlias, {alias_entry} }};"#
+        )
+    } else {
+        format!(
+            r#"  const baseAliasArr = Array.isArray(baseAlias)
+    ? baseAlias
+    : Object.entries(baseAlias).map(([find, replacement]) => ({{ find, replacement }}));
+  const mergedAlias = [...baseAliasArr{array_alias}];"#
+        )
+    };
+
     let content = if let Some(user_cfg_path) = existing_cfg {
         let abs = user_cfg_path.canonicalize().unwrap_or(user_cfg_path);
         let escaped_import = serde_json::to_string(&abs.to_string_lossy().to_string())?;
@@ -2022,9 +2098,7 @@ export default async (env) => {{
   const baseResolve = base.resolve || {{}};
   const baseAlias = baseResolve.alias || {{}};
   const existingInclude = Array.isArray(baseTest.include) ? baseTest.include : [];
-  const mergedAlias = Array.isArray(baseAlias)
-    ? [...baseAlias{array_alias}]
-    : {{ ...baseAlias, {alias_entry} }};
+{alias_merge_js}
   // Vitest ignores root-level `include` when `projects`/`workspace` is set: drop them so the bridge is discovered.
   const {{ projects: _projects, workspace: _workspace, ...restTest }} = baseTest;
   return {{
@@ -2043,13 +2117,17 @@ export default async (env) => {{
 "#,
             escaped_import = escaped_import,
             escaped_bridge = escaped_bridge,
-            alias_entry = alias_entry,
-            array_alias = array_alias
+            alias_merge_js = alias_merge_js
         )
     } else {
+        let no_cfg_alias = if stub_alias_items.is_empty() {
+            format!("{{ {alias_entry} }}")
+        } else {
+            format!("[ {} ]", array_alias.trim_start_matches(", "))
+        };
         format!(
-            "export default {{\n  resolve: {{\n    alias: {{ {alias_entry} }},\n  }},\n  test: {{\n    include: [{escaped_bridge}],\n  }},\n}};\n",
-            alias_entry = alias_entry,
+            "export default {{\n  resolve: {{\n    alias: {no_cfg_alias},\n  }},\n  test: {{\n    include: [{escaped_bridge}],\n  }},\n}};\n",
+            no_cfg_alias = no_cfg_alias,
             escaped_bridge = escaped_bridge
         )
     };
@@ -2062,6 +2140,8 @@ export default async (env) => {{
 pub struct RecordOptions {
     pub minimize: bool,
     pub branch_exact: bool,
+    pub process_isolation: bool,
+    pub skip_unrecorded: bool,
 }
 
 pub fn handle_record_execution(dir: &Path, config: &ClinchConfig) -> anyhow::Result<()> {
@@ -2071,6 +2151,8 @@ pub fn handle_record_execution(dir: &Path, config: &ClinchConfig) -> anyhow::Res
             .minimization
             .php_driver
             .eq_ignore_ascii_case("hybrid"),
+        process_isolation: false,
+        skip_unrecorded: config.project.skip_unrecorded,
     };
     let _ = handle_record_execution_with_options(dir, config, None, &rec_opts)?;
     Ok(())
@@ -2093,6 +2175,168 @@ fn scenario_file_matches_language(
         }
     }
     false
+}
+
+fn collect_record_scenario_files(
+    dir: &Path,
+    config: &ClinchConfig,
+    scoped_files: Option<&[PathBuf]>,
+) -> Vec<PathBuf> {
+    let scenario_dir = dir.join(&config.project.scenario_dir);
+    let mut files = Vec::new();
+    if let Some(scoped) = scoped_files {
+        for f in scoped {
+            if f.is_file() {
+                files.push(f.clone());
+            }
+        }
+    } else if scenario_dir.is_dir() {
+        for entry in walkdir::WalkDir::new(&scenario_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let p = entry.path();
+            if p.is_file() {
+                let name = entry.file_name().to_string_lossy();
+                if name.ends_with(".clinch.json") && !name.contains(".staging.") {
+                    files.push(p.to_path_buf());
+                }
+            }
+        }
+    }
+    files
+}
+
+fn unix_timestamp_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("unix:{}", secs)
+}
+
+fn stage_unrecorded_as_skip(
+    dir: &Path,
+    config: &ClinchConfig,
+    scoped_files: Option<&[PathBuf]>,
+) -> anyhow::Result<usize> {
+    let scenario_files = collect_record_scenario_files(dir, config, scoped_files);
+    let mut skipped_added = 0usize;
+    let now = unix_timestamp_iso();
+    for sc_path in scenario_files {
+        let Ok(raw) = fs::read_to_string(&sc_path) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<ScenarioDocument>(&raw) else {
+            continue;
+        };
+        let st_path = clinch_sandbox::StagingManager::staging_path_for(&sc_path);
+        let mut entries = if st_path.is_file() {
+            clinch_sandbox::StagingManager::read_staging(&st_path).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut modified = false;
+        let mut existing_keys: HashSet<(String, String)> = HashSet::new();
+        for e in &mut entries {
+            existing_keys.insert((e.target.clone(), e.scenario.clone()));
+            if e.status.as_deref() == Some("unrecordable") {
+                e.status = Some("skip".to_string());
+                skipped_added += 1;
+                modified = true;
+            }
+        }
+        for target in &doc.targets {
+            for sc in &target.scenarios {
+                let key = (target.id.clone(), sc.name.clone());
+                if sc.mode == clinch_core::ScenarioMode::SymbolicContract
+                    && !sc.locked
+                    && !sc.skipped
+                    && !existing_keys.contains(&key)
+                {
+                    entries.push(clinch_sandbox::StagingEntry {
+                        target: target.id.clone(),
+                        scenario: sc.name.clone(),
+                        recorded_at: now.clone(),
+                        mode: "unrecordable".to_string(),
+                        expected: serde_json::json!({ "outcome": "no_crash" }),
+                        status: Some("skip".to_string()),
+                        skip_reason: Some("unrecorded_in_sandbox".to_string()),
+                        ..Default::default()
+                    });
+                    skipped_added += 1;
+                    modified = true;
+                }
+            }
+        }
+        if modified && !entries.is_empty() {
+            clinch_sandbox::StagingManager::write_staging(&st_path, &entries)?;
+        }
+    }
+    Ok(skipped_added)
+}
+
+fn prepare_jest_record_config(
+    dir: &Path,
+    lang_cfg: &config::LanguageConfig,
+) -> anyhow::Result<Option<PathBuf>> {
+    let abs_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let user_cfg = test_runner::detect_jest_user_config(&abs_dir);
+    if matches!(user_cfg, test_runner::JestUserConfig::TypeScript(_)) {
+        return Ok(None);
+    }
+    let need_wrapper = !lang_cfg.stub_modules.is_empty()
+        || lang_cfg.jest_diagnostics != Some(true)
+        || jest_config_has_projects(dir);
+    if !need_wrapper {
+        return Ok(None);
+    }
+    let content = test_runner::build_ephemeral_jest_config(
+        dir,
+        lang_cfg,
+        &test_runner::SuiteTarget::Bridge(lang_cfg.bridge_file.clone()),
+        false,
+        true,
+        Path::new(""),
+        &user_cfg,
+    )?;
+    let cfg_path = std::env::temp_dir().join(format!("clinch.jest.record.{}.config.cjs", std::process::id()));
+    fs::write(&cfg_path, content)?;
+    Ok(Some(cfg_path))
+}
+
+fn log_sandbox_result(lang_name: &str, res: Result<clinch_sandbox::SandboxResult, clinch_sandbox::SandboxError>, config: &ClinchConfig) -> Option<clinch_sandbox::SandboxResult> {
+    match res {
+        Ok(result) => {
+            println!(
+                "  Execution completed in {:?} (exit code: {:?})",
+                result.duration,
+                result.exit_code
+            );
+            if result.exit_code != Some(0) {
+                let err_output = if !result.stderr.trim().is_empty() {
+                    result.stderr.trim()
+                } else {
+                    result.stdout.trim()
+                };
+                if !err_output.is_empty() {
+                    let preview: String = err_output.lines().take(10).collect::<Vec<_>>().join("\n  ");
+                    println!("  Runner output:\n  {}", preview);
+                }
+            }
+            Some(result)
+        }
+        Err(e) => {
+            println!("  Sandbox execution note for {}: {}", lang_name, e);
+            if config.sandbox.timeout_ms < 5_000 && e.to_string().contains("timed out") {
+                println!(
+                    "  Hint: sandbox.timeout_ms in clinch.toml is {} ms. Increase it (e.g. timeout_ms = 10000).",
+                    config.sandbox.timeout_ms
+                );
+            }
+            None
+        }
+    }
 }
 
 pub fn handle_record_execution_with_options(
@@ -2168,6 +2412,10 @@ pub fn handle_record_execution_with_options(
             }
         }
 
+        if let Err(e) = doctor::preflight_check_for_lang(dir, lang_name, lang_cfg, false, false) {
+            anyhow::bail!("{}", e);
+        }
+
         println!("Running {} test runner in sandbox (record mode)...", lang_name);
 
         let local_vitest = dir.join("node_modules/.bin/vitest");
@@ -2190,6 +2438,9 @@ pub fn handle_record_execution_with_options(
             ));
         }
 
+        let mut custom_php_split_ran = false;
+        let mut temp_jest_cfg: Option<PathBuf> = None;
+
         let (program, args): (String, Vec<String>) = if let Some(ref rec_cmd) = lang_cfg.record_command {
             let mut words = external_extractor::split_shell_words(rec_cmd);
             if words.is_empty() {
@@ -2205,58 +2456,66 @@ pub fn handle_record_execution_with_options(
         } else {
             match lang_name.as_str() {
                 "typescript" | "javascript" => {
-                let fw = lang_cfg.test_framework.to_lowercase();
-                if fw == "node" {
-                    let vendored_js = dir.join("tests/_clinch/js/index.js");
-                    let js_hydrator = if config.project.hydrator_install == "vendor" && vendored_js.is_file() {
-                        vendored_js
-                    } else {
-                        prepare_embedded_js_hydrator()?
-                    };
-                    extra_env_owned.push((
-                        "CLINCH_JS_HYDRATOR".to_string(),
-                        js_hydrator.to_string_lossy().to_string(),
-                    ));
-                    (
-                        "node".to_string(),
-                        vec!["--test".to_string(), lang_cfg.bridge_file.clone()],
-                    )
-                } else if fw == "vitest" {
-                    let vitest_cfg = prepare_vitest_bridge_config(dir, &lang_cfg.bridge_file)?;
-                    let vitest_cfg_str = vitest_cfg.to_string_lossy().to_string();
-                    if local_vitest.exists() {
-                        (
-                            local_vitest.to_string_lossy().to_string(),
-                            vec![
-                                "run".to_string(),
-                                "--config".to_string(),
-                                vitest_cfg_str,
-                                lang_cfg.bridge_file.clone(),
-                            ],
-                        )
-                    } else {
-                        let runner_path = prepare_standalone_ts_runner(dir)?;
+                    let fw = lang_cfg.test_framework.to_lowercase();
+                    if fw == "node" {
+                        let vendored_js = dir.join("tests/_clinch/js/index.js");
+                        let js_hydrator = if config.project.hydrator_install == "vendor" && vendored_js.is_file() {
+                            vendored_js
+                        } else {
+                            prepare_embedded_js_hydrator()?
+                        };
+                        extra_env_owned.push((
+                            "CLINCH_JS_HYDRATOR".to_string(),
+                            js_hydrator.to_string_lossy().to_string(),
+                        ));
                         (
                             "node".to_string(),
-                            vec![
-                                runner_path.to_string_lossy().to_string(),
-                                scenario_dir.to_string_lossy().to_string(),
-                            ],
+                            vec!["--test".to_string(), lang_cfg.bridge_file.clone()],
                         )
-                    }
-                } else {
-                    let jest_match = format!("<rootDir>/{}", lang_cfg.bridge_file.trim_start_matches('/'));
-                    if local_jest.exists() {
-                        let mut jest_args = Vec::new();
-                        if !jest_config_has_projects(dir) {
-                            jest_args.push("--testMatch".to_string());
-                            jest_args.push(jest_match);
+                    } else if fw == "vitest" {
+                        let vitest_cfg = prepare_vitest_bridge_config(dir, lang_cfg)?;
+                        let vitest_cfg_str = vitest_cfg.to_string_lossy().to_string();
+                        if local_vitest.exists() {
+                            (
+                                local_vitest.to_string_lossy().to_string(),
+                                vec![
+                                    "run".to_string(),
+                                    "--config".to_string(),
+                                    vitest_cfg_str,
+                                    lang_cfg.bridge_file.clone(),
+                                ],
+                            )
+                        } else {
+                            let runner_path = prepare_standalone_ts_runner(dir)?;
+                            (
+                                "node".to_string(),
+                                vec![
+                                    runner_path.to_string_lossy().to_string(),
+                                    scenario_dir.to_string_lossy().to_string(),
+                                ],
+                            )
                         }
-                        jest_args.push(lang_cfg.bridge_file.clone());
-                        (
-                            local_jest.to_string_lossy().to_string(),
-                            jest_args,
-                        )
+                    } else if local_jest.exists() {
+                        if let Some(cfg_path) = prepare_jest_record_config(dir, lang_cfg)? {
+                            let cfg_str = cfg_path.to_string_lossy().to_string();
+                            temp_jest_cfg = Some(cfg_path);
+                            (
+                                local_jest.to_string_lossy().to_string(),
+                                vec!["--config".to_string(), cfg_str],
+                            )
+                        } else {
+                            let jest_match = format!("<rootDir>/{}", lang_cfg.bridge_file.trim_start_matches('/'));
+                            let mut jest_args = Vec::new();
+                            if !jest_config_has_projects(dir) {
+                                jest_args.push("--testMatch".to_string());
+                                jest_args.push(jest_match);
+                            }
+                            jest_args.push(lang_cfg.bridge_file.clone());
+                            (
+                                local_jest.to_string_lossy().to_string(),
+                                jest_args,
+                            )
+                        }
                     } else {
                         let runner_path = prepare_standalone_ts_runner(dir)?;
                         (
@@ -2268,75 +2527,128 @@ pub fn handle_record_execution_with_options(
                         )
                     }
                 }
-            }
-            "php" => {
-                let has_hydrator_pkg = dir.join("vendor/clinch/phpunit").exists()
-                    || dir.join("vendor/clinch/phpunit-clinch").exists()
-                    || (config.project.hydrator_install == "vendor"
-                        && dir.join("tests/_clinch/php/autoload.php").is_file());
-                if local_phpunit.exists() && has_hydrator_pkg {
-                    (
-                        local_phpunit.to_string_lossy().to_string(),
-                        vec![lang_cfg.bridge_file.clone()],
-                    )
-                } else {
-                    let runner_path = prepare_standalone_php_runner()?;
-                    let mut php_args = Vec::new();
-                    if opts.minimize {
-                        php_args.extend([
-                            "-d".to_string(),
-                            "pcov.enabled=1".to_string(),
-                            "-d".to_string(),
-                            "xdebug.mode=off".to_string(),
-                        ]);
+                "php" => {
+                    let has_hydrator_pkg = dir.join("vendor/clinch/phpunit").exists()
+                        || dir.join("vendor/clinch/phpunit-clinch").exists()
+                        || (config.project.hydrator_install == "vendor"
+                            && dir.join("tests/_clinch/php/autoload.php").is_file());
+                    if local_phpunit.exists() && has_hydrator_pkg {
+                        let phpunit_str = local_phpunit.to_string_lossy().to_string();
+                        let (in_proc_cnt, iso_cnt) =
+                            test_runner::php_scenarios_isolation_counts(dir, config, None, scoped_files);
+                        if opts.process_isolation || lang_cfg.process_isolation {
+                            (
+                                phpunit_str,
+                                vec![
+                                    "--process-isolation".to_string(),
+                                    lang_cfg.bridge_file.clone(),
+                                ],
+                            )
+                        } else if iso_cnt > 0 {
+                            custom_php_split_ran = true;
+                            if in_proc_cnt > 0 {
+                                let mut in_proc_envs = extra_env_owned.clone();
+                                in_proc_envs.push(("CLINCH_ISOLATION_MODE".to_string(), "in_process".to_string()));
+                                let env_refs: Vec<(&str, &str)> = in_proc_envs
+                                    .iter()
+                                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                                    .collect();
+                                let res = sandbox_runner.run_command_with_env(
+                                    &phpunit_str,
+                                    &[lang_cfg.bridge_file.as_str()],
+                                    dir,
+                                    &env_refs,
+                                );
+                                log_sandbox_result(lang_name, res, config);
+                            }
+                            println!(
+                                "  Running {} process-isolated PHP target scenarios (`exit`/`die`)...",
+                                iso_cnt
+                            );
+                            let mut iso_envs = extra_env_owned.clone();
+                            iso_envs.push(("CLINCH_ISOLATION_MODE".to_string(), "isolated".to_string()));
+                            let env_refs: Vec<(&str, &str)> = iso_envs
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect();
+                            let res = sandbox_runner.run_command_with_env(
+                                &phpunit_str,
+                                &["--process-isolation", lang_cfg.bridge_file.as_str()],
+                                dir,
+                                &env_refs,
+                            );
+                            log_sandbox_result(lang_name, res, config);
+                            (phpunit_str, Vec::new())
+                        } else {
+                            (phpunit_str, vec![lang_cfg.bridge_file.clone()])
+                        }
+                    } else {
+                        let runner_path = prepare_standalone_php_runner()?;
+                        let mut php_args = Vec::new();
+                        if opts.minimize {
+                            php_args.extend([
+                                "-d".to_string(),
+                                "pcov.enabled=1".to_string(),
+                                "-d".to_string(),
+                                "xdebug.mode=off".to_string(),
+                            ]);
+                        }
+                        php_args.push(runner_path.to_string_lossy().to_string());
+                        php_args.push(scenario_dir.to_string_lossy().to_string());
+                        ("php".to_string(), php_args)
                     }
-                    php_args.push(runner_path.to_string_lossy().to_string());
-                    php_args.push(scenario_dir.to_string_lossy().to_string());
-                    ("php".to_string(), php_args)
                 }
+                _ => continue,
             }
-            _ => continue,
-        }
         };
 
-        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let env_refs: Vec<(&str, &str)> = extra_env_owned
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        match sandbox_runner.run_command_with_env(&program, &arg_refs, dir, &env_refs) {
-            Ok(result) => {
-                println!(
-                    "  Execution completed in {:?} (exit code: {:?})",
-                    result.duration,
-                    result.exit_code
-                );
-                if result.exit_code != Some(0) {
-                    let err_output = if !result.stderr.trim().is_empty() {
-                        result.stderr.trim()
-                    } else {
-                        result.stdout.trim()
-                    };
-                    if !err_output.is_empty() {
-                        let preview: String = err_output.lines().take(10).collect::<Vec<_>>().join("\n  ");
-                        println!("  Runner output:\n  {}", preview);
+        if !custom_php_split_ran {
+            let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            let env_refs: Vec<(&str, &str)> = extra_env_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let res = sandbox_runner.run_command_with_env(&program, &arg_refs, dir, &env_refs);
+            let logged = log_sandbox_result(lang_name, res, config);
+            if lang_name == "php"
+                && !opts.process_isolation
+                && !lang_cfg.process_isolation
+                && lang_cfg.record_command.is_none()
+            {
+                if let Some(ref r) = logged {
+                    let combined = format!("{}\n{}", r.stdout, r.stderr);
+                    if r.exit_code != Some(0) && combined.contains("Premature end of PHP process") {
+                        println!(
+                            "  [clinch record] Detected PHP exit()/die() terminating PHPUnit in-process; retrying with --process-isolation..."
+                        );
+                        let retry_res = sandbox_runner.run_command_with_env(
+                            &program,
+                            &["--process-isolation", lang_cfg.bridge_file.as_str()],
+                            dir,
+                            &env_refs,
+                        );
+                        log_sandbox_result(lang_name, retry_res, config);
                     }
                 }
             }
-            Err(e) => {
-                println!("  Sandbox execution note for {}: {}", lang_name, e);
-                if config.sandbox.timeout_ms < 5_000 && e.to_string().contains("timed out") {
-                    println!(
-                        "  Hint: sandbox.timeout_ms in clinch.toml is {} ms. Increase it (e.g. timeout_ms = 10000).",
-                        config.sandbox.timeout_ms
-                    );
-                }
-            }
+        }
+        if let Some(ref tmp_cfg) = temp_jest_cfg {
+            let _ = fs::remove_file(tmp_cfg);
         }
     }
 
     if let Some(ref mpath) = manifest_path {
         let _ = fs::remove_file(mpath);
+    }
+
+    if opts.skip_unrecorded || config.project.skip_unrecorded {
+        let skipped_staged = stage_unrecorded_as_skip(dir, config, scoped_files)?;
+        if skipped_staged > 0 {
+            println!(
+                "Marked {} unrecordable/unrecorded scenario(s) as skip in staging.",
+                skipped_staged
+            );
+        }
     }
 
     // Inspect staged files (filtered to scoped_files when scoped)
@@ -2458,6 +2770,7 @@ pub fn handle_verify(dir: &Path) -> anyhow::Result<()> {
     let mut staging_files = Vec::new();
     let mut stale_scenarios = Vec::new();
     let mut total_scenarios = 0u64;
+    let mut skipped_scenarios = 0u64;
     let mut total_targets = 0u64;
 
     // Scan both scenario_dir and conformance directories
@@ -2486,6 +2799,9 @@ pub fn handle_verify(dir: &Path) -> anyhow::Result<()> {
                             total_targets += 1;
                             for scenario in &target.scenarios {
                                 total_scenarios += 1;
+                                if scenario.skipped {
+                                    skipped_scenarios += 1;
+                                }
                                 if scenario.stale {
                                     stale_scenarios.push((
                                         path.to_path_buf(),
@@ -2524,18 +2840,37 @@ pub fn handle_verify(dir: &Path) -> anyhow::Result<()> {
         anyhow::bail!("clinch verify failed: please resolve stale assertions or commit verified staging files.");
     }
 
-    println!(
-        "clinch verify: All scenarios and staging checks passed cleanly.\n  {} targets, {} scenarios across {} directories",
-        total_targets,
-        total_scenarios,
-        scan_dirs.len()
-    );
+    if skipped_scenarios > 0 {
+        println!(
+            "clinch verify: All scenarios and staging checks passed cleanly.\n  {} targets, {} scenarios ({} skipped) across {} directories",
+            total_targets,
+            total_scenarios,
+            skipped_scenarios,
+            scan_dirs.len()
+        );
+    } else {
+        println!(
+            "clinch verify: All scenarios and staging checks passed cleanly.\n  {} targets, {} scenarios across {} directories",
+            total_targets,
+            total_scenarios,
+            scan_dirs.len()
+        );
+    }
     Ok(())
 }
 
 pub fn handle_approve(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()> {
+    handle_approve_with_options(dir, file_filter, false)
+}
+
+pub fn handle_approve_with_options(
+    dir: &Path,
+    file_filter: Option<&str>,
+    skip_unrecorded: bool,
+) -> anyhow::Result<()> {
     let config = ClinchConfig::load_from_dir(dir)?;
     let scenario_dir = dir.join(&config.project.scenario_dir);
+    let effective_skip = skip_unrecorded || config.project.skip_unrecorded;
 
     let staging_files = if let Some(target_file) = file_filter {
         let p = PathBuf::from(target_file);
@@ -2557,43 +2892,82 @@ pub fn handle_approve(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<(
     };
 
     if staging_files.is_empty() {
+        if effective_skip {
+            let scoped_vec = file_filter.map(|tf| {
+                let p = PathBuf::from(tf);
+                vec![if p.is_absolute() { p } else { dir.join(p) }]
+            });
+            let marked = clinch_sandbox::StagingManager::mark_unrecorded_scenarios_skipped(
+                &scenario_dir,
+                scoped_vec.as_deref(),
+            )?;
+            if marked > 0 {
+                println!("Marked {} unrecorded symbolic scenario(s) as skipped.", marked);
+                return Ok(());
+            }
+        }
         println!("No pending staging files found to approve in {}", scenario_dir.display());
         return Ok(());
     }
 
     let mut total_scenarios = 0;
     let mut total_pruned = 0;
+    let mut total_skipped = 0;
     let mut total_files = 0;
 
     for sf in staging_files {
-        let (count, pruned) =
-            clinch_sandbox::StagingManager::merge_verified_staging_with_report(&sf)?;
+        let (count, pruned, skipped) =
+            clinch_sandbox::StagingManager::merge_verified_staging_with_options(
+                &sf,
+                effective_skip,
+            )?;
+        let mut details = Vec::new();
         if pruned > 0 {
-            println!(
-                "  Approved and merged {} scenario(s) ({} pruned) from {}",
-                count,
-                pruned,
-                sf.display()
-            );
-        } else {
-            println!("  Approved and merged {} scenario(s) from {}", count, sf.display());
+            details.push(format!("{} pruned", pruned));
         }
+        if skipped > 0 {
+            details.push(format!("{} skipped", skipped));
+        }
+        let detail_suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", details.join(", "))
+        };
+        println!(
+            "  Approved and merged {} scenario(s){} from {}",
+            count,
+            detail_suffix,
+            sf.display()
+        );
         total_files += 1;
         total_scenarios += count;
         total_pruned += pruned;
+        total_skipped += skipped;
     }
 
-    if total_pruned > 0 {
-        println!(
-            "\nSuccessfully approved: {} scenarios merged ({} pruned) across {} file(s).",
-            total_scenarios, total_pruned, total_files
-        );
-    } else {
-        println!(
-            "\nSuccessfully approved: {} scenarios merged across {} file(s).",
-            total_scenarios, total_files
-        );
+    if effective_skip && file_filter.is_none() {
+        total_skipped += clinch_sandbox::StagingManager::mark_unrecorded_scenarios_skipped(
+            &scenario_dir,
+            None,
+        )?;
     }
+
+    let mut total_details = Vec::new();
+    if total_pruned > 0 {
+        total_details.push(format!("{} pruned", total_pruned));
+    }
+    if total_skipped > 0 {
+        total_details.push(format!("{} skipped", total_skipped));
+    }
+    let total_suffix = if total_details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", total_details.join(", "))
+    };
+    println!(
+        "\nSuccessfully approved: {} scenarios merged{} across {} file(s).",
+        total_scenarios, total_suffix, total_files
+    );
     Ok(())
 }
 

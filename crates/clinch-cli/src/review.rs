@@ -112,7 +112,19 @@ fn format_status_and_tags(
             .and_then(|t| t.scenarios.iter().find(|s| s.name == entry.scenario))
     });
     let mut parts: Vec<String> = Vec::new();
-    if entry.status.as_deref() == Some("pruned") {
+    if entry.status.as_deref() == Some("skip") {
+        let reason = entry
+            .skip_reason
+            .as_deref()
+            .unwrap_or("unrecordable");
+        parts.push(format!("SKIP({})", truncate_str(reason, 28)));
+    } else if entry.status.as_deref() == Some("unrecordable") {
+        let reason = entry
+            .skip_reason
+            .as_deref()
+            .unwrap_or("unrecordable");
+        parts.push(format!("UNRECORDABLE({})", truncate_str(reason, 28)));
+    } else if entry.status.as_deref() == Some("pruned") {
         let reason = entry
             .prune_reason
             .as_deref()
@@ -155,6 +167,7 @@ pub fn format_review_table_with_order(
     let mut row_num = 1usize;
     let mut kept_total = 0usize;
     let mut pruned_total = 0usize;
+    let mut unrecordable_total = 0usize;
     let mut locked_total = 0usize;
 
     for tid in target_order {
@@ -184,7 +197,9 @@ pub fn format_review_table_with_order(
             let cov_col = format_cov_delta(e);
             let status_col = format_status_and_tags(e, doc);
 
-            if e.status.as_deref() == Some("pruned") {
+            if matches!(e.status.as_deref(), Some("unrecordable") | Some("skip")) {
+                unrecordable_total += 1;
+            } else if e.status.as_deref() == Some("pruned") {
                 pruned_total += 1;
             } else {
                 kept_total += 1;
@@ -205,10 +220,17 @@ pub fn format_review_table_with_order(
         }
     }
 
-    out.push_str(&format!(
-        "\nSummary: Kept: {} | Pruned: {} | Locked: {}\n",
-        kept_total, pruned_total, locked_total
-    ));
+    if unrecordable_total > 0 {
+        out.push_str(&format!(
+            "\nSummary: Kept: {} | Pruned: {} | Unrecordable: {} | Locked: {}\n",
+            kept_total, pruned_total, unrecordable_total, locked_total
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nSummary: Kept: {} | Pruned: {} | Locked: {}\n",
+            kept_total, pruned_total, locked_total
+        ));
+    }
     (out, order)
 }
 
@@ -297,6 +319,7 @@ pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()
 
     let mut grand_kept = 0usize;
     let mut grand_pruned = 0usize;
+    let mut grand_unrecordable = 0usize;
     for sf in &staging_files {
         let mut entries = StagingManager::read_staging(sf)?;
         sort_entries_kept_first(&mut entries);
@@ -309,22 +332,32 @@ pub fn handle_review(dir: &Path, file_filter: Option<&str>) -> anyhow::Result<()
             return Ok(());
         }
         for e in &entries {
-            if e.status.as_deref() == Some("pruned") {
+            if matches!(e.status.as_deref(), Some("unrecordable") | Some("skip")) {
+                grand_unrecordable += 1;
+            } else if e.status.as_deref() == Some("pruned") {
                 grand_pruned += 1;
             } else {
                 grand_kept += 1;
             }
         }
     }
-    let _ = write_stdout_or_stop_on_pipe(
-        &mut stdout,
-        &format!(
+    let summary_line = if grand_unrecordable > 0 {
+        format!(
+            "\nTotal across {} staging file(s): {} kept, {} pruned, {} unrecordable.\n",
+            staging_files.len(),
+            grand_kept,
+            grand_pruned,
+            grand_unrecordable
+        )
+    } else {
+        format!(
             "\nTotal across {} staging file(s): {} kept, {} pruned.\n",
             staging_files.len(),
             grand_kept,
             grand_pruned
-        ),
-    )?;
+        )
+    };
+    let _ = write_stdout_or_stop_on_pipe(&mut stdout, &summary_line)?;
     Ok(())
 }
 

@@ -2120,6 +2120,7 @@ mod tests {
             line_range: None,
             required_env_vars: vec![],
             required_constants: vec![],
+            process_isolation: false,
             scenarios: vec![],
         });
         idx.index_document(&base_doc);

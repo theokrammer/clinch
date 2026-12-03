@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 
 use regex::Regex;
 
@@ -46,6 +48,8 @@ pub struct TestOptions {
     pub branch_coverage: bool,
     pub file: Option<String>,
     pub index: Option<usize>,
+    pub project_coverage_scope: bool,
+    pub process_isolation: bool,
 }
 
 impl Default for TestOptions {
@@ -59,8 +63,102 @@ impl Default for TestOptions {
             branch_coverage: false,
             file: None,
             index: None,
+            project_coverage_scope: false,
+            process_isolation: false,
         }
     }
+}
+
+/// Converts a simple module glob/prefix pattern (supporting `*` wildcards) into a JS regex string.
+pub(crate) fn module_pattern_to_regex(pat: &str) -> String {
+    let mut out = String::from("^");
+    for ch in pat.trim().chars() {
+        match ch {
+            '*' => out.push_str(".*"),
+            '.' | '+' | '?' | '^' | '$' | '{' | '}' | '(' | ')' | '|' | '[' | ']' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('$');
+    out
+}
+
+/// Resolves the path to the Jest-safe CJS recursive module stub (`module-stub.cjs`).
+pub(crate) fn resolve_js_module_stub_path(dir: &Path) -> anyhow::Result<PathBuf> {
+    let vendored_stub = dir.join("tests/_clinch/js/module-stub.cjs");
+    if vendored_stub.is_file() {
+        return Ok(vendored_stub.canonicalize().unwrap_or(vendored_stub));
+    }
+    let hydrator = crate::prepare_embedded_js_hydrator()?;
+    let stub = hydrator
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("module-stub.cjs");
+    Ok(stub.canonicalize().unwrap_or(stub))
+}
+
+/// Counts `(in_process_scenarios, isolated_scenarios)` across PHP scenario documents.
+pub(crate) fn php_scenarios_isolation_counts(
+    dir: &Path,
+    config: &ClinchConfig,
+    file_filter: Option<&str>,
+    scoped_files: Option<&[PathBuf]>,
+) -> (usize, usize) {
+    let scenario_dir = dir.join(&config.project.scenario_dir);
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(ff) = file_filter {
+        let p = Path::new(ff);
+        let cands = [
+            p.to_path_buf(),
+            dir.join(ff.trim_start_matches('/')),
+            scenario_dir.join(ff.trim_start_matches('/')),
+        ];
+        if let Some(found) = cands.into_iter().find(|c| c.is_file()) {
+            files.push(found);
+        }
+    } else if let Some(scoped) = scoped_files {
+        files.extend(scoped.iter().filter(|p| p.is_file()).cloned());
+    } else if scenario_dir.is_dir() {
+        for entry in walkdir::WalkDir::new(&scenario_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let p = entry.path();
+            if p.is_file() {
+                let name = entry.file_name().to_string_lossy();
+                if name.ends_with(".clinch.json") && !name.contains(".staging.") {
+                    files.push(p.to_path_buf());
+                }
+            }
+        }
+    }
+
+    let mut in_process = 0usize;
+    let mut isolated = 0usize;
+    for p in files {
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_str::<clinch_core::ScenarioDocument>(&raw) else {
+            continue;
+        };
+        let src_lower = doc.source.file.to_ascii_lowercase();
+        if !src_lower.is_empty() && !src_lower.ends_with(".php") {
+            continue;
+        }
+        for target in &doc.targets {
+            let count = target.scenarios.len();
+            if target.process_isolation {
+                isolated += count;
+            } else {
+                in_process += count;
+            }
+        }
+    }
+    (in_process, isolated)
 }
 
 #[derive(Debug, Clone)]
@@ -490,8 +588,73 @@ pub(crate) fn build_ephemeral_phpunit_xml(
     Ok(out)
 }
 
+fn exec_phpunit_streaming(
+    base_php_args: &[String],
+    dir: &Path,
+    cmd_envs: &[(&str, &str)],
+    add_process_isolation: bool,
+) -> anyhow::Result<(i32, bool)> {
+    let mut args = base_php_args.to_vec();
+    if add_process_isolation && !args.iter().any(|a| a == "--process-isolation") {
+        args.push("--process-isolation".to_string());
+    }
+    let mut cmd = Command::new("php");
+    cmd.args(&args)
+        .current_dir(dir)
+        .envs(cmd_envs.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let t_out = thread::spawn(move || -> Vec<u8> {
+        let mut all = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = std::io::stdout().write_all(&buf[..n]);
+                let _ = std::io::stdout().flush();
+                all.extend_from_slice(&buf[..n]);
+            }
+        }
+        all
+    });
+    let t_err = thread::spawn(move || -> Vec<u8> {
+        let mut all = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let _ = std::io::stderr().write_all(&buf[..n]);
+                let _ = std::io::stderr().flush();
+                all.extend_from_slice(&buf[..n]);
+            }
+        }
+        all
+    });
+
+    let status = child.wait()?;
+    let out_bytes = t_out.join().unwrap_or_default();
+    let err_bytes = t_err.join().unwrap_or_default();
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_bytes),
+        String::from_utf8_lossy(&err_bytes)
+    );
+    let saw_premature = combined.contains("Premature end of PHP process");
+    Ok((status.code().unwrap_or(1), saw_premature))
+}
+
 fn run_php_tests(
     dir: &Path,
+    config: &ClinchConfig,
     lang_cfg: &LanguageConfig,
     opts: &TestOptions,
     target: &SuiteTarget,
@@ -577,12 +740,20 @@ fn run_php_tests(
         }
     }
 
-    let status = Command::new("php")
-        .args(&php_args)
-        .current_dir(dir)
-        .envs(cmd_envs)
-        .status()?;
-    Ok(status.code().unwrap_or(1))
+    let (_in_proc, isolated_count) =
+        php_scenarios_isolation_counts(dir, config, opts.file.as_deref(), None);
+    let use_process_isolation =
+        opts.process_isolation || lang_cfg.process_isolation || isolated_count > 0;
+    let (code, saw_premature) =
+        exec_phpunit_streaming(&php_args, dir, &cmd_envs, use_process_isolation)?;
+    if !use_process_isolation && code != 0 && saw_premature {
+        eprintln!(
+            "[clinch test] Detected PHP exit()/die() terminating PHPUnit in-process; retrying with --process-isolation..."
+        );
+        let (retry_code, _) = exec_phpunit_streaming(&php_args, dir, &cmd_envs, true)?;
+        return Ok(retry_code);
+    }
+    Ok(code)
 }
 
 fn source_root_globs(source_roots: &[String]) -> Vec<String> {
@@ -620,8 +791,32 @@ fn jest_collect_coverage_from_globs(source_roots: &[String]) -> Vec<String> {
     }
     globs.push("!**/tests/**".to_string());
     globs.push("!**/test/**".to_string());
+    globs.push("!**/__tests__/**".to_string());
+    globs.push("!**/*.test.*".to_string());
+    globs.push("!**/*.spec.*".to_string());
     globs.push("!**/*.d.ts".to_string());
     globs
+}
+
+pub(crate) fn build_vitest_stub_alias_items(
+    dir: &Path,
+    stub_modules: &[String],
+) -> anyhow::Result<Vec<String>> {
+    if stub_modules.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stub_path = resolve_js_module_stub_path(dir)?;
+    let escaped_stub = serde_json::to_string(&stub_path.to_string_lossy().to_string())?;
+    let mut items = Vec::with_capacity(stub_modules.len());
+    for pat in stub_modules {
+        let re_str = module_pattern_to_regex(pat);
+        let escaped_re = serde_json::to_string(&re_str)?;
+        items.push(format!(
+            "{{ find: new RegExp({}), replacement: {} }}",
+            escaped_re, escaped_stub
+        ));
+    }
+    Ok(items)
 }
 
 pub(crate) fn build_ephemeral_vitest_config(
@@ -629,6 +824,7 @@ pub(crate) fn build_ephemeral_vitest_config(
     lang_cfg: &LanguageConfig,
     target: &SuiteTarget,
     coverage: bool,
+    project_coverage_scope: bool,
     cov_dir: &Path,
 ) -> anyhow::Result<String> {
     let abs_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
@@ -653,11 +849,20 @@ pub(crate) fn build_ephemeral_vitest_config(
     let cov_excludes = vec![
         "tests/_clinch/**".to_string(),
         "tests/scenarios/**".to_string(),
+        "**/*.test.*".to_string(),
+        "**/*.spec.*".to_string(),
+        "**/__tests__/**".to_string(),
+        "**/*.d.ts".to_string(),
         target_cov_excl,
     ];
     let escaped_cov_excludes = serde_json::to_string(&cov_excludes)?;
     let default_cov_include = serde_json::to_string(&source_root_globs(&lang_cfg.source_roots))?;
-    let (alias_entry, array_alias) = crate::build_vitest_alias_entries(dir)?;
+    let (alias_entry, mut array_alias) = crate::build_vitest_alias_entries(dir)?;
+    let stub_alias_items = build_vitest_stub_alias_items(dir, &lang_cfg.stub_modules)?;
+    for item in &stub_alias_items {
+        array_alias.push_str(", ");
+        array_alias.push_str(item);
+    }
 
     let existing_candidates = [
         "vitest.config.ts",
@@ -674,6 +879,14 @@ pub(crate) fn build_ephemeral_vitest_config(
         .map(|name| abs_dir.join(name))
         .find(|p| p.is_file());
 
+    let cov_include_expr = if project_coverage_scope {
+        format!(
+            "(Array.isArray(baseCov.include) && baseCov.include.length > 0) ? baseCov.include : {default_cov_include}"
+        )
+    } else {
+        default_cov_include.clone()
+    };
+
     let cov_block = if coverage {
         format!(
             r#"{{
@@ -683,12 +896,27 @@ pub(crate) fn build_ephemeral_vitest_config(
         provider: baseCov.provider || "v8",
         reporter: ["text"],
         reportsDirectory: {escaped_cov_dir},
-        include: (Array.isArray(baseCov.include) && baseCov.include.length > 0) ? baseCov.include : {default_cov_include},
+        include: {cov_include_expr},
         exclude: Array.from(new Set([...(Array.isArray(baseCov.exclude) ? baseCov.exclude : []), ...{escaped_cov_excludes}])),
       }}"#
         )
     } else {
         "{ ...baseCov, enabled: false }".to_string()
+    };
+
+    let alias_merge_js = if stub_alias_items.is_empty() {
+        format!(
+            r#"  const mergedAlias = Array.isArray(baseAlias)
+    ? [...baseAlias{array_alias}]
+    : {{ ...baseAlias, {alias_entry} }};"#
+        )
+    } else {
+        format!(
+            r#"  const baseAliasArr = Array.isArray(baseAlias)
+    ? baseAlias
+    : Object.entries(baseAlias).map(([find, replacement]) => ({{ find, replacement }}));
+  const mergedAlias = [...baseAliasArr{array_alias}];"#
+        )
     };
 
     let content = if let Some(user_cfg_path) = existing_cfg {
@@ -705,9 +933,7 @@ export default async (env) => {{
   const baseCov = baseTest.coverage || {{}};
   const baseResolve = base.resolve || {{}};
   const baseAlias = baseResolve.alias || {{}};
-  const mergedAlias = Array.isArray(baseAlias)
-    ? [...baseAlias{array_alias}]
-    : {{ ...baseAlias, {alias_entry} }};
+{alias_merge_js}
   const {{ projects: _projects, workspace: _workspace, ...restTest }} = baseTest;
   return {{
     ...base,
@@ -739,10 +965,15 @@ export default async (env) => {{
         } else {
             "{ enabled: false }".to_string()
         };
+        let no_cfg_alias = if stub_alias_items.is_empty() {
+            format!("{{ {alias_entry} }}")
+        } else {
+            format!("[ {} ]", array_alias.trim_start_matches(", "))
+        };
         format!(
             r#"export default {{
   root: {escaped_root},
-  resolve: {{ alias: {{ {alias_entry} }} }},
+  resolve: {{ alias: {no_cfg_alias} }},
   test: {{
     include: [{escaped_include}],
     coverage: {no_cfg_cov},
@@ -781,7 +1012,14 @@ fn run_vitest_tests(
         guard.track_dir(cov_dir.clone());
     }
 
-    let cfg_content = build_ephemeral_vitest_config(dir, lang_cfg, target, opts.coverage, &cov_dir)?;
+    let cfg_content = build_ephemeral_vitest_config(
+        dir,
+        lang_cfg,
+        target,
+        opts.coverage,
+        opts.project_coverage_scope,
+        &cov_dir,
+    )?;
     let cfg_path = std::env::temp_dir().join(format!("clinch.vitest.test.{}.config.mjs", tag));
     fs::write(&cfg_path, cfg_content)?;
     guard.track_file(cfg_path.clone());
@@ -807,7 +1045,7 @@ pub(crate) enum JestUserConfig {
     None,
 }
 
-fn detect_jest_user_config(abs_dir: &Path) -> JestUserConfig {
+pub(crate) fn detect_jest_user_config(abs_dir: &Path) -> JestUserConfig {
     for name in ["jest.config.js", "jest.config.cjs"] {
         let p = abs_dir.join(name);
         if p.is_file() {
@@ -852,6 +1090,7 @@ pub(crate) fn build_ephemeral_jest_config(
     lang_cfg: &LanguageConfig,
     target: &SuiteTarget,
     coverage: bool,
+    project_coverage_scope: bool,
     cov_dir: &Path,
     user_cfg: &JestUserConfig,
 ) -> anyhow::Result<String> {
@@ -884,6 +1123,19 @@ pub(crate) fn build_ephemeral_jest_config(
         String::new()
     };
 
+    let mut stub_mapper_map = serde_json::Map::new();
+    if !lang_cfg.stub_modules.is_empty() {
+        let stub_path = resolve_js_module_stub_path(dir)?;
+        let stub_str = stub_path.to_string_lossy().to_string();
+        for pat in &lang_cfg.stub_modules {
+            stub_mapper_map.insert(
+                module_pattern_to_regex(pat),
+                serde_json::Value::String(stub_str.clone()),
+            );
+        }
+    }
+    let escaped_stub_mapper = serde_json::to_string(&serde_json::Value::Object(stub_mapper_map))?;
+
     let load_user_cfg_js = match user_cfg {
         JestUserConfig::CommonJs(p) => {
             let escaped = serde_json::to_string(&p.to_string_lossy().to_string())?;
@@ -911,19 +1163,47 @@ pub(crate) fn build_ephemeral_jest_config(
         JestUserConfig::TypeScript(_) | JestUserConfig::None => "  let base = {};".to_string(),
     };
 
+    let cov_from_assign = if project_coverage_scope {
+        format!(
+            r#"  if (!Array.isArray(merged.collectCoverageFrom) || merged.collectCoverageFrom.length === 0) {{
+    merged.collectCoverageFrom = {escaped_cov_from};
+  }}"#
+        )
+    } else {
+        format!("  merged.collectCoverageFrom = {escaped_cov_from};")
+    };
+
     let coverage_block = if coverage {
         format!(
             r#"  merged.collectCoverage = true;
   merged.coverageReporters = ["text"];
   merged.coverageDirectory = {escaped_cov_dir};
-  if (!Array.isArray(merged.collectCoverageFrom) || merged.collectCoverageFrom.length === 0) {{
-    merged.collectCoverageFrom = {escaped_cov_from};
-  }}
+{cov_from_assign}
   const existingCovIgnore = Array.isArray(merged.coveragePathIgnorePatterns) ? merged.coveragePathIgnorePatterns : [];
   merged.coveragePathIgnorePatterns = Array.from(new Set([...existingCovIgnore, ...{escaped_cov_ignores}]));"#
         )
     } else {
         "  merged.collectCoverage = false;".to_string()
+    };
+
+    let ts_jest_diag_block = if lang_cfg.jest_diagnostics != Some(true) {
+        r#"  if (merged.transform && typeof merged.transform === "object") {
+    const updatedTransform = {};
+    for (const [pat, entry] of Object.entries(merged.transform)) {
+      if (typeof entry === "string" && entry.includes("ts-jest")) {
+        updatedTransform[pat] = [entry, { diagnostics: false }];
+      } else if (Array.isArray(entry) && typeof entry[0] === "string" && entry[0].includes("ts-jest")) {
+        const opts = (entry[1] && typeof entry[1] === "object") ? { ...entry[1] } : {};
+        opts.diagnostics = false;
+        updatedTransform[pat] = [entry[0], opts];
+      } else {
+        updatedTransform[pat] = entry;
+      }
+    }
+    merged.transform = updatedTransform;
+  }"#
+    } else {
+        ""
     };
 
     Ok(format!(
@@ -947,9 +1227,11 @@ pub(crate) fn build_ephemeral_jest_config(
   delete merged.testRegex;
   merged.testPathIgnorePatterns = ["/node_modules/"];
   merged.moduleNameMapper = {{
+    ...{escaped_stub_mapper},
     ...(merged.moduleNameMapper || {{}}),
 {alias_line}
   }};
+{ts_jest_diag_block}
 {coverage_block}
   return merged;
 }};
@@ -997,6 +1279,11 @@ fn run_jest_tests(
             args.push("--coverage".to_string());
             args.push("--coverageReporters=text".to_string());
             args.push(format!("--coverageDirectory={}", cov_dir.display()));
+            if !opts.project_coverage_scope {
+                for g in jest_collect_coverage_from_globs(&lang_cfg.source_roots) {
+                    args.push(format!("--collectCoverageFrom={}", g));
+                }
+            }
         } else {
             args.push("--coverage=false".to_string());
         }
@@ -1018,6 +1305,7 @@ fn run_jest_tests(
         lang_cfg,
         target,
         opts.coverage,
+        opts.project_coverage_scope,
         &cov_dir,
         &user_cfg,
     )?;
@@ -1187,8 +1475,9 @@ pub fn handle_test(dir: &Path, opts: &TestOptions) -> anyhow::Result<()> {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
+        crate::doctor::preflight_check_for_lang(dir, &canon, lang_cfg, opts.coverage, true)?;
         let code = match canon.as_str() {
-            "php" => run_php_tests(dir, lang_cfg, opts, &target, &env_refs, &mut guard)?,
+            "php" => run_php_tests(dir, &config, lang_cfg, opts, &target, &env_refs, &mut guard)?,
             "typescript" => {
                 let fw = lang_cfg.test_framework.to_ascii_lowercase();
                 if fw == "vitest" {
@@ -1347,6 +1636,7 @@ mod tests {
             &cfg,
             &SuiteTarget::Bridge("tests/clinch.bridge.test.ts".to_string()),
             true,
+            false,
             &cov_dir,
         )
         .unwrap();
@@ -1359,6 +1649,7 @@ mod tests {
         assert!(bridge_on.contains(r#"include: ["tests/clinch.bridge.test.ts"]"#));
         assert!(bridge_on.contains(r#"reporter: ["text"]"#));
         assert!(bridge_on.contains("src/**/*.{ts,tsx,js,jsx,mjs,cjs}"));
+        assert!(bridge_on.contains("**/*.test.*"));
 
         let native_off = build_ephemeral_vitest_config(
             d,
@@ -1368,11 +1659,27 @@ mod tests {
                 files: vec![],
             },
             false,
+            false,
             &cov_dir,
         )
         .unwrap();
         assert!(native_off.contains("tests/generated/**/*.{test,spec}."));
         assert!(native_off.contains("{ ...baseCov, enabled: false }"));
+
+        // stub_modules wiring
+        cfg.stub_modules = vec!["inaf:*".to_string(), "@unitb-inaf/*".to_string()];
+        let with_stubs = build_ephemeral_vitest_config(
+            d,
+            &cfg,
+            &SuiteTarget::Bridge("tests/clinch.bridge.test.ts".to_string()),
+            false,
+            false,
+            &cov_dir,
+        )
+        .unwrap();
+        assert!(with_stubs.contains("baseAliasArr"));
+        assert!(with_stubs.contains("^inaf:.*$"));
+        assert!(with_stubs.contains("^@unitb-inaf/.*$"));
     }
 
     #[test]
@@ -1380,10 +1687,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path();
         let cjs_path = d.join("jest.config.js");
-        fs::write(&cjs_path, "module.exports = { projects: [{ testEnvironment: 'node' }] };").unwrap();
+        fs::write(&cjs_path, "module.exports = { projects: [{ testEnvironment: 'node' }], collectCoverageFrom: ['only-one.ts'] };").unwrap();
 
         let mut cfg = LanguageConfig::default();
         cfg.source_roots = vec!["src".to_string()];
+        cfg.stub_modules = vec!["inaf:*".to_string()];
         let cov_dir = d.join("cov");
 
         let rendered = build_ephemeral_jest_config(
@@ -1391,8 +1699,9 @@ mod tests {
             &cfg,
             &SuiteTarget::Bridge("tests/clinch.bridge.test.ts".to_string()),
             true,
+            false,
             &cov_dir,
-            &JestUserConfig::CommonJs(cjs_path),
+            &JestUserConfig::CommonJs(cjs_path.clone()),
         )
         .unwrap();
         assert!(rendered.contains("delete merged.projects;"));
@@ -1400,6 +1709,21 @@ mod tests {
         assert!(rendered.contains(r#"merged.testMatch = ["<rootDir>/tests/clinch.bridge.test.ts"];"#));
         assert!(rendered.contains(r#"merged.coverageReporters = ["text"];"#));
         assert!(rendered.contains("merged.collectCoverage = true;"));
+        assert!(rendered.contains("opts.diagnostics = false;"));
+        assert!(rendered.contains("^inaf:.*$"));
+        assert!(!rendered.contains("if (!Array.isArray(merged.collectCoverageFrom)"));
+
+        let deferred = build_ephemeral_jest_config(
+            d,
+            &cfg,
+            &SuiteTarget::Bridge("tests/clinch.bridge.test.ts".to_string()),
+            true,
+            true,
+            &cov_dir,
+            &JestUserConfig::CommonJs(cjs_path),
+        )
+        .unwrap();
+        assert!(deferred.contains("if (!Array.isArray(merged.collectCoverageFrom)"));
 
         let pkg_path = d.join("package.json");
         let off = build_ephemeral_jest_config(
@@ -1409,6 +1733,7 @@ mod tests {
                 dir_rel: "tests/generated".to_string(),
                 files: vec!["tests/generated/foo.test.ts".to_string()],
             },
+            false,
             false,
             &cov_dir,
             &JestUserConfig::PackageJson(pkg_path),
@@ -1447,6 +1772,8 @@ mod tests {
                 native_dir,
                 php_driver,
                 branch_coverage,
+                project_coverage_scope,
+                process_isolation,
                 ..
             } => {
                 assert!(!no_coverage);
@@ -1454,6 +1781,8 @@ mod tests {
                 assert_eq!(native_dir, "tests/generated");
                 assert_eq!(php_driver, "auto");
                 assert!(!branch_coverage);
+                assert!(!project_coverage_scope);
+                assert!(!process_isolation);
             }
             _ => panic!("expected Commands::Test"),
         }
@@ -1470,6 +1799,8 @@ mod tests {
             "--php-driver",
             "xdebug",
             "--branch-coverage",
+            "--project-coverage-scope",
+            "--process-isolation",
             "--file",
             "tests/scenarios/A.clinch.json",
             "--index",
@@ -1486,6 +1817,8 @@ mod tests {
                 branch_coverage,
                 file,
                 index,
+                project_coverage_scope,
+                process_isolation,
             } => {
                 assert!(no_coverage);
                 assert!(native);
@@ -1493,6 +1826,8 @@ mod tests {
                 assert_eq!(lang.as_deref(), Some("php"));
                 assert_eq!(php_driver, "xdebug");
                 assert!(branch_coverage);
+                assert!(project_coverage_scope);
+                assert!(process_isolation);
                 assert_eq!(file.as_deref(), Some("tests/scenarios/A.clinch.json"));
                 assert_eq!(index, Some(2));
             }

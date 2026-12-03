@@ -13,6 +13,10 @@ const NON_PROXY_PROPS = new Set([
   'toJSON',
   'inspect',
   'nodeType',
+  'stack',
+  'cause',
+  'errors',
+  'matcherResult',
 ]);
 
 function makeRecursiveStub(name, cache = new Map()) {
@@ -43,6 +47,7 @@ function makeRecursiveStub(name, cache = new Map()) {
       if (NON_PROXY_PROPS.has(prop)) {
         return undefined;
       }
+      if (prop === 'message' || prop === 'name') return String(name);
       if (prop === 'valueOf') return () => 0;
       if (prop === 'toString') return () => 'clinch';
       if (prop === 'prototype') return _t.prototype;
@@ -338,4 +343,6 @@ class ModuleStubber {
   }
 }
 
-module.exports = { ModuleStubber, createModuleStub };
+const createSafeModuleStub = createModuleStub;
+
+module.exports = { ModuleStubber, createModuleStub, createSafeModuleStub, makeRecursiveStub };

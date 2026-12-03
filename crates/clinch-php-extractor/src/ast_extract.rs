@@ -187,6 +187,7 @@ pub fn extract_source_with_mago(
                 line_range: m.line_range,
                 required_env_vars: m.required_env_vars,
                 required_constants: m.required_constants,
+                process_isolation: m.calls_exit || (!m.is_static && cls.ctor_calls_exit),
                 scenarios: Vec::new(),
             });
         }
@@ -218,6 +219,7 @@ pub fn extract_source_with_mago(
             line_range: func.line_range,
             required_env_vars: func.required_env_vars,
             required_constants: func.required_constants,
+            process_isolation: func.calls_exit,
             scenarios: Vec::new(),
         });
     }
@@ -442,6 +444,7 @@ fn extract_class_metadata<'arena>(
                     relational_constraints: Vec::new(),
                     sequential_mock_targets: Vec::new(),
                     has_catch_block: false,
+                    calls_exit: false,
                     emitted_events: Vec::new(),
                     ctor_constraints: BTreeMap::new(),
                     reads_props: Vec::new(),
@@ -472,6 +475,8 @@ fn extract_class_metadata<'arena>(
         all_method_names,
     };
 
+    let mut ctor_calls_exit = false;
+    let mut ctor_called_helpers: Vec<String> = Vec::new();
     for (m_ast, m_meta, _) in &raw_methods {
         if m_meta.name == "__construct" || !m_meta.is_public {
             if let MethodBody::Concrete(block) = &m_ast.body {
@@ -484,6 +489,14 @@ fn extract_class_metadata<'arena>(
                     &m_meta.parameters,
                 );
                 if m_meta.name == "__construct" {
+                    if body_info.calls_exit {
+                        ctor_calls_exit = true;
+                    }
+                    for (callee, _) in &body_info.called_self_helpers {
+                        if !ctor_called_helpers.contains(callee) {
+                            ctor_called_helpers.push(callee.clone());
+                        }
+                    }
                     for cp in &mut constructor_params {
                         if let Some(cs) = body_info.param_constraints.get(&cp.name) {
                             for c in cs {
@@ -518,6 +531,7 @@ fn extract_class_metadata<'arena>(
                             throws: body_info.throws,
                             required_env_vars: body_info.required_env_vars,
                             required_constants: body_info.required_constants,
+                            calls_exit: body_info.calls_exit,
                         },
                     );
                 }
@@ -540,6 +554,9 @@ fn extract_class_metadata<'arena>(
                     );
                     for (callee, arg_params) in &sub_info.called_self_helpers {
                         if let Some(target_h) = helper_snapshot.get(callee) {
+                            if target_h.calls_exit {
+                                summary.calls_exit = true;
+                            }
                             for env in &target_h.required_env_vars {
                                 if !summary.required_env_vars.contains(env) {
                                     summary.required_env_vars.push(env.clone());
@@ -582,10 +599,21 @@ fn extract_class_metadata<'arena>(
         }
     }
 
+    if !ctor_calls_exit {
+        for callee in &ctor_called_helpers {
+            if helper_methods.get(callee).is_some_and(|h| h.calls_exit) {
+                ctor_calls_exit = true;
+                break;
+            }
+        }
+    }
+
     let mut non_null_factories = Vec::new();
     let mut nullable_factories = Vec::new();
     let mut methods = Vec::with_capacity(raw_methods.len());
+    let mut method_callees: Vec<Vec<String>> = Vec::with_capacity(raw_methods.len());
     for (m_ast, mut m_meta, candidate_factory) in raw_methods {
+        let mut called_methods = Vec::new();
         if let MethodBody::Concrete(block) = &m_ast.body {
             let body_info = analyze_method_body(
                 parsed,
@@ -595,8 +623,14 @@ fn extract_class_metadata<'arena>(
                 block.statements.as_slice(),
                 &m_meta.parameters,
             );
+            for (callee, _) in &body_info.called_self_helpers {
+                if !called_methods.contains(callee) {
+                    called_methods.push(callee.clone());
+                }
+            }
             apply_body_analysis(&mut m_meta, body_info, &helper_methods);
         }
+        method_callees.push(called_methods);
         for env in &class_req_env {
             if !m_meta.required_env_vars.contains(env) {
                 m_meta.required_env_vars.push(env.clone());
@@ -620,6 +654,27 @@ fn extract_class_metadata<'arena>(
         }
         methods.push(m_meta);
     }
+    for _ in 0..methods.len().min(4) {
+        let exiting_names: BTreeSet<String> = methods
+            .iter()
+            .filter(|m| m.calls_exit)
+            .map(|m| m.name.clone())
+            .collect();
+        let mut changed = false;
+        for (idx, m) in methods.iter_mut().enumerate() {
+            if !m.calls_exit && method_callees[idx].iter().any(|c| exiting_names.contains(c)) {
+                m.calls_exit = true;
+                changed = true;
+            }
+            if m.name == "__construct" && m.calls_exit && !ctor_calls_exit {
+                ctor_calls_exit = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     static_factories.extend(if !non_null_factories.is_empty() {
         non_null_factories
     } else {
@@ -636,6 +691,7 @@ fn extract_class_metadata<'arena>(
         static_factories,
         public_properties,
         methods,
+        ctor_calls_exit,
         requires_fallback,
     }
 }
@@ -674,6 +730,7 @@ fn extract_standalone_function<'arena>(
         relational_constraints: Vec::new(),
         sequential_mock_targets: Vec::new(),
         has_catch_block: false,
+        calls_exit: false,
         emitted_events: Vec::new(),
         ctor_constraints: BTreeMap::new(),
         reads_props: Vec::new(),

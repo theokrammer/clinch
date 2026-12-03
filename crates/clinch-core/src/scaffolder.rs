@@ -70,13 +70,16 @@ final class ClinchBridgeTest extends TestCase
         $envIndex = getenv('CLINCH_INDEX');
         $indexFilter = ($envIndex !== false && $envIndex !== '' && is_numeric($envIndex)) ? (int)$envIndex : null;
 
-        return self::collectScenarios($fileFilter, $indexFilter, $filesManifest);
+        $envIso = getenv('CLINCH_ISOLATION_MODE');
+        $isoMode = ($envIso !== false && $envIso !== '') ? strtolower((string)$envIso) : 'all';
+
+        return self::collectScenarios($fileFilter, $indexFilter, $filesManifest, $isoMode);
     }}
 
     /**
      * Collect scenarios from all files or a single targeted file (+ optional 0-based index).
      */
-    public static function collectScenarios(?string $filePath = null, ?int $index = null, ?string $filesManifest = null): array
+    public static function collectScenarios(?string $filePath = null, ?int $index = null, ?string $filesManifest = null, string $isoMode = 'all'): array
     {{
         $projectRoot = {root_expr};
         $dir = $projectRoot . '/{scenario_dir}';
@@ -138,8 +141,14 @@ final class ClinchBridgeTest extends TestCase
                 continue;
             }}
             foreach ($data['targets'] ?? [] as $target) {{
+                $isIsolated = !empty($target['process_isolation']);
+                $includeTarget = match ($isoMode) {{
+                    'in_process' => !$isIsolated,
+                    'isolated' => $isIsolated,
+                    default => true,
+                }};
                 foreach ($target['scenarios'] ?? [] as $scenario) {{
-                    if ($index === null || $currentIndex === $index) {{
+                    if ($includeTarget && ($index === null || $currentIndex === $index)) {{
                         $scenario['$target_id'] = $target['id'] ?? null;
                         $name = sprintf('[#%d] %s :: %s', $currentIndex, $target['id'], $scenario['name']);
                         $entries[$name] = [$path, $scenario];
@@ -254,19 +263,26 @@ const filesManifest = process.env.CLINCH_FILES || undefined;
 const indexFilter = process.env.CLINCH_INDEX !== undefined && process.env.CLINCH_INDEX !== ''
   ? Number.parseInt(process.env.CLINCH_INDEX, 10)
   : undefined;
-const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter, filesManifest);
+const allScenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter, filesManifest);
+const scenarios = process.env.CLINCH_RECORD ? allScenarios : allScenarios.filter(([, s]) => !s.skipped);
+const skippedScenarios = process.env.CLINCH_RECORD ? [] : allScenarios.filter(([, s]) => Boolean(s.skipped));
 
 describe('Clinch Scenarios', () => {{
   afterAll(() => {{
     if (typeof flushAllRecordings === 'function') flushAllRecordings();
   }});
 
-  it.each(scenarios)('%s', async (_name, scenario, file) => {{
-    await executeClinchScenario(file, scenario, {{
-      expect,
-      loadModule: (p) => Promise.resolve(require(p)),
+  if (scenarios.length > 0) {{
+    it.each(scenarios)('%s', async (_name, scenario, file) => {{
+      await executeClinchScenario(file, scenario, {{
+        expect,
+        loadModule: (p) => Promise.resolve(require(p)),
+      }});
     }});
-  }});
+  }}
+  for (const [skipName] of skippedScenarios) {{
+    it.skip(skipName, () => {{}});
+  }}
 }});
 "#,
             project_root_expr = project_root_expr,
@@ -372,19 +388,26 @@ const filesManifest = process.env.CLINCH_FILES || undefined;
 const indexFilter = process.env.CLINCH_INDEX !== undefined && process.env.CLINCH_INDEX !== ''
   ? Number.parseInt(process.env.CLINCH_INDEX, 10)
   : undefined;
-const scenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter, filesManifest);
+const allScenarios = collectScenarios(scenarioDir, fileFilter, Number.isNaN(indexFilter) ? undefined : indexFilter, filesManifest);
+const scenarios = process.env.CLINCH_RECORD ? allScenarios : allScenarios.filter(([, s]) => !s.skipped);
+const skippedScenarios = process.env.CLINCH_RECORD ? [] : allScenarios.filter(([, s]) => Boolean(s.skipped));
 
 describe('Clinch Scenarios', () => {{
   afterAll(() => {{
     if (typeof flushAllRecordings === 'function') flushAllRecordings();
   }});
 
-  it.each(scenarios)('%s', async (_name, scenario, file) => {{
-    await executeClinchScenario(file, scenario, {{
-      expect,
-      loadModule: {load_module_expr},
+  if (scenarios.length > 0) {{
+    it.each(scenarios)('%s', async (_name, scenario, file) => {{
+      await executeClinchScenario(file, scenario, {{
+        expect,
+        loadModule: {load_module_expr},
+      }});
     }});
-  }});
+  }}
+  for (const [skipName] of skippedScenarios) {{
+    it.skip(skipName, () => {{}});
+  }}
 }});
 "#,
             runner_import = runner_import,
@@ -499,11 +522,15 @@ describe('Clinch Scenarios', () => {{
   }});
 
   for (const [name, scenario, file] of scenarios) {{
-    it(name, async () => {{
-      await executeClinchScenario(file, scenario, {{
-        loadModule: (p) => import(pathToFileURL(p).href),
+    if (!process.env.CLINCH_RECORD && scenario.skipped) {{
+      it(name, {{ skip: scenario.skip_reason || true }}, () => {{}});
+    }} else {{
+      it(name, async () => {{
+        await executeClinchScenario(file, scenario, {{
+          loadModule: (p) => import(pathToFileURL(p).href),
+        }});
       }});
-    }});
+    }}
   }}
 }});
 "#,
@@ -677,5 +704,24 @@ mod tests {
         let node_esm = EntrypointScaffolder::generate_node_bridge("tests/scenarios");
         assert!(node_esm.contains("CLINCH_FILES"));
         assert!(node_esm.contains("filesManifest"));
+    }
+
+    #[test]
+    fn test_bridges_support_isolation_mode_and_skipped_scenarios() {
+        let php = EntrypointScaffolder::generate_phpunit_bridge("tests/scenarios");
+        assert!(php.contains("CLINCH_ISOLATION_MODE"));
+        assert!(php.contains("process_isolation"));
+
+        let ts_jest = EntrypointScaffolder::generate_ts_bridge("tests/scenarios", false);
+        assert!(ts_jest.contains("it.each(scenarios)"));
+        assert!(ts_jest.contains("skippedScenarios"));
+        assert!(ts_jest.contains("it.skip(skipName"));
+
+        let jest_js = EntrypointScaffolder::generate_jest_js_bridge("tests/scenarios");
+        assert!(jest_js.contains("it.skip(skipName"));
+
+        let node_esm = EntrypointScaffolder::generate_node_bridge("tests/scenarios");
+        assert!(node_esm.contains("scenario.skipped"));
+        assert!(node_esm.contains("skip: scenario.skip_reason"));
     }
 }

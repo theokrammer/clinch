@@ -46,6 +46,8 @@ pub struct StagingEntry {
     pub new_branches: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_on_approve: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +116,17 @@ impl StagingManager {
     pub fn merge_verified_staging_with_report(
         staging_path: &Path,
     ) -> Result<(usize, usize), StagingError> {
+        let (merged, pruned, _) =
+            Self::merge_verified_staging_with_options(staging_path, false)?;
+        Ok((merged, pruned))
+    }
+
+    /// Merge verified staging entries back into the main `.clinch.json`.
+    /// Returns `(merged_kept_count, pruned_count, skipped_count)`.
+    pub fn merge_verified_staging_with_options(
+        staging_path: &Path,
+        skip_unrecorded: bool,
+    ) -> Result<(usize, usize, usize), StagingError> {
         let parent = staging_path.parent().unwrap_or(Path::new("."));
         let filename = staging_path.file_name().unwrap_or_default().to_string_lossy();
         let main_filename = if filename.ends_with(".staging.json") {
@@ -136,6 +149,7 @@ impl StagingManager {
 
         let mut merged_count = 0usize;
         let mut pruned_count = 0usize;
+        let mut skipped_count = 0usize;
 
         if let Some(targets) = doc.get_mut("targets").and_then(|t| t.as_array_mut()) {
             for entry in &entries {
@@ -147,6 +161,43 @@ impl StagingManager {
                         .and_then(|s| s.as_array_mut());
 
                     if let Some(scenarios) = scenarios {
+                        let is_skip = entry.status.as_deref() == Some("skip");
+                        let is_unrecordable = entry.status.as_deref() == Some("unrecordable");
+                        if is_skip || is_unrecordable {
+                            if is_skip || skip_unrecorded {
+                                if let Some(existing) = scenarios.iter_mut().find(|s| {
+                                    s.get("name").and_then(|n| n.as_str()) == Some(&entry.scenario)
+                                }) {
+                                    let is_locked = existing
+                                        .get("locked")
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false);
+                                    let is_manual = existing
+                                        .get("mode")
+                                        .and_then(|v| v.as_str())
+                                        == Some("manual");
+                                    if !is_locked && !is_manual {
+                                        if let Some(obj) = existing.as_object_mut() {
+                                            obj.insert(
+                                                "skipped".to_string(),
+                                                serde_json::Value::Bool(true),
+                                            );
+                                            let reason = entry
+                                                .skip_reason
+                                                .clone()
+                                                .unwrap_or_else(|| "unrecordable".to_string());
+                                            obj.insert(
+                                                "skip_reason".to_string(),
+                                                serde_json::Value::String(reason),
+                                            );
+                                            skipped_count += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
                         if entry.status.as_deref() == Some("pruned") {
                             let before = scenarios.len();
                             scenarios.retain(|s| {
@@ -182,6 +233,8 @@ impl StagingManager {
                             existing["mode"] = serde_json::Value::String("recorded".to_string());
                             if let Some(obj) = existing.as_object_mut() {
                                 obj.remove("stale");
+                                obj.remove("skipped");
+                                obj.remove("skip_reason");
                                 if entry.lock_on_approve == Some(true) {
                                     obj.insert("locked".to_string(), serde_json::Value::Bool(true));
                                 }
@@ -232,7 +285,78 @@ impl StagingManager {
         fs::write(&main_path, output)?;
         fs::remove_file(staging_path)?;
 
-        Ok((merged_count, pruned_count))
+        Ok((merged_count, pruned_count, skipped_count))
+    }
+
+    /// Marks unlocked `symbolic_contract` scenarios that did not complete recording as `skipped: true`.
+    pub fn mark_unrecorded_scenarios_skipped(
+        scenario_dir: &Path,
+        scoped_files: Option<&[PathBuf]>,
+    ) -> Result<usize, StagingError> {
+        let mut candidate_files: Vec<PathBuf> = Vec::new();
+        if let Some(scoped) = scoped_files {
+            for p in scoped {
+                if p.is_file() {
+                    candidate_files.push(p.clone());
+                }
+            }
+        } else if scenario_dir.exists() {
+            for entry in walkdir::WalkDir::new(scenario_dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                let p = entry.path();
+                if p.is_file() {
+                    let name = p.file_name().unwrap_or_default().to_string_lossy();
+                    if name.ends_with(".clinch.json") && !name.contains(".staging.") {
+                        candidate_files.push(p.to_path_buf());
+                    }
+                }
+            }
+        }
+
+        let mut marked_total = 0usize;
+        for file_path in candidate_files {
+            let content = fs::read_to_string(&file_path)?;
+            let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&content) else {
+                continue;
+            };
+            let mut file_modified = false;
+            if let Some(targets) = doc.get_mut("targets").and_then(|t| t.as_array_mut()) {
+                for target in targets {
+                    if let Some(scenarios) =
+                        target.get_mut("scenarios").and_then(|s| s.as_array_mut())
+                    {
+                        for sc in scenarios {
+                            let is_symbolic =
+                                sc.get("mode").and_then(|v| v.as_str()) == Some("symbolic_contract");
+                            let is_locked =
+                                sc.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let already_skipped =
+                                sc.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if is_symbolic && !is_locked && !already_skipped {
+                                if let Some(obj) = sc.as_object_mut() {
+                                    obj.insert("skipped".to_string(), serde_json::Value::Bool(true));
+                                    obj.insert(
+                                        "skip_reason".to_string(),
+                                        serde_json::Value::String(
+                                            "unrecorded_in_sandbox".to_string(),
+                                        ),
+                                    );
+                                    marked_total += 1;
+                                    file_modified = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if file_modified {
+                fs::write(&file_path, serde_json::to_string_pretty(&doc)?)?;
+            }
+        }
+
+        Ok(marked_total)
     }
 
     /// Merge all staging files under a directory.
@@ -498,5 +622,77 @@ mod tests {
         let fixtures = final_doc["fixtures"].as_object().unwrap();
         assert!(fixtures.contains_key("mock_used"));
         assert!(!fixtures.contains_key("mock_orphan"));
+    }
+
+    #[test]
+    fn test_unrecordable_and_skip_staging_workflow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_path = tmp.path().join("broken.clinch.json");
+        let staging_path = tmp.path().join("broken.clinch.staging.json");
+
+        let main_doc = serde_json::json!({
+            "schema_version": "1.0",
+            "source": {"file": "broken.ts", "content_hash": "sha256:1", "analyzer": "test", "dependencies": {}},
+            "fixtures": {},
+            "targets": [{
+                "id": "Broken.run",
+                "kind": "method",
+                "signature": {"constructor_args": [], "parameters": [], "return_type": "string"},
+                "detected_side_effects": [],
+                "scenarios": [
+                    {
+                        "name": "s_unrecordable",
+                        "mode": "symbolic_contract",
+                        "locked": false,
+                        "inputs": {},
+                        "expected": {"outcome": "return", "value": "ok"}
+                    },
+                    {
+                        "name": "s_never_staged",
+                        "mode": "symbolic_contract",
+                        "locked": false,
+                        "inputs": {},
+                        "expected": {"outcome": "return", "value": "ok"}
+                    },
+                    {
+                        "name": "s_locked",
+                        "mode": "symbolic_contract",
+                        "locked": true,
+                        "inputs": {},
+                        "expected": {"outcome": "return", "value": "ok"}
+                    }
+                ]
+            }]
+        });
+        fs::write(&main_path, serde_json::to_string_pretty(&main_doc).unwrap()).unwrap();
+
+        let entries = vec![StagingEntry {
+            target: "Broken.run".to_string(),
+            scenario: "s_unrecordable".to_string(),
+            recorded_at: "2026-12-03T00:00:00Z".to_string(),
+            mode: "unrecordable".to_string(),
+            expected: serde_json::json!({"outcome": "no_crash"}),
+            status: Some("unrecordable".to_string()),
+            skip_reason: Some("load_error: TS2307".to_string()),
+            ..Default::default()
+        }];
+        StagingManager::write_staging(&staging_path, &entries).unwrap();
+
+        let (merged, pruned, skipped) =
+            StagingManager::merge_verified_staging_with_options(&staging_path, true).unwrap();
+        assert_eq!((merged, pruned, skipped), (0, 0, 1));
+
+        let marked = StagingManager::mark_unrecorded_scenarios_skipped(tmp.path(), None).unwrap();
+        assert_eq!(marked, 1);
+
+        let final_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&main_path).unwrap()).unwrap();
+        let scs = final_doc["targets"][0]["scenarios"].as_array().unwrap();
+        assert_eq!(scs[0]["skipped"], true);
+        assert_eq!(scs[0]["skip_reason"], "load_error: TS2307");
+        assert_eq!(scs[0]["mode"], "symbolic_contract");
+        assert_eq!(scs[1]["skipped"], true);
+        assert_eq!(scs[1]["skip_reason"], "unrecorded_in_sandbox");
+        assert!(scs[2].get("skipped").is_none());
     }
 }

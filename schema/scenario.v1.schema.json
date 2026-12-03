@@ -200,6 +200,9 @@
             "type": "array",
             "items": { "type": "string" }
           },
+          "process_isolation": {
+            "type": "boolean"
+          },
           "scenarios": {
             "type": "array",
             "items": {
@@ -213,6 +216,8 @@
                 },
                 "locked": { "type": "boolean" },
                 "stale": { "type": "boolean" },
+                "skipped": { "type": "boolean" },
+                "skip_reason": { "type": "string" },
                 "tags": {
                   "type": "array",
                   "items": { "type": "string" }

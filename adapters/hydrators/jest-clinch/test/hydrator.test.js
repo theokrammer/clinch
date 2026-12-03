@@ -1045,5 +1045,56 @@ console.log('  Loader $ref resolution tests passed');
   }
   console.log('  JS V8 coverage, throw_site, mock_trace & prune merge tests passed');
 
+  // === Test Jest-safe module stub, skipped scenario replay & unrecordable load_error staging ===
+  {
+    const { createSafeModuleStub } = require('../src');
+    const safeStub = require('../src/module-stub.cjs');
+    const virt = createSafeModuleStub('@unitb/fake');
+    assert.strictEqual(virt.stack, undefined);
+    assert.strictEqual(virt.cause, undefined);
+    assert.strictEqual(virt.errors, undefined);
+    assert.strictEqual(virt.matcherResult, undefined);
+    assert.strictEqual(virt.then, undefined);
+    assert.strictEqual(virt.name, '@unitb/fake');
+    assert.strictEqual(safeStub.CustomError.stack, undefined);
+    assert.strictEqual(typeof safeStub.CustomError.name, 'string');
+
+    const tmpUnrecDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'clinch-unrec-'));
+    const origCwd = process.cwd();
+    try {
+      const brokenSrc = path.join(tmpUnrecDir, 'broken.js');
+      const scPath = path.join(tmpUnrecDir, 'broken.clinch.json');
+      const stPath = path.join(tmpUnrecDir, 'broken.clinch.staging.json');
+      fs.writeFileSync(brokenSrc, 'throw new Error("boom during module load");');
+      const scSpec = { name: 'broken_case', inputs: {}, mocks: [], expected: { outcome: 'return', value: 1 } };
+      fs.writeFileSync(scPath, JSON.stringify({
+        schema_version: '1.0',
+        source: { file: 'broken.js', content_hash: 'sha256:1', analyzer: 'test', dependencies: {} },
+        fixtures: {},
+        targets: [{
+          id: 'Broken.run',
+          kind: 'method',
+          signature: { constructor_args: [], parameters: [], return_type: 'number' },
+          detected_side_effects: [],
+          scenarios: [scSpec],
+        }],
+      }));
+      process.chdir(tmpUnrecDir);
+      // Replay skipped scenario: returns without executing or loading broken module
+      await executeClinchScenario(scPath, { ...scSpec, skipped: true, skip_reason: 'load_error' }, { record: false });
+      // Record load error: stages status='unrecordable' cleanly instead of throwing
+      await executeClinchScenario(scPath, scSpec, { record: true, batchStaging: false });
+      const staged = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+      assert.strictEqual(staged.length, 1);
+      assert.strictEqual(staged[0].status, 'unrecordable');
+      assert.strictEqual(staged[0].mode, 'unrecordable');
+      assert(staged[0].skip_reason.includes('boom during module load'));
+    } finally {
+      process.chdir(origCwd);
+      fs.rmSync(tmpUnrecDir, { recursive: true, force: true });
+    }
+  }
+  console.log('  Safe module stub, skipped replay & unrecordable staging tests passed');
+
   console.log('\nAll @clinch/jest hydrator tests passed!');
 })();

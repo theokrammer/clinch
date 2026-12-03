@@ -359,16 +359,20 @@ pub fn minimize_target_entries(
     inline_branch_lines: Option<&HashSet<usize>>,
     cfg: &MinimizeConfig,
 ) -> (MinimizeSummary, Option<PendingXdebugTarget>) {
+    let is_untouched_status = |st: Option<&str>| matches!(st, Some("unrecordable") | Some("skip"));
+    let active_indices: Vec<usize> = (0..entries.len())
+        .filter(|&i| !is_untouched_status(entries[i].status.as_deref()))
+        .collect();
     let mut summary = MinimizeSummary {
-        total_scenarios: entries.len(),
+        total_scenarios: active_indices.len(),
         ..Default::default()
     };
-    if !cfg.enabled || entries.is_empty() {
-        for e in entries.iter_mut() {
-            e.status = Some("kept".to_string());
-            e.prune_reason = None;
+    if !cfg.enabled || active_indices.is_empty() {
+        for &i in &active_indices {
+            entries[i].status = Some("kept".to_string());
+            entries[i].prune_reason = None;
         }
-        summary.kept_scenarios = entries.len();
+        summary.kept_scenarios = active_indices.len();
         return (summary, None);
     }
 
@@ -381,8 +385,17 @@ pub fn minimize_target_entries(
 
     let mut any_has_coverage = false;
     let mut is_pcov_driver = false;
+    let mut decided = vec![false; n];
 
     for (i, e) in entries.iter().enumerate() {
+        if is_untouched_status(e.status.as_deref()) {
+            decided[i] = true;
+            exc_keys.push(None);
+            outcomes.push(String::new());
+            line_sets.push(HashSet::new());
+            branch_sets.push(HashSet::new());
+            continue;
+        }
         is_anchor[i] = is_anchor_scenario(e, target);
         exc_keys.push(exception_collapse_key(&e.expected, e.throw_site.as_deref()));
         outcomes.push(outcome_equivalence_bucket(&e.expected, e.throw_site.as_deref()));
@@ -407,7 +420,6 @@ pub fn minimize_target_entries(
     let mut seen_exc_keys: HashSet<String> = HashSet::new();
     let mut seen_outcomes: HashSet<String> = HashSet::new();
     let mut seen_mocks: HashSet<BTreeMap<String, usize>> = HashSet::new();
-    let mut decided = vec![false; n];
     let mut kept_count = 0usize;
     let mut anchor_count = 0usize;
 
@@ -1056,6 +1068,7 @@ mod tests {
             line_range: Some([1, 30]),
             required_env_vars: vec![],
             required_constants: vec![],
+            process_isolation: false,
             scenarios: scenarios
                 .into_iter()
                 .map(|(name, locked, mode, concrete, tags)| ScenarioDefinition {
@@ -1063,6 +1076,8 @@ mod tests {
                     mode,
                     locked,
                     stale: false,
+                    skipped: false,
+                    skip_reason: None,
                     tags: tags.into_iter().map(String::from).collect(),
                     mocks: vec![],
                     setup_calls: vec![],

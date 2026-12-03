@@ -135,6 +135,7 @@ pub fn run_coverage_guided_loop(
                     .minimization
                     .php_driver
                     .eq_ignore_ascii_case("hybrid"),
+                ..Default::default()
             },
         )?;
         let _ = handle_approve(dir, None);
@@ -2106,11 +2107,14 @@ mod tests {
             line_range: None,
             required_env_vars: vec![],
             required_constants: vec![],
+            process_isolation: false,
             scenarios: vec![ScenarioDefinition {
                 name: "base".to_string(),
                 mode: ScenarioMode::SymbolicContract,
                 locked: false,
                 stale: false,
+                skipped: false,
+                skip_reason: None,
                 tags: vec![],
                 mocks: vec![],
                 setup_calls: vec![],

@@ -43,6 +43,7 @@ pub struct HelperSummary {
     pub throws: Vec<String>,
     pub required_env_vars: Vec<String>,
     pub required_constants: Vec<String>,
+    pub calls_exit: bool,
 }
 
 /// Tracks structural string clues per parameter before combining into `struct_sample:...`.
@@ -121,6 +122,7 @@ pub struct BodyAnalysis {
     pub throws: Vec<String>,
     pub sequential_mock_targets: Vec<String>,
     pub has_catch_block: bool,
+    pub calls_exit: bool,
     pub emitted_events: Vec<String>,
     pub ctor_constraints: BTreeMap<String, Vec<String>>,
     pub reads_props: Vec<String>,
@@ -1033,6 +1035,7 @@ impl<'a, 'arena> BodyWalker<'a, 'arena> {
             Construct::RequireOnce(e) => self.walk_expr(e.value, scope),
             Construct::Print(e) => self.walk_expr(e.value, scope),
             Construct::Exit(e) => {
+                self.out.calls_exit = true;
                 if let Some(args) = &e.arguments {
                     for arg in args.arguments.iter() {
                         let v = match arg {
@@ -1044,6 +1047,7 @@ impl<'a, 'arena> BodyWalker<'a, 'arena> {
                 }
             }
             Construct::Die(e) => {
+                self.out.calls_exit = true;
                 if let Some(args) = &e.arguments {
                     for arg in args.arguments.iter() {
                         let v = match arg {
@@ -2026,6 +2030,7 @@ pub fn apply_body_analysis(
     }
     method.sequential_mock_targets = analysis.sequential_mock_targets;
     method.has_catch_block = analysis.has_catch_block;
+    method.calls_exit |= analysis.calls_exit;
     method.emitted_events = analysis.emitted_events;
     method.ctor_constraints = analysis.ctor_constraints;
     method.reads_props = analysis.reads_props;
@@ -2039,6 +2044,9 @@ pub fn apply_body_analysis(
 
     for (helper_name, arg_params) in &analysis.called_self_helpers {
         if let Some(helper) = helper_map.get(helper_name) {
+            if helper.calls_exit {
+                method.calls_exit = true;
+            }
             for (idx, maybe_caller_param) in arg_params.iter().enumerate() {
                 if let (Some(caller_p), Some(helper_cs)) =
                     (maybe_caller_param, helper.param_constraints.get(idx))

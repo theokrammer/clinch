@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Jest and Vitest runtime hydrator for clinch scenarios",
   "main": "src/index.js",
+  "types": "src/index.d.ts",
   "scripts": {
     "test": "node test/hydrator.test.js"
   },

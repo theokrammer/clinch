@@ -918,6 +918,23 @@ namespace Tests\Clinch {
             @unlink($sgJson);
         }
         echo "  PHP superglobal snapshot/restore isolation test passed\n";
+
+        // Skipped scenario replay calls markTestSkipped() on the testCase
+        $skipRecorder = new class {
+            public ?string $skippedReason = null;
+            public function markTestSkipped(string $msg = ''): void {
+                $this->skippedReason = $msg;
+            }
+        };
+        $hydrator->executeScenario($sgJson, [
+            'name' => 'read_host',
+            'skipped' => true,
+            'skip_reason' => 'unrecordable_in_sandbox',
+            'inputs' => [],
+            'expected' => ['outcome' => 'return'],
+        ], $skipRecorder, ['target_id' => 'ClinchSgDemo\\ReqState::getHost']);
+        assert($skipRecorder->skippedReason === 'unrecordable_in_sandbox');
+        echo "  PHP skipped scenario replay test passed\n";
     } catch (\Throwable $e) {
         $errors[] = "ClinchHydrator end-to-end failed: " . $e->getMessage();
         echo "  ClinchHydrator end-to-end FAILED: " . get_class($e) . ": " . $e->getMessage() . "\n";

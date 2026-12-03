@@ -523,7 +523,8 @@ impl LanguageDriver for TypeScriptDriver {
   "name": "@clinch/jest-vendored",
   "private": true,
   "type": "commonjs",
-  "main": "index.js"
+  "main": "index.js",
+  "types": "index.d.ts"
 }
 "#;
         fs::write(js_dir.join("package.json"), pkg_json)?;
