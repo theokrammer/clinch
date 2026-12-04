@@ -279,6 +279,26 @@ clinch test --native --no-coverage
 
 ---
 
+### `clinch doctor`
+
+Inspects the workspace toolchain, configuration, bridges, vendored hydrators, and coverage drivers, printing `[OK]`, `[WARN]`, and `[ERROR]` diagnostics with concrete `Fix:` commands (auto-detecting `pnpm` / `yarn` / `npm` and `composer`). Works with or without a `clinch.toml` file, and exits non-zero if any `[ERROR]`-level check fails (warnings exit `0`). Lightweight pre-flight checks also run automatically before `clinch test` and `clinch record`.
+
+Checks performed:
+- **Project**: `clinch.toml` presence, `scenario_dir` counts (scenario files, targets, and skipped scenarios), configured bridge files, and vendored hydrators under `tests/_clinch/` (`autoload.php` for PHP; `index.js` + `index.d.ts` for JS/TS).
+- **PHP**: `php` CLI binary, `vendor/bin/phpunit` (or global `phpunit` + major version), `pcov` / `xdebug` coverage extensions, and detection of `process_isolation: true` (`exit`/`die`) targets.
+- **TypeScript / JavaScript**: `node` binary, local runner (`vitest`, `jest`, or built-in `node`), unlinked `node_modules/.pnpm` installs, Vitest coverage plugin presence & major-version parity (`vitest` vs `@vitest/coverage-v8` / `@vitest/coverage-istanbul`), `ts-jest` presence when referenced in Jest configs, and `tests/_clinch/js/index.d.ts` presence for strict `tsconfig.json` projects without `allowJs: true`.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--json` | `false` | Output a machine-readable JSON report (`{ "checks": [{ "scope", "check", "status", "message", "fix"? }] }`). |
+
+```bash
+clinch doctor
+clinch doctor --json
+```
+
+---
+
 ### Runtime Environment Variables
 
 | Variable | Description |
