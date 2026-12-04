@@ -1,0 +1,11 @@
+---
+trigger: model_decision
+description: "Apply when editing crates/clinch-cli/src/test_runner.rs or debugging ephemeral PHPUnit, Vitest, Jest, or Composer vendor/ test-runner configs. Don't use for solver or extractor logic."
+---
+
+# Test Runner Ephemeral Configs (`crates/clinch-cli/src/test_runner.rs`)
+
+- **PHPUnit `-c <tmp.xml>`**: PHPUnit resolves relative `bootstrap`, `<directory>`, and `<file>` paths relative to the XML file's directory (not CWD), so ephemeral XMLs in `std::env::temp_dir()` must canonicalize/absolutize all paths. PHPUnit `< 10` rejects `<source>` and `requireCoverageMetadata`/`beStrictAboutCoverageMetadata` (emit `<coverage processUncoveredFiles="true">` + `beStrictAboutCoversAnnotation="false"`), whereas PHPUnit `>= 10` uses `<source>` + `beStrictAboutCoverageMetadata="false" requireCoverageMetadata="false"`. Extract existing coverage filters only inside `<source>`, `<coverage>`, or `<filter><whitelist>` so `<groups><exclude>` is never treated as a coverage exclusion.
+- **PHP `vendor/` symlink pitfall**: Symlinking a PHP project's `vendor/` into a temp copy causes Composer's `vendor/composer/autoload_psr4.php` to resolve `__DIR__ . '/../..'` back to the original repo, triggering `Cannot redeclare class` when `ClinchHydrator` loads source files from the copy; use full copies or run in place.
+- **Vitest**: Ephemeral configs in `std::env::temp_dir()` must set both `root: <abs_dir>` in the config and `--root <abs_dir>` on the CLI so relative aliases resolve against the project root; explicitly force `coverage.enabled = false` on `--no-coverage` to override user configs that hardcode `coverage.enabled: true`.
+- **Jest**: Exporting `module.exports = async () => { ... }` from an ephemeral `.cjs` wrapper works in both CJS and `"type": "module"` repos and can load `.js`/`.cjs` (`require`) and `.mjs` (`import(pathToFileURL(...))`), whereas `jest.config.ts`-only projects fall back to `--config <user_cfg>` + CLI overrides (`--runTestsByPath`, `--testMatch`, `--coverageReporters=text`). Multi-project `projects: [...]` configs must be unwrapped (preferring `node`), `testRegex` must be deleted whenever `testMatch` is set, and `rootDir`/`roots` must be reset to the project root so narrow `roots` do not hide the bridge or `tests/generated/`.

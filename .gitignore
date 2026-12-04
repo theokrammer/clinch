@@ -6,4 +6,4 @@ vendor/
 .DS_Store
 *.log
 .tmp-repos/
-.agents
+.agents/plugins
